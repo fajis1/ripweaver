@@ -35,6 +35,8 @@ interface Config {
     automatic_eject_after_rip: boolean;
     automatic_family_scan?: boolean;
     family_analyzer_path?: string;
+    family_timing_python?: string;
+    family_crisper_snapshot?: string;
     automatic_gemini_ambiguity_fallback: boolean;
     automatic_organization_enabled: boolean;
     thediscdb_lookup_enabled: boolean;
@@ -191,6 +193,49 @@ const SettingsView: React.FC = () => {
     const [geminiModels, setGeminiModels] = useState(GEMINI_MODEL_OPTIONS);
     const [refreshingModels, setRefreshingModels] = useState(false);
     const [modelRefreshMessage, setModelRefreshMessage] = useState('');
+    const [showFamilySetup, setShowFamilySetup] = useState(false);
+    const [familySetup, setFamilySetup] = useState<{
+        detected: Array<{ label: string; python: string; snapshot: string | null }>;
+        timing_install_command: string;
+        vision_install_command: string;
+    } | null>(null);
+    const [familySetupNotice, setFamilySetupNotice] = useState('');
+    const [checkingFamilySetup, setCheckingFamilySetup] = useState(false);
+
+    const openFamilySetup = async () => {
+        setShowFamilySetup(true);
+        setFamilySetupNotice('');
+        try {
+            const response = await fetch('/system/family/setup');
+            if (!response.ok) throw new Error('Could not load Family setup.');
+            setFamilySetup(await response.json());
+        } catch {
+            setFamilySetupNotice('Could not load Family setup.');
+        }
+    };
+
+    const checkFamilySetup = async () => {
+        if (!config) return;
+        setCheckingFamilySetup(true);
+        setFamilySetupNotice('');
+        try {
+            const response = await fetch('/system/family/setup/check', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    timing_python: config.family_timing_python || null,
+                    crisper_snapshot: config.family_crisper_snapshot || null,
+                }),
+            });
+            if (!response.ok) throw new Error('Could not check Family setup.');
+            const status = await response.json();
+            setFamilySetupNotice(`${status.timing} ${status.vision}`);
+        } catch {
+            setFamilySetupNotice('Could not check Family setup.');
+        } finally {
+            setCheckingFamilySetup(false);
+        }
+    };
 
     const refreshGeminiModels = async () => {
         setRefreshingModels(true);
@@ -717,13 +762,60 @@ const SettingsView: React.FC = () => {
                             <input type="checkbox" className="mr-3" checked={Boolean(config.automatic_family_scan)} onChange={(event) => handleChange('automatic_family_scan', event.target.checked)} />
                             Scan ripped movies for Family edits by default
                         </label>
-                        <p className="text-xs text-[var(--text-muted)]">Uses a local analyzer after the rip finishes and identifies a main feature. You can turn this off for a disc from its drive card during the rip.</p>
-                        <label className="block">
-                            Local Family analyzer executable
-                            <input type="text" value={config.family_analyzer_path || ''} onChange={(event) => handleChange('family_analyzer_path', event.target.value)} className="mt-2 block w-full rounded-lg bg-[var(--bg-tertiary)] px-4 py-2 text-white" />
-                            {toolErrors.family_analyzer_path && <span className="block text-xs text-red-400">{toolErrors.family_analyzer_path}</span>}
-                        </label>
-                        <p className="text-xs text-[var(--text-muted)]">Choose an analyzer you trust to read the original movie and return timed findings.</p>
+                        <p className="text-xs text-[var(--text-muted)]">Runs locally after RipWeaver verifies and identifies the main feature. You can turn it off for a disc from its drive card during the rip.</p>
+                        <button type="button" className="btn btn-secondary" onClick={() => showFamilySetup ? setShowFamilySetup(false) : void openFamilySetup()}>
+                            {showFamilySetup ? 'Close Family analyzer setup' : 'Set up Family analyzer'}
+                        </button>
+                        {showFamilySetup && (
+                            <div className="space-y-4 rounded-lg border border-[var(--border-color)] p-3">
+                                <div className="space-y-2">
+                                    <h4 className="font-medium">CrisperWhisper 2 Small and Nyra word timing</h4>
+                                    <p className="text-xs text-[var(--text-muted)]">
+                                        Reuse the timing tools from ReScript or install them in a separate Python environment.
+                                        The model weights are offered under noncommercial research terms.
+                                    </p>
+                                    {familySetup?.detected.map((tool) => (
+                                        <button key={tool.python} type="button" className="btn btn-secondary mr-2" onClick={() => {
+                                            setConfig({ ...config, family_timing_python: tool.python, family_crisper_snapshot: tool.snapshot || '' });
+                                            setFamilySetupNotice('Timing runtime selected. Check setup, then save Settings.');
+                                        }}>Use {tool.label}</button>
+                                    ))}
+                                    {familySetup && <p className="text-xs leading-relaxed">
+                                        For a new installation, <a className="underline" href="https://docs.astral.sh/uv/getting-started/installation/" target="_blank" rel="noreferrer">install uv</a> and run:
+                                        <code className="mt-1 block select-all break-all rounded bg-black/30 p-2">{familySetup.timing_install_command}</code>
+                                        Reopen this setup panel to find the installed runtime.
+                                    </p>}
+                                    <label className="block">
+                                        Timing Python executable
+                                        <input type="text" value={config.family_timing_python || ''} onChange={(event) => handleChange('family_timing_python', event.target.value)} className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2" />
+                                        {toolErrors.family_timing_python && <span className="block text-xs text-red-400">{toolErrors.family_timing_python}</span>}
+                                    </label>
+                                    <label className="block">
+                                        CrisperWhisper snapshot folder (optional)
+                                        <input type="text" value={config.family_crisper_snapshot || ''} onChange={(event) => handleChange('family_crisper_snapshot', event.target.value)} className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2" />
+                                    </label>
+                                </div>
+                                <div className="space-y-2">
+                                    <h4 className="font-medium">Local scene analysis</h4>
+                                    <p className="text-xs">
+                                        <a className="underline" href="https://ollama.com/download" target="_blank" rel="noreferrer">Install and start Ollama</a>, then download the Qwen vision model.
+                                    </p>
+                                    {familySetup && <code className="block select-all break-all rounded bg-black/30 p-2 text-xs">{familySetup.vision_install_command}</code>}
+                                </div>
+                                <button type="button" className="btn btn-secondary" disabled={checkingFamilySetup} onClick={() => void checkFamilySetup()}>
+                                    {checkingFamilySetup ? 'Checking…' : 'Check Family setup'}
+                                </button>
+                                <details>
+                                    <summary className="cursor-pointer text-xs">Advanced custom analyzer</summary>
+                                    <label className="mt-2 block">
+                                        Custom executable (overrides the built-in analyzer)
+                                        <input type="text" value={config.family_analyzer_path || ''} onChange={(event) => handleChange('family_analyzer_path', event.target.value)} className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2" />
+                                        {toolErrors.family_analyzer_path && <span className="block text-xs text-red-400">{toolErrors.family_analyzer_path}</span>}
+                                    </label>
+                                </details>
+                                {familySetupNotice && <p role="status" className="text-xs">{familySetupNotice}</p>}
+                            </div>
+                        )}
                     </div>
                     <label className="block rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 text-sm text-emerald-100">
                         <input type="checkbox" className="mr-3" checked={config.thediscdb_lookup_enabled} onChange={(event) => handleChange('thediscdb_lookup_enabled', event.target.checked)} />

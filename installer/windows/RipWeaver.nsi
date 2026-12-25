@@ -75,7 +75,11 @@ Function PrerequisitesPage
   Pop $0
   ${NSD_OnClick} $0 OpenFFmpeg
 
-  ${NSD_CreateLabel} 0 102u 100% 30u "You may continue without these tools. RipWeaver's Setup & Health screen will explain which features are available and link back to these official pages."
+  ${NSD_CreateLink} 0 96u 100% 12u "Ollama - optional local Family scene analysis"
+  Pop $0
+  ${NSD_OnClick} $0 OpenOllama
+
+  ${NSD_CreateLabel} 0 117u 100% 34u "You may continue without these tools. To add the optional CrisperWhisper and Nyra timing tools, open Settings and select Set up Family analyzer after installation."
   Pop $0
 
   nsDialogs::Show
@@ -91,6 +95,10 @@ FunctionEnd
 
 Function OpenFFmpeg
   ExecShell "open" "https://ffmpeg.org/download.html"
+FunctionEnd
+
+Function OpenOllama
+  ExecShell "open" "https://ollama.com/download/windows"
 FunctionEnd
 
 Section "RipWeaver" SectionMain

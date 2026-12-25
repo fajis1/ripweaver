@@ -48,6 +48,7 @@ datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
 # Add frontend build to datas
 datas.append(('mkv_episode_matcher/frontend/dist', 'mkv_episode_matcher/frontend/dist'))
+datas.append(('mkv_episode_matcher/media/family_timing_worker.py', 'mkv_episode_matcher/media'))
 
 a = Analysis(
     ['mkv_episode_matcher/__main__.py'],

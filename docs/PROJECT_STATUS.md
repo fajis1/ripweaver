@@ -1,5 +1,14 @@
 # Project Status
 
+## 2026-12-25 - Family analyzer setup and local scan
+
+The built-in Family analyzer uses CrisperWhisper 2 Small, the Nyra English
+aligner, and a locally installed Qwen vision model in Ollama. Settings can
+discover the existing ReScript timing runtime and check readiness. There is
+also an optional installer command for a separate timing environment and an
+Ollama download link in the Windows installer. No model weights are bundled.
+See the [Family setup steps](FAMILY_FILTER_CLI.md#install-the-optional-local-tools).
+
 ## 2026-12-25 - Family scan controls and Gemini catalog refresh
 
 The drive card supports a durable per-job, per-disc Family scan preference that

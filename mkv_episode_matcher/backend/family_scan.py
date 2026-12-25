@@ -9,6 +9,7 @@ import re
 import subprocess
 import threading
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
@@ -24,6 +25,16 @@ from mkv_episode_matcher.media.family_filter import (
     load_record,
     write_record,
 )
+from mkv_episode_matcher.media.family_local_analysis import (
+    LocalMovieAnalysis,
+    timing_command,
+)
+from mkv_episode_matcher.media.family_render import _probe, _tracks
+from mkv_episode_matcher.media.family_setup import (
+    check_timing_runtime,
+    tool_environment,
+)
+from mkv_episode_matcher.media.family_vision import LocalVision
 from mkv_episode_matcher.media.ffprobe_runner import inspect_mkv, resolve_ffprobe_path
 from mkv_episode_matcher.pipeline_queue import (
     PipelineArtifact,
@@ -92,39 +103,24 @@ def _verified_source(
     return source
 
 
-def _local_environment() -> dict[str, str]:
-    allowed = {
-        "systemroot",
-        "windir",
-        "path",
-        "temp",
-        "tmp",
-        "tmpdir",
-        "home",
-        "userprofile",
-        "localappdata",
-        "appdata",
-        "systemdrive",
-        "programdata",
-        "programfiles",
-        "programfiles(x86)",
-    }
-    return {key: value for key, value in os.environ.items() if key.lower() in allowed}
+@dataclass(frozen=True)
+class ScanInput:
+    source: Path
+    attempt: Path
+    source_sha256: str
+    duration_ms: int
+    audio_index: int
+    size: int
+    mtime_ns: int
+
+    @property
+    def evidence_path(self) -> Path:
+        return self.attempt / "evidence.json"
 
 
-def run_local_analyzer(
-    executable: Path,
-    source: Path,
-    output_root: Path,
-    ffprobe: Path,
-    stop: threading.Event,
-) -> None:
-    """Run the owner-selected analyzer with a fixed, file-based protocol."""
-    executable = executable.resolve(strict=True)
-    if not executable.is_file() or (
-        os.name == "nt" and executable.suffix.lower() != ".exe"
-    ):
-        raise FamilyFilterError("Configure a local Family analyzer executable")
+def _prepare_input(
+    source: Path, output_root: Path, ffprobe: Path, stop: threading.Event
+) -> ScanInput:
     inspected = inspect_mkv(ffprobe, source).media
     tracks = [
         track
@@ -145,36 +141,120 @@ def run_local_analyzer(
             digest.update(block)
     attempt = output_root / uuid4().hex
     attempt.mkdir(parents=True, exist_ok=False)
-    evidence_path = attempt / "evidence.json"
-    duration = round(inspected.duration_seconds * 1000)
+    return ScanInput(
+        source,
+        attempt,
+        digest.hexdigest(),
+        round(inspected.duration_seconds * 1000),
+        track.index,
+        stat.st_size,
+        stat.st_mtime_ns,
+    )
+
+
+def run_local_analyzer(
+    executable: Path,
+    source: Path,
+    output_root: Path,
+    ffprobe: Path,
+    stop: threading.Event,
+) -> None:
+    """Run an optional owner-selected custom analyzer."""
+    executable = executable.resolve(strict=True)
+    if not executable.is_file() or (
+        os.name == "nt" and executable.suffix.lower() != ".exe"
+    ):
+        raise FamilyFilterError("Configure a local Family analyzer executable")
+    scan = _prepare_input(source, output_root, ffprobe, stop)
     command = [
         str(executable),
         "--source",
         str(source),
         "--evidence-out",
-        str(evidence_path),
+        str(scan.evidence_path),
         "--source-sha256",
-        digest.hexdigest(),
+        scan.source_sha256,
         "--duration-ms",
-        str(duration),
+        str(scan.duration_ms),
         "--audio-stream-index",
-        str(track.index),
+        str(scan.audio_index),
     ]
-    _run_analyzer_process(command, attempt, stop)
-    current = source.stat()
+    _run_analyzer_process(command, scan.attempt, stop)
+    _finish_analysis(scan)
+
+
+def run_builtin_analyzer(
+    config, source: Path, output_root: Path, ffprobe: Path, stop: threading.Event
+) -> None:
+    from shutil import which
+
+    ffmpeg = config.ffmpeg_path or which("ffmpeg")
+    if ffmpeg is None or not Path(ffmpeg).is_file():
+        raise FamilyFilterError("Configure FFmpeg before the Family scan")
+    scan = _prepare_input(source, output_root, ffprobe, stop)
+    probe = _probe(ffprobe, source)
+    video, audio = _tracks(probe, scan.audio_index)
+    language = str(audio.get("tags", {}).get("language", "und")).casefold()
+    if language not in {"eng", "en", "und"} or audio.get("disposition", {}).get(
+        "visual_impaired"
+    ):
+        raise FamilyFilterError(
+            "The built-in Family scan requires an English dialogue track"
+        )
+    try:
+        if any(
+            float(row["start_time"]) != 0 for row in (probe["format"], video, audio)
+        ):
+            raise FamilyFilterError(
+                "Family filtering requires a zero-start source timeline"
+            )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise FamilyFilterError("Missing source timeline metadata") from exc
+    worker = LocalMovieAnalysis(
+        ffmpeg=Path(ffmpeg).resolve(),
+        timing_python=config.family_timing_python,
+        snapshot=config.family_crisper_snapshot,
+        environment=tool_environment(),
+        stop=stop,
+    )
+    findings = worker.scan(
+        source,
+        scan.attempt,
+        duration=scan.duration_ms,
+        audio_index=scan.audio_index,
+        video_index=video["index"],
+    )
+    write_record(
+        scan.evidence_path,
+        FamilyEvidence(
+            mode="family-filter-evidence",
+            schema_version=1,
+            source_sha256=scan.source_sha256,
+            duration_ms=scan.duration_ms,
+            audio_stream_index=scan.audio_index,
+            completed_categories=("sexual_dialogue", "sexual_scene"),
+            findings=findings,
+        ),
+    )
+    _finish_analysis(scan)
+
+
+def _finish_analysis(scan: ScanInput) -> None:
+    current = scan.source.stat()
+    evidence_path = scan.evidence_path
     if evidence_path.is_symlink() or not evidence_path.is_file():
         raise FamilyFilterError("The analyzer did not produce a new evidence file")
     evidence, _ = load_record(evidence_path, FamilyEvidence)
     if (
-        (stat.st_size, stat.st_mtime_ns) != (current.st_size, current.st_mtime_ns)
-        or evidence.source_sha256 != digest.hexdigest()
-        or evidence.duration_ms != duration
-        or evidence.audio_stream_index != track.index
+        (scan.size, scan.mtime_ns) != (current.st_size, current.st_mtime_ns)
+        or evidence.source_sha256 != scan.source_sha256
+        or evidence.duration_ms != scan.duration_ms
+        or evidence.audio_stream_index != scan.audio_index
     ):
         raise FamilyFilterError("Results do not match the analyzed edition and track")
     revision = FamilyRevision(evidence=evidence)
     build_edits(revision)
-    write_record(attempt / "family-revision.json", revision)
+    write_record(scan.attempt / "family-revision.json", revision)
 
 
 def _run_analyzer_process(
@@ -185,7 +265,7 @@ def _run_analyzer_process(
     with subprocess.Popen(
         command,
         cwd=attempt,
-        env=_local_environment(),
+        env=tool_environment(),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -215,6 +295,8 @@ class FamilyScanWorker:
         self.jobs = jobs
         self.pipeline = pipeline
         self.analyzer = analyzer
+        self.next_setup_check = 0.0
+        self.timing_setup: tuple[Path, Path | None] | None = None
         self.stop_event = threading.Event()
         self.thread = threading.Thread(
             target=self._run, name="family-scan", daemon=True
@@ -231,7 +313,10 @@ class FamilyScanWorker:
     def process_one(self, config) -> bool:
         if (
             not config.automatic_processing_enabled
-            or not config.family_analyzer_path
+            or not (
+                config.family_analyzer_path
+                or getattr(config, "family_timing_python", None)
+            )
             or not config.rip_output_root
             or self.pipeline.is_paused()
             or self.stop_event.is_set()
@@ -262,35 +347,62 @@ class FamilyScanWorker:
         if identified.get("family_main_feature") is not True:
             self.jobs.settle_family_scan(job_id, media_id, "skipped")
             return False
+        if not config.family_analyzer_path and not self._builtin_available(config):
+            return False
         if not self.jobs.claim_family_scan(
             job_id, media_id, default=config.automatic_family_scan
         ):
             return False
         try:
-            source = _verified_source(
-                self.pipeline, item, fingerprint, config.rip_output_root
-            )
-            root = (
-                config.cache_dir.parent
-                / "orchestration"
-                / "family-scans"
-                / job_id
-                / media_id
-            ).resolve()
-            if root.is_relative_to(config.rip_output_root.resolve()):
-                raise FamilyFilterError("Family evidence must be outside the media staging root")
-            self.analyzer(
-                config.family_analyzer_path,
-                source,
-                root,
-                resolve_ffprobe_path(config.ffprobe_path),
-                self.stop_event,
-            )
+            self._scan_item(config, item, job_id, fingerprint)
         except Exception as exc:
             logger.warning("Family scan failed: {}", type(exc).__name__)
             self.jobs.settle_family_scan(job_id, media_id, "failed")
         else:
             self.jobs.settle_family_scan(job_id, media_id, "ready")
+        return True
+
+    def _scan_item(
+        self, config, item: QueuedPipelineItem, job_id: str, fingerprint: str
+    ) -> None:
+        source = _verified_source(
+            self.pipeline, item, fingerprint, config.rip_output_root
+        )
+        root = (
+            config.cache_dir.parent
+            / "orchestration"
+            / "family-scans"
+            / job_id
+            / item.media_id
+        ).resolve()
+        if root.is_relative_to(config.rip_output_root.resolve()):
+            raise FamilyFilterError(
+                "Family evidence must be outside the media staging root"
+            )
+        ffprobe = resolve_ffprobe_path(config.ffprobe_path)
+        if config.family_analyzer_path:
+            self.analyzer(
+                config.family_analyzer_path, source, root, ffprobe, self.stop_event
+            )
+        else:
+            run_builtin_analyzer(config, source, root, ffprobe, self.stop_event)
+
+    def _builtin_available(self, config) -> bool:
+        from time import monotonic
+
+        if monotonic() < self.next_setup_check:
+            return False
+        try:
+            timing_command(config.family_timing_python, config.family_crisper_snapshot)
+            identity = config.family_timing_python, config.family_crisper_snapshot
+            if identity != self.timing_setup:
+                check_timing_runtime(*identity)
+                self.timing_setup = identity
+            with LocalVision() as vision:
+                vision.check()
+        except FamilyFilterError:
+            self.next_setup_check = monotonic() + 15
+            return False
         return True
 
     def _run(self) -> None:

@@ -35,6 +35,39 @@ def _abort(error: Exception) -> None:
     raise typer.Exit(code=1) from None
 
 
+@app.command("install-timing")
+def install_timing(
+    runtime_dir: Annotated[
+        Path | None, typer.Option(help="New isolated runtime directory")
+    ] = None,
+    confirm_install: Annotated[
+        bool,
+        typer.Option(
+            "--confirm-install", help="Download optional packages and model weights"
+        ),
+    ] = False,
+) -> None:
+    """Set up CrisperWhisper and Nyra in their own Python environment."""
+    from mkv_episode_matcher.media.family_setup import (
+        default_runtime,
+        install_timing_runtime,
+    )
+
+    if not confirm_install:
+        _abort(
+            FamilyFilterError(
+                "Run with --confirm-install to download the optional timing tools"
+            )
+        )
+        return
+    try:
+        python = install_timing_runtime(runtime_dir or default_runtime())
+    except (FamilyFilterError, OSError) as exc:
+        _abort(exc)
+        return
+    typer.echo(f"Timing runtime ready. Select it in RipWeaver Settings: {python}")
+
+
 @app.command("plan")
 def plan(
     evidence_file: Path,

@@ -1,5 +1,6 @@
 import hashlib
 import json
+import shlex
 import shutil
 import string
 import sys
@@ -9,6 +10,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from loguru import logger
+from pydantic import BaseModel
 
 from mkv_episode_matcher import __version__
 from mkv_episode_matcher.backend.control_access import require_local_control
@@ -231,6 +233,14 @@ def _validate_executable_paths(config) -> dict[str, str]:
         or (sys.platform == "win32" and analyzer.suffix.lower() != ".exe")
     ):
         errors["family_analyzer_path"] = "Select an existing local analyzer executable by absolute path."
+    if config.family_timing_python is not None:
+        from mkv_episode_matcher.media.family_filter import FamilyFilterError
+        from mkv_episode_matcher.media.family_local_analysis import timing_command
+
+        try:
+            timing_command(config.family_timing_python, config.family_crisper_snapshot)
+        except FamilyFilterError:
+            errors["family_timing_python"] = "Select the Python executable in the timing runtime."
     for field, names in expected_names.items():
         path = getattr(config, field)
         if path is None:
@@ -279,6 +289,50 @@ def refresh_gemini_models():
         return {"models": list_gemini_models(api_key)}
     except GeminiCatalogError as exc:
         raise HTTPException(status_code=502 if api_key else 409, detail=str(exc)) from None
+
+
+@router.get("/family/setup", dependencies=[Depends(require_local_control)])
+def get_family_setup():
+    from mkv_episode_matcher.media.family_setup import detected_timing_tools
+    from mkv_episode_matcher.media.family_vision import VISION_MODEL
+
+    if getattr(sys, "frozen", False):
+        launcher = (
+            "& '" + sys.executable.replace("'", "''") + "'"
+            if sys.platform == "win32" else shlex.quote(sys.executable)
+        )
+    else:
+        launcher = "uv run --no-sync mkv-match"
+    return {
+        "detected": detected_timing_tools(),
+        "timing_install_command": f"{launcher} family-filter install-timing --confirm-install",
+        "vision_install_command": f"ollama pull {VISION_MODEL}",
+    }
+
+
+class FamilySetupCheck(BaseModel):
+    timing_python: Path | None = None
+    crisper_snapshot: Path | None = None
+
+
+@router.post("/family/setup/check", dependencies=[Depends(require_local_control)])
+def check_family_setup(request: FamilySetupCheck):
+    from mkv_episode_matcher.media.family_filter import FamilyFilterError
+    from mkv_episode_matcher.media.family_setup import check_timing_runtime, check_vision_runtime
+
+    status = {"timing": "Choose an isolated timing runtime.", "vision": ""}
+    if request.timing_python:
+        try:
+            check_timing_runtime(request.timing_python, request.crisper_snapshot)
+            status["timing"] = "CrisperWhisper and Nyra are available offline."
+        except FamilyFilterError:
+            status["timing"] = "Timing packages or model weights are missing. Complete timing setup first."
+    try:
+        check_vision_runtime()
+        status["vision"] = "The local Qwen vision model is ready."
+    except FamilyFilterError as exc:
+        status["vision"] = str(exc)
+    return status
 
 
 @router.post("/config", dependencies=[Depends(require_local_control)])

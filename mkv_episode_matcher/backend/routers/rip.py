@@ -4459,7 +4459,10 @@ def list_rip_jobs(
         ),
         "watcher_attached": False,
         "automatic_family_scan": getattr(config, "automatic_family_scan", False),
-        "family_analyzer_configured": bool(getattr(config, "family_analyzer_path", None)),
+        "family_analyzer_configured": bool(
+            getattr(config, "family_analyzer_path", None)
+            or getattr(config, "family_timing_python", None)
+        ),
         "jobs": [_job_response(job, store) for job in jobs],
     }
 

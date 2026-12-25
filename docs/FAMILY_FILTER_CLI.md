@@ -6,15 +6,42 @@ independently of disc acquisition and produces a staging file.
 
 ## Scan after a rip
 
-In Settings, select a trusted local Family analyzer executable and enable
-**Scan ripped movies for Family edits by default**. Automatic processing must
-be active. The drive card's **Scan this disc for Family edits** setting applies
+In Settings, choose **Set up Family analyzer**. You can use the existing ReScript
+timing tools if detected or install a separate runtime. Then enable **Scan ripped
+movies for Family edits by default**. Automatic processing must be active.
+The drive card's **Scan this disc for Family edits** setting applies
 to the current rip job and exact disc. It can change while ripping. The Family
 worker waits for a completed rip and a confirmed main feature. TV and bonus
 titles continue through the usual pipeline.
 
-The analyzer is an optional local executable, supplied separately. RipWeaver
-starts it with these arguments.
+### Install the optional local tools
+
+1. Use a detected ReScript timing environment, or install [uv](https://docs.astral.sh/uv/getting-started/installation/)
+   and run the timing installation command shown in Settings. On a source
+   checkout the command is `uv run --no-sync mkv-match family-filter install-timing --confirm-install`.
+   It creates a separate Python 3.12 environment, installs CrisperWhisper 2.1.0
+   and Nyra Forced Aligner 0.2.5, and caches the models. Run once. An existing
+   environment is never overwritten. The [CrisperWhisper weights](https://huggingface.co/nyralabs/CrisperWhisper2.0_small)
+   and [Nyra weights](https://huggingface.co/nyralabs/nyra_forced_aligner_en)
+   are optional downloads with their own noncommercial research terms.
+2. [Install and start Ollama](https://ollama.com/download), then run
+   `ollama pull qwen3-vl:4b-instruct`. The scan uses the installed vision model
+   over the local loopback interface. Gemini settings are independent.
+3. Reopen the setup panel, select the detected runtime, choose **Check Family
+   setup**, then save Settings.
+
+The built-in analyzer uses CrisperWhisper for English verbatim transcription,
+Nyra to refine the timings, and local Qwen vision for sampled scene detection
+and contextual dialogue classification. It scans overlapping audio in
+two-minute chunks and visual windows throughout the movie, including silent
+stretches. Vision sampling is once per second and can miss brief content.
+Check the resulting edit list on a short pilot before relying on it. Failed,
+missing or malformed windows prevent the scan from declaring completion.
+
+### Custom analyzers
+
+The advanced custom executable field overrides the built-in analyzer.
+RipWeaver starts the executable with these arguments.
 
 ```text
 --source <verified-original.mkv> --evidence-out <new-private-json>
@@ -22,9 +49,8 @@ starts it with these arguments.
 ```
 
 The executable reads the specified movie, keeps it intact, and writes the
-saved analysis contract below. ReScript's current transcription helper needs a
-wrapper and a visual detector to produce that complete contract. RipWeaver
-checks the edition, duration, track, coverage and edit limits before saving a
+saved analysis contract below. Both analyzer routes check the edition,
+duration, track, coverage and edit limits before saving a
 private `family-revision.json` in the application data directory under
 `orchestration/family-scans/<job-id>/<media-id>/<attempt-id>/`. The original
 remains available for later restores. Use the CLI to review and separately
