@@ -1,5 +1,12 @@
 # Project Status
 
+## 2026-12-25 - Family filtering proposal
+
+The [Family filter plan](FAMILY_FILTER_PLAN.md) describes automatic dialogue
+mutes, conservative scene skips and reversible owner decisions. Start with
+saved timelines and restore behavior, then validate a separate Family MKV.
+AngelFin and EDL exports are optional playback trials. This is a design proposal.
+
 ## 2026-09-15 - Live routing validation blocked by launcher mismatch
 
 - The active launcher's adjacent source is a different checkout without the
