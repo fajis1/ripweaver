@@ -5,6 +5,21 @@ experiment. The first release should work with an ordinary Jellyfin library.
 Use an existing plugin for optional playback filtering. Keep the decisions in
 RipWeaver so that changing players or restoring a scene never requires a new rip.
 
+## Implemented first pass
+
+`mkv-match family-filter` plans from saved detector findings, shows the
+effective edit ranges, saves immutable revisions and renders one explicitly
+authorized staging MKV. No timestamps need to be entered when the detector
+has already supplied findings. The local feature-length detectors, automatic
+handoff after ripping, dashboard controls, and Jellyfin placement are pending.
+
+Start with [the CLI workflow](FAMILY_FILTER_CLI.md). A render with only mutes
+copies the original video stream. Exact scene cuts default to FFV1 lossless
+encoding for supported progressive SDR sources. FFV1 can take more disk space
+and can require Jellyfin transcoding. An explicit H.264 compatibility profile
+uses lossy encoding. Edited audio is decoded, changed and encoded to FLAC.
+The original MKV remains the fidelity reference.
+
 ## What the owner sees
 
 1. Choose **Family filter** once for a movie or as a preset for future movie

@@ -26,6 +26,7 @@ from mkv_episode_matcher.core.config_manager import get_config_manager
 from mkv_episode_matcher.core.datetime_compat import UTC
 from mkv_episode_matcher.core.engine import MatchEngineV2
 from mkv_episode_matcher.core.models import Config
+from mkv_episode_matcher.media.family_cli import app as family_filter_app
 
 app = typer.Typer(
     name="mkv-match",
@@ -39,6 +40,7 @@ Quick Start:
 )
 
 console = Console()
+app.add_typer(family_filter_app, name="family-filter", help="Plan and render a Family MKV")
 
 
 def _prompt_for_replacement_credential(error) -> bool:

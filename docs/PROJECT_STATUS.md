@@ -1,5 +1,17 @@
 # Project Status
 
+## 2026-12-25 - Family filter CLI and renderer
+
+`mkv-match family-filter` now plans and revises edits from saved analysis.
+Optional saved ReScript timings support automatic phrase matches. The confirmed
+one-file renderer copies video for mutes and supports lossless FFV1 scene cuts
+for progressive SDR sources. Automatic feature-length analysis, rip handoff,
+dashboard review, and Jellyfin playback validation remain pending.
+See the [Family filter CLI](FAMILY_FILTER_CLI.md) for the supported workflow.
+Validation passed all 1,254 tests with coverage disabled. Generated clips
+verified stream copy, identical retained frames, stereo mute boundaries and
+collision refusal.
+
 ## 2026-12-25 - Family filtering proposal
 
 The [Family filter plan](FAMILY_FILTER_PLAN.md) describes automatic dialogue

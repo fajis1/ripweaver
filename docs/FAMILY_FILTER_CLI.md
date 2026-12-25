@@ -1,0 +1,103 @@
+# Family filter CLI
+
+RipWeaver can build a separate Family MKV from a saved analysis of one original
+movie MKV. This first implementation starts at the saved findings. It works
+independently of disc acquisition and produces a staging file.
+
+## Prepare and review an edit list
+
+The analysis contract uses the SHA-256 and millisecond duration of the exact
+original and the FFprobe container index of the dialogue track. An illustrative
+report for the saved findings looks like this.
+
+```json
+{
+  "mode": "family-filter-evidence",
+  "schema_version": 1,
+  "source_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "duration_ms": 7200000,
+  "audio_stream_index": 1,
+  "completed_categories": ["sexual_dialogue", "sexual_scene"],
+  "findings": [
+    {
+      "finding_id": "dialogue-1",
+      "start_ms": 60000,
+      "end_ms": 60400,
+      "category": "sexual_dialogue",
+      "uncertain": false
+    },
+    {
+      "finding_id": "scene-1",
+      "start_ms": 102000,
+      "end_ms": 105000,
+      "category": "sexual_scene",
+      "uncertain": true
+    }
+  ]
+}
+```
+
+List a category as completed only when its intended analysis finished. The
+renderer requires dialogue and scene coverage even if a scan found zero edits.
+If `--include-profanity` is set, it also requires profanity coverage. Mutes
+are used for reliable dialogue findings, and skips for scenes and uncertain
+findings. Excessive cuts hold rendering for review.
+
+```powershell
+uv run mkv-match family-filter plan analysis.json --out family-v1.json
+uv run mkv-match family-filter review family-v1.json
+uv run mkv-match family-filter revise family-v1.json --decision restore --finding-id scene-1 --out family-v2.json
+uv run mkv-match family-filter review family-v2.json
+```
+
+The review shows uncertain findings first, followed by their effective edit
+intervals. Use `--start-ms` and `--end-ms` with `--decision restore` and no
+finding ID to restore every edit within a range. You can also apply new bounds
+to a finding with `--decision mute` or `--decision skip`. To undo an edit, use
+the earlier revision. Each new output requires a fresh destination name.
+
+For optional phrase matching pass both `--words words.json` and
+`--word-policy terms.json` to `plan`. The word JSON uses mode
+`family-filter-words`, schema version 1 and the same three binding fields.
+Its `words` list takes the ReScript `text`, `start`, `end` and optional
+`nyraTiming` fields. Keep the times in seconds and on the original movie
+timeline. Drop other ReScript fields from the normalized words. Example rules
+use this format.
+
+```json
+{
+  "mode": "family-filter-word-policy",
+  "schema_version": 1,
+  "rules": [{"phrase": "example phrase", "category": "sexual_dialogue"}]
+}
+```
+
+Matches with usable Nyra timings are padded slightly and muted. Matches with
+unrefined word boundaries get a wider skip and show up as uncertain. Phrase
+matching augments saved analysis. It does not establish contextual or visual
+coverage. Keep the word JSON private because it contains dialogue.
+
+## Render a staged copy
+
+Use the digest shown by `review`, the exact source MKV, explicit FFmpeg and
+FFprobe executable paths and a new file in a separate, existing staging
+directory. Running this command explicitly authorizes the read and staged write.
+
+```powershell
+uv run mkv-match family-filter render family-v2.json original.mkv "staging/Movie - Family.mkv" --revision-sha256 <review-digest> --ffmpeg <ffmpeg-exe> --ffprobe <ffprobe-exe> --confirm-render
+```
+
+The renderer copies video for mute-only editions. It defaults to lossless FFV1
+video when removing scenes. FFV1 preserves the retained decoded pixels and may
+need much more space or need transcoding during playback. For a smaller, more
+compatible file with video compression loss, explicitly choose
+`--cut-profile compatible`. Scene cuts currently require supported progressive
+SDR video, and filtered output requires a zero-start timeline. Check the
+intended source against these limits before a feature-length trial.
+
+An output includes the selected audio track and one video stream. Edited
+audio uses FLAC. Original alternate tracks, subtitles and chapters are omitted.
+The command checks the output streams and duration and runs a full decode before
+promotion. Check the targeted speech and scene boundaries on the intended player
+before library placement. Use a separate Family library to control who has
+access to the original edition.
