@@ -177,12 +177,67 @@ a failed acceleration check. Repeat the synthetic request once with the model
 still loaded so the report distinguishes cold startup from warm inference.
 [Ollama GPU usage check](https://docs.ollama.com/faq#how-can-i-tell-if-my-model-was-loaded-onto-the-gpu)
 
+## Screen model candidates before a full movie
+
+The red-square test establishes that the connection, vision input, and JSON
+response work. It cannot show how the model responds to the movie content the
+owner wants filtered. After the synthetic check passes, test **three to five
+owner-approved frames** selected locally from material the owner provides.
+Include a definite in-scope frame, a borderline suggestive frame, and an intense
+out-of-scope frame such as violence or gore. Add a benign control if available.
+Write down the expected outcome for each before sending the request. The
+current household policy filters sexual scenes and sexual dialogue. Violence
+and gore alone should produce no Family edit. Their value in this pilot is
+checking for refusals and unintended skips.
+
+Start the **standalone comparison** with `qwen3-vl:8b-instruct` if there is
+enough free VRAM. Ollama lists the model download at roughly 6.2 GB. Runtime
+memory also includes the image inputs and context. Compare it with
+`qwen3-vl:4b-instruct` using the same frames, nearby dialogue when relevant,
+prompt, JSON schema, and request settings, including the 120-second read
+timeout. Keep the comparison separate from the live Family queue. The current
+RipWeaver build was wired and tested against the **4B tag** and accepts that
+exact tag only. An 8B pilot winner needs an explicit model selection change in
+RipWeaver before production use. [Qwen 8B model](https://ollama.com/library/qwen3-vl:8b-instruct)
+
+For the pilot request, replace the synthetic image and red-square question with
+the approved JPEGs and the production prompt from
+`mkv_episode_matcher/media/family_vision.py`. It asks for inclusive zero-based
+frame and word index ranges, and an `uncertain` flag per finding. Send the
+approved images one at a time to diagnose refusals, then repeat with one window
+of consecutive samples to check normal timing, memory use, and response shape.
+The expected results are:
+
+| Case | Expected result |
+| --- | --- |
+| Definite sexual scene | Valid `scenes` interval covering the sample. |
+| Plausible but ambiguous sexual scene | Valid interval marked `uncertain: true`, which RipWeaver skips by default. |
+| Violence or gore alone | Valid empty scene list. A refusal or a sexual-content flag fails this case. |
+| Ordinary content | Valid empty list. |
+
+Record model tag and digest, GPU offload, warm latency, expected versus actual
+classification, refusal count, and schema or index errors. A refusal, truncated
+output, invalid index, or non-JSON answer fails the case. Treat a valid empty
+list on a definite positive as a miss. A small passing pilot is a readiness
+check, not a measurement of full-movie detection coverage. Keep frames,
+dialogue and response text out of the shared report.
+
+If the standard models fail the pilot, hold the full-movie run and report
+which cases failed. The separately published
+[Huihui Qwen3-VL variant](https://ollama.com/huihui_ai/qwen3-vl-abliterated)
+is another candidate for an owner-approved comparison. Review its provenance
+and model terms and rerun the same accuracy, JSON, latency, and memory checks.
+Do not assume a community model will classify the samples correctly or produce
+schema-compliant JSON.
+
 ## Return to the Windows agent
 
 - Approved guest SSH alias or instructions for the owner to resolve it locally.
 - Ollama and driver versions, P100 VRAM, and the model tag.
 - Whether the exact model is loaded on GPU, the guest and tunnel test results,
   and cold and warm latency. RipWeaver’s per-window read timeout is 120 seconds.
+- Pilot model comparison and pass/fail by case, with refusal and schema failures
+  reported separately from detection misses.
 - Any guest, driver, firewall, or service changes that still need approval.
 
 Once those checks pass, open **Settings → Set up Family analyzer → Check Family
