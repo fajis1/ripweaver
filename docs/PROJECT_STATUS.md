@@ -7,7 +7,9 @@ approved English audio track, runs the offline CrisperWhisper and Nyra
 runtime, and saves a private original-timeline word list. The separate
 `family-filter find-dialogue` command converts saved word and phrase
 matches into timed candidates without requesting visual inference or
-claiming a completed Family edit plan. Focused validation passed 14 tests.
+claiming a completed Family edit plan. Focused validation passed 15 tests,
+including the full-track command's explicit read confirmation. The full
+suite passed 1,266 tests.
 
 ## 2026-12-25 - Family vision window compatibility
 

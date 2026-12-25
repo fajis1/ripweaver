@@ -131,3 +131,48 @@ def test_confirmed_cli_writes_private_and_safe_reports(
     assert mock_collect.call_args.kwargs["sampling_mode"] == "intro"
     assert mock_collect.call_args.kwargs["intro_start_seconds"] == 120
     assert mock_collect.call_args.kwargs["preferred_stream_index"] == 2
+
+
+@patch("mkv_episode_matcher.media.family_transcript.collect_full_family_transcript")
+@patch("mkv_episode_matcher.media.family_setup.check_timing_runtime")
+@patch("mkv_episode_matcher.core.providers.asr.get_asr_provider")
+def test_family_full_routes_only_after_explicit_confirmation(
+    mock_asr, check, collect, tmp_path
+):
+    media, probe = _inputs(tmp_path)
+    tools = {name: tmp_path / f"{name}.exe" for name in ("python", "ffmpeg", "ffprobe")}
+    for tool in tools.values():
+        tool.touch()
+    args = [
+        "collect-transcripts",
+        str(media),
+        "--media-id",
+        "feature-01",
+        "--probe-report",
+        str(probe),
+        "--sampling-mode",
+        "family-full",
+        "--family-timing-python",
+        str(tools["python"]),
+        "--ffmpeg-path",
+        str(tools["ffmpeg"]),
+        "--ffprobe-path",
+        str(tools["ffprobe"]),
+        "--report-out",
+        str(tmp_path / "private.json"),
+        "--metrics-out",
+        str(tmp_path / "metrics.json"),
+    ]
+    rejected = CliRunner().invoke(app, args)
+    assert rejected.exit_code == 2
+    check.assert_not_called()
+    collect.assert_not_called()
+
+    collect.return_value = {"word_count": 42}
+    accepted = CliRunner().invoke(app, [*args, "--confirm-read"])
+    assert accepted.exit_code == 0, accepted.stdout
+    check.assert_called_once_with(tools["python"], None)
+    collect.assert_called_once()
+    assert collect.call_args.kwargs["source"] == media
+    assert "word_count" in accepted.stdout
+    mock_asr.assert_not_called()
