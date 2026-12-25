@@ -8,8 +8,17 @@ prompt tokens exceeded the configured 8,192-token context. The analyzer now
 uses six-second windows at the same one-frame-per-second sampling rate.
 The 8B comparison model returned the expected red-square classification.
 The 4B model returned valid JSON with the finding under dialogue. The default
-model remains unchanged while the real-frame comparison is pending.
+model stayed in place for the real-frame comparison.
 All 15 focused Family tests passed.
+
+The approved five-frame visual pilot later completed over the private
+tunnel. Both models returned valid keep decisions on all five frames,
+with no refusals or schema errors. The pilot did not contain a verified
+positive, so it establishes transport and response validity only.
+Windows request times were 4.1–13.7 seconds for 8B and 37.6–51.5 seconds
+for 4B. Ollama reported full GPU residency for 8B and partial residency
+for 4B immediately after the pilot. The default model was kept. No
+full-movie analysis or Family render was started.
 
 ## 2026-12-25 - Family analyzer setup and local scan
 
