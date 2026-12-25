@@ -1568,7 +1568,7 @@ def collect_transcripts(
         str,
         typer.Option(
             "--sampling-mode",
-            help="standard uses 25/50/75%; intro samples one reviewed start time",
+            help="standard uses 25/50/75%; intro samples one start; family-full times one complete track",
         ),
     ] = "standard",
     intro_start_seconds: Annotated[
@@ -1587,6 +1587,15 @@ def collect_transcripts(
             help="Try this saved FFprobe stream index first",
         ),
     ] = None,
+    timing_python: Annotated[
+        Path | None, typer.Option("--family-timing-python", help="Isolated CrisperWhisper and Nyra Python")
+    ] = None,
+    crisper_snapshot: Annotated[
+        Path | None, typer.Option("--family-crisper-snapshot", help="Optional cached CrisperWhisper snapshot")
+    ] = None,
+    ffprobe_path: Annotated[
+        Path | None, typer.Option("--ffprobe-path", help="FFprobe executable for family-full")
+    ] = None,
     confirm_read: Annotated[
         bool,
         typer.Option(
@@ -1595,7 +1604,7 @@ def collect_transcripts(
         ),
     ] = False,
 ):
-    """Collect private CPU Whisper windows from explicitly approved MKVs."""
+    """Collect private CPU Whisper timings from explicitly approved MKVs."""
 
     from mkv_episode_matcher.core.providers.asr import get_asr_provider
     from mkv_episode_matcher.media.probe import ProbeDataError, load_ffprobe_payload
@@ -1610,13 +1619,22 @@ def collect_transcripts(
         write_safe_metrics_report,
     )
 
+    family_full = sampling_mode == "family-full"
     console.print(
         Panel(
-            "EXPLICIT READ-ONLY MEDIA ACCESS\n"
-            "Reads only the listed MKVs, sequentially, and creates temporary WAV "
-            "samples that are removed after the batch.\n"
-            "Uses one CPU ASR model and saved FFprobe metadata. No media discovery, "
-            "rename, move, delete, transcode, provider request, or Gemini call."
+            (
+                "EXPLICIT READ-ONLY MEDIA ACCESS\n"
+                "Times one complete dialogue track offline with CrisperWhisper and Nyra. "
+                "Temporary WAVs are removed. No images or dialogue are sent to a provider."
+            )
+            if family_full
+            else (
+                "EXPLICIT READ-ONLY MEDIA ACCESS\n"
+                "Reads only the listed MKVs, sequentially, and creates temporary WAV "
+                "samples that are removed after the batch.\n"
+                "Uses one CPU ASR model and saved FFprobe metadata. No media discovery, "
+                "rename, move, delete, transcode, provider request, or Gemini call."
+            )
         )
     )
     media_ids = media_ids or []
@@ -1632,6 +1650,34 @@ def collect_transcripts(
             "Review the exact inputs and repeat with --confirm-read.[/yellow]"
         )
         raise typer.Exit(code=2)
+
+    if family_full:
+        from mkv_episode_matcher.media.family_filter import FamilyFilterError
+        from mkv_episode_matcher.media.family_setup import check_timing_runtime
+        from mkv_episode_matcher.media.family_transcript import collect_full_family_transcript
+        from mkv_episode_matcher.media.ffprobe_runner import FFprobeError, resolve_ffprobe_path
+
+        try:
+            if len(media_paths) != 1 or timing_python is None:
+                raise FamilyFilterError("family-full needs one MKV and --family-timing-python")
+            if report_out == Path("transcripts.private.json") or metrics_out == Path("transcripts.metrics.json"):
+                raise FamilyFilterError("Specify a new private --report-out and a separate --metrics-out")
+            validate_new_report_paths(report_out, metrics_out)
+            check_timing_runtime(timing_python, crisper_snapshot)
+            metrics = collect_full_family_transcript(
+                source=media_paths[0], media_id=media_ids[0],
+                media=load_ffprobe_payload(probe_reports[0]), report_out=report_out,
+                metrics_out=metrics_out, ffmpeg=resolve_ffmpeg_path(ffmpeg_path),
+                ffprobe=resolve_ffprobe_path(ffprobe_path), timing_python=timing_python,
+                snapshot=crisper_snapshot, preferred_stream=preferred_audio_stream,
+                progress=lambda end,total: typer.echo(f"Dialogue timing coverage: {100 * end // total}%"),
+            )
+        except (FamilyFilterError, FFprobeError, TranscriptBatchError, ProbeDataError, OSError) as exc:
+            message = str(exc) if isinstance(exc, FamilyFilterError) else type(exc).__name__
+            typer.echo(f"Family transcript stopped: {message}", err=True)
+            raise typer.Exit(code=1) from None
+        typer.echo(json.dumps(metrics))
+        return
 
     try:
         validate_new_report_paths(report_out, metrics_out)

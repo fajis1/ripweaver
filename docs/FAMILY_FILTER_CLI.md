@@ -63,6 +63,27 @@ the Family analyzer uses its own local configuration.
 
 ## Prepare and review an edit list
 
+### Collect the complete dialogue track separately
+
+After approving one exact MKV for local audio analysis, make its sanitized
+FFprobe report with `probe-mkv`. Run `collect-transcripts --sampling-mode
+family-full` with that report, one media ID, the configured
+`--family-timing-python`, and `--confirm-read`. Supply a new private
+`--report-out` and a separate `--metrics-out`. Use
+`--family-crisper-snapshot` if you reuse a ReScript model folder, or
+`--preferred-audio-stream` if you have reviewed an English dialogue track.
+
+This mode runs CrisperWhisper and Nyra over overlapping chunks of the
+complete track. The report uses original movie offsets and records which
+words have aligned boundaries. It does not start Ollama or upload dialogue.
+Keep the word timeline out of Git. It can be reused for multiple local rules.
+
+Run `mkv-match family-filter find-dialogue words.json terms.json --out
+dialogue-candidates.json` to locate matches from the saved word and policy
+formats below. It writes timed candidates without quoting the transcript.
+These are vocabulary matches, with broader context and visual review still
+pending. The report does not authorize or qualify a complete Family render.
+
 The analysis contract uses the SHA-256 and millisecond duration of the exact
 original and the FFprobe container index of the dialogue track. An illustrative
 report for the saved findings looks like this.

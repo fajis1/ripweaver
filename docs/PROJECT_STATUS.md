@@ -1,5 +1,14 @@
 # Project Status
 
+## 2026-12-25 - Local full-movie dialogue timing
+
+`collect-transcripts --sampling-mode family-full` reads one explicitly
+approved English audio track, runs the offline CrisperWhisper and Nyra
+runtime, and saves a private original-timeline word list. The separate
+`family-filter find-dialogue` command converts saved word and phrase
+matches into timed candidates without requesting visual inference or
+claiming a completed Family edit plan. Focused validation passed 14 tests.
+
 ## 2026-12-25 - Family vision window compatibility
 
 The P100 accepted a six-frame synthetic request over the private Windows

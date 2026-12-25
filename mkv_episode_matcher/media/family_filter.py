@@ -231,8 +231,10 @@ def load_record(path: Path, schema: type[Record]) -> tuple[Record, str]:
         raise FamilyFilterError("Could not read family filter JSON") from exc
 
 
-def write_record(path: Path, record: FamilyRecord) -> str:
-    raw = (record.model_dump_json(indent=2) + "\n").encode("utf-8")
+def write_record(path: Path, record: FamilyRecord, *, compact: bool = False) -> str:
+    raw = (
+        record.model_dump_json(indent=None if compact else 2, by_alias=True) + "\n"
+    ).encode("utf-8")
     if len(raw) > MAX_JSON_BYTES:
         raise FamilyFilterError("Family filter JSON exceeds the size limit")
     try:

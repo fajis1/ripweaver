@@ -8,6 +8,8 @@ import os
 import subprocess
 import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -49,6 +51,27 @@ class TimedWord:
     start_ms: int
     end_ms: int
     aligned: bool
+
+
+def owned_chunk_words(words: list[TimedWord], start: int, end: int) -> list[TimedWord]:
+    return [
+        word for word in words if 2 * start <= word.start_ms + word.end_ms < 2 * end
+    ]
+
+
+def merge_chunk_words(previous: list[TimedWord], current: list[TimedWord]) -> None:
+    """Reconcile a word placed on opposite sides of one overlap seam."""
+    if previous and current:
+        last, first = previous[-1], current[0]
+        if (
+            last.text.strip(".,!? ").casefold() == first.text.strip(".,!? ").casefold()
+            and abs(last.start_ms - first.start_ms) <= 200
+            and min(last.end_ms, first.end_ms) > max(last.start_ms, first.start_ms)
+        ):
+            if first.aligned and not last.aligned:
+                previous[-1] = first
+            current = current[1:]
+    previous.extend(current)
 
 
 def timing_command(python: Path, snapshot: Path | None) -> list[str]:
@@ -184,6 +207,54 @@ class LocalMovieAnalysis:
         self.environment = environment
         self.stop = stop
 
+    @contextmanager
+    def _timing_process(self, attempt: Path) -> Iterator:
+        with subprocess.Popen(
+            self.command,
+            cwd=attempt,
+            env=self.environment,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ) as timing:
+            try:
+                yield timing
+            finally:
+                if timing.poll() is None:
+                    timing.kill()
+
+    def transcribe(
+        self,
+        source: Path,
+        attempt: Path,
+        *,
+        duration: int,
+        audio_index: int,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> list[TimedWord]:
+        """Collect the full selected track without initializing a vision client."""
+        deadline = time.monotonic() + _MAX_SCAN_SECONDS
+        transcript: list[TimedWord] = []
+        with self._timing_process(attempt) as timing:
+            for start in range(0, duration, CHUNK_MS):
+                end = min(duration, start + CHUNK_MS)
+                words = self._transcribe_chunk(
+                    timing,
+                    source,
+                    attempt,
+                    start=start,
+                    duration=duration,
+                    audio_index=audio_index,
+                    deadline=deadline,
+                )
+                merge_chunk_words(transcript, owned_chunk_words(words, start, end))
+                if progress is not None:
+                    progress(end, duration)
+        return sorted(transcript, key=lambda word: word.start_ms)
+
     def scan(
         self,
         source: Path,
@@ -195,58 +266,39 @@ class LocalMovieAnalysis:
     ) -> tuple[Finding, ...]:
         deadline = time.monotonic() + _MAX_SCAN_SECONDS
         findings = []
-        with (
-            LocalVision() as vision,
-            subprocess.Popen(
-                self.command,
-                cwd=attempt,
-                env=self.environment,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                encoding="utf-8",
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            ) as timing,
-        ):
-            try:
-                vision.check()
-                for start in range(0, duration, CHUNK_MS):
-                    findings.extend(
-                        self._scan_chunk(
-                            timing,
-                            vision,
-                            source,
-                            attempt,
-                            start=start,
-                            duration=duration,
-                            audio_index=audio_index,
-                            video_index=video_index,
-                            deadline=deadline,
-                        )
+        with LocalVision() as vision, self._timing_process(attempt) as timing:
+            vision.check()
+            for start in range(0, duration, CHUNK_MS):
+                findings.extend(
+                    self._scan_chunk(
+                        timing,
+                        vision,
+                        source,
+                        attempt,
+                        start=start,
+                        duration=duration,
+                        audio_index=audio_index,
+                        video_index=video_index,
+                        deadline=deadline,
                     )
-                    if len(findings) > 5000:
-                        raise FamilyFilterError(
-                            "The movie exceeded the Family finding limit"
-                        )
-            finally:
-                if timing.poll() is None:
-                    timing.kill()
+                )
+                if len(findings) > 5000:
+                    raise FamilyFilterError(
+                        "The movie exceeded the Family finding limit"
+                    )
         return tuple(findings)
 
-    def _scan_chunk(
+    def _transcribe_chunk(
         self,
         timing,
-        vision: LocalVision,
         source: Path,
         attempt: Path,
         *,
         start: int,
         duration: int,
         audio_index: int,
-        video_index: int,
         deadline: float,
-    ) -> list[Finding]:
+    ) -> list[TimedWord]:
         self._check_stop(deadline)
         left = max(0, start - OVERLAP_MS)
         right = min(duration, start + CHUNK_MS + OVERLAP_MS)
@@ -280,7 +332,30 @@ class LocalMovieAnalysis:
                         "The local timing runtime stopped before returning words"
                     )
                 self.stop.wait(0.25)
-            words = _read_words(timed, left, right)
+            return _read_words(timed, left, right)
+
+    def _scan_chunk(
+        self,
+        timing,
+        vision: LocalVision,
+        source: Path,
+        attempt: Path,
+        *,
+        start: int,
+        duration: int,
+        audio_index: int,
+        video_index: int,
+        deadline: float,
+    ) -> list[Finding]:
+        words = self._transcribe_chunk(
+            timing,
+            source,
+            attempt,
+            start=start,
+            duration=duration,
+            audio_index=audio_index,
+            deadline=deadline,
+        )
         findings = []
         for window in range(start, min(start + CHUNK_MS, duration), WINDOW_MS):
             self._check_stop(deadline)

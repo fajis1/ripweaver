@@ -105,6 +105,41 @@ def plan(
     typer.echo(digest)
 
 
+@app.command("find-dialogue")
+def find_dialogue(
+    words_file: Path,
+    policy_file: Path,
+    output: Annotated[
+        Path, typer.Option("--out", help="New dialogue-free candidate evidence JSON")
+    ],
+) -> None:
+    """Find vocabulary hits from saved word timings without reading the MKV."""
+    from mkv_episode_matcher.media.family_words import (
+        WordPolicy,
+        WordTimeline,
+        add_word_findings,
+    )
+
+    try:
+        timeline, _ = load_record(words_file, WordTimeline)
+        policy, _ = load_record(policy_file, WordPolicy)
+        base = FamilyEvidence(
+            mode="family-filter-evidence",
+            schema_version=1,
+            source_sha256=timeline.source_sha256,
+            duration_ms=timeline.duration_ms,
+            audio_stream_index=timeline.audio_stream_index,
+            completed_categories=(),
+            findings=(),
+        )
+        evidence = add_word_findings(base, timeline, policy)
+        write_record(output, evidence)
+    except (FamilyFilterError, ValidationError) as exc:
+        _abort(exc)
+        return
+    typer.echo(f"Saved {len(evidence.findings)} dialogue candidates for review.")
+
+
 @app.command("review")
 def review(revision_file: Path) -> None:
     """List the findings and effective edit intervals on the source timeline."""
