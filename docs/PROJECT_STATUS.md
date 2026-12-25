@@ -8,6 +8,10 @@ discover the existing ReScript timing runtime and check readiness. There is
 also an optional installer command for a separate timing environment and an
 Ollama download link in the Windows installer. No model weights are bundled.
 See the [Family setup steps](FAMILY_FILTER_CLI.md#install-the-optional-local-tools).
+The frontend build, NSIS compile with a synthetic payload, and all 1,263 tests
+passed. The existing timing runtime recognized and aligned all seven words in
+a generated speech fixture. Vision handoff was exercised with simulated model
+responses. No feature-length movie or live vision model was used in validation.
 
 ## 2026-12-25 - Family scan controls and Gemini catalog refresh
 
