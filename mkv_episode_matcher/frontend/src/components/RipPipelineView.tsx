@@ -243,11 +243,15 @@ interface OrchestrationJob {
   pipeline_handoff_status?: string;
   pipeline_handoff_pending_title_count?: number;
   pipeline_queued_title_count?: number;
+  family_scan_preferences?: Record<string, boolean>;
+  family_scan_states?: Record<string, string>;
 }
 
 interface JobDashboard {
   automatic_processing_enabled: boolean;
   automatic_eject_after_rip: boolean;
+  automatic_family_scan?: boolean;
+  family_analyzer_configured?: boolean;
   watcher_attached: boolean;
   jobs: OrchestrationJob[];
 }
@@ -991,6 +995,7 @@ const RipPipelineView = ({ onOpenSettings, onOpenDashboard, queueOnly = false, a
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [controlling, setControlling] = useState(false);
+  const [savingFamilyScan, setSavingFamilyScan] = useState<Record<string, boolean>>({});
   const [geminiProgress, setGeminiProgress] = useState<Record<string, string>>({});
   const [sceneDescriptionDrafts, setSceneDescriptionDrafts] = useState<Record<string, string>>({});
   const [submittingSceneReviewId, setSubmittingSceneReviewId] = useState<string | null>(null);
@@ -1070,6 +1075,33 @@ const RipPipelineView = ({ onOpenSettings, onOpenDashboard, queueOnly = false, a
   const [identificationAudits, setIdentificationAudits] = useState<Record<string, DiscIdentificationAudit>>({});
   const [identificationAuditErrors, setIdentificationAuditErrors] = useState<Record<string, string>>({});
   const [loadingIdentificationAudit, setLoadingIdentificationAudit] = useState<string | null>(null);
+
+  const saveFamilyScan = async (jobId: string, fingerprint: string, enabled: boolean) => {
+    const key = `${jobId}:${fingerprint}`;
+    setSavingFamilyScan((current) => ({ ...current, [key]: true }));
+    setError('');
+    try {
+      const response = await fetch(`/rip/jobs/${encodeURIComponent(jobId)}/family-scan`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': `family-${crypto.randomUUID()}` },
+        body: JSON.stringify({ disc_fingerprint: fingerprint, enabled }),
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(typeof payload.detail === 'string' ? payload.detail : 'Could not save the Family scan choice.');
+      setJobDashboard((current) => current ? {
+        ...current,
+        jobs: current.jobs.map((job) => job.job_id === jobId ? {
+          ...job,
+          family_scan_preferences: payload.family_scan_preferences,
+          family_scan_states: payload.family_scan_states,
+        } : job),
+      } : current);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : 'Could not save the Family scan choice.');
+    } finally {
+      setSavingFamilyScan((current) => ({ ...current, [key]: false }));
+    }
+  };
 
   const loadIdentificationAudit = async (discFingerprint: string) => {
     setLoadingIdentificationAudit(discFingerprint);
@@ -3996,6 +4028,14 @@ const RipPipelineView = ({ onOpenSettings, onOpenDashboard, queueOnly = false, a
               ));
               const earlierActiveJob = currentDiscJobs.find((candidate) => candidate.job_id !== job?.job_id && ['authorized', 'queued', 'running', 'pause_requested'].includes(candidate.state));
               const driveFingerprint = drive.current_disc_fingerprint ?? job?.preview?.jobs.map((item) => item.staging_destination.match(/(?:^|\/)([0-9a-f]{16})(?:\/|$)/)?.[1]).find((value): value is string => Boolean(value));
+              const familyFingerprint = drive.current_disc_fingerprint ?? job?.preview?.jobs
+                .filter((item) => item.drive_index === drive.drive_index)
+                .map((item) => item.staging_destination.match(/(?:^|\/)([0-9a-f]{16})(?:\/|$)/)?.[1])
+                .find((value): value is string => Boolean(value));
+              const familyScanEnabled = familyFingerprint && job
+                ? job.family_scan_preferences?.[familyFingerprint] ?? Boolean(jobDashboard?.automatic_family_scan)
+                : false;
+              const familyScanState = familyFingerprint && job ? job.family_scan_states?.[familyFingerprint] : undefined;
               const drivePipelineItems = (pipelineQueue?.items ?? []).filter((item) => driveFingerprint && item.disc_fingerprint === driveFingerprint);
               const preparedMatchingScope = driveFingerprint
                 ? pipelineQueue?.disc_matching_scopes?.find((scope) => scope.disc_fingerprint === driveFingerprint)
@@ -4280,6 +4320,32 @@ const RipPipelineView = ({ onOpenSettings, onOpenDashboard, queueOnly = false, a
                     <div className="rounded-lg border border-amber-400/30 bg-amber-400/10 p-3 text-sm text-amber-100">
                       <div className="font-semibold">{physicalDriveOperation ?? 'MakeMKV is reading this drive'}</div>
                       <div className="mt-1 text-xs text-amber-100/75">RipWeaver has reserved this exact drive for the operation shown above. Other physical work waits until it finishes.</div>
+                    </div>
+                  )}
+                  {drive.has_disc && job && familyFingerprint && previewHasDiscFingerprint(job.preview, familyFingerprint)
+                    && (['awaiting_review', 'authorized', 'queued', 'running', 'pause_requested', 'paused'].includes(job.state)
+                      || (job.state === 'completed' && familyScanEnabled && familyScanState === 'waiting')) && (
+                    <label className="flex items-start gap-2 rounded-lg border border-[var(--border-color)] p-3 text-sm">
+                      <input type="checkbox" className="mt-1" checked={Boolean(familyScanEnabled)}
+                        disabled={Boolean(savingFamilyScan[`${job.job_id}:${familyFingerprint}`])}
+                        onChange={(event) => void saveFamilyScan(job.job_id, familyFingerprint, event.target.checked)} />
+                      <span>
+                        Scan this disc for Family edits
+                        <span className="block text-xs text-[var(--text-muted)]">
+                          {familyScanEnabled && !jobDashboard?.family_analyzer_configured
+                            ? 'Choose a local Family analyzer in Settings to start a scan.'
+                            : 'Runs after ripping and main feature identification.'}
+                        </span>
+                      </span>
+                    </label>
+                  )}
+                  {job?.state === 'completed' && familyScanEnabled && familyScanState && familyScanState !== 'skipped' && (
+                    <div className="rounded-lg border border-[var(--border-color)] p-3 text-sm" role="status">
+                      {familyScanState === 'ready' ? 'Family edit list ready'
+                        : familyScanState === 'scanning' ? 'Scanning the verified movie for Family edits'
+                          : familyScanState === 'failed' ? 'Family scan needs attention'
+                            : !jobDashboard?.family_analyzer_configured ? 'Family scan needs a local analyzer'
+                              : 'Family scan waiting for main feature identification'}
                     </div>
                   )}
                   {drive.has_disc && job?.state === 'running' && (

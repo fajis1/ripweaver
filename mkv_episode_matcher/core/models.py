@@ -121,6 +121,8 @@ class Config(BaseModel):
     )
     automatic_processing_enabled: bool = False
     automatic_eject_after_rip: bool = False
+    automatic_family_scan: bool = False
+    family_analyzer_path: Path | None = None
     automatic_gemini_ambiguity_fallback: bool = False
     automatic_gemini_movie_classification: bool = Field(
         default=False,
@@ -179,6 +181,7 @@ class Config(BaseModel):
         "ffmpeg_path",
         "ffprobe_path",
         "tesseract_path",
+        "family_analyzer_path",
     )
     @classmethod
     def normalize_optional_path(cls, value):

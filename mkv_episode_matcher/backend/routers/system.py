@@ -2,6 +2,7 @@ import hashlib
 import json
 import shutil
 import string
+import sys
 import threading
 import time
 from pathlib import Path
@@ -224,6 +225,12 @@ def _validate_executable_paths(config) -> dict[str, str]:
         "tesseract_path": {"tesseract.exe", "tesseract"},
     }
     errors = {}
+    analyzer = config.family_analyzer_path
+    if analyzer is not None and (
+        not analyzer.is_absolute() or not analyzer.is_file()
+        or (sys.platform == "win32" and analyzer.suffix.lower() != ".exe")
+    ):
+        errors["family_analyzer_path"] = "Select an existing local analyzer executable by absolute path."
     for field, names in expected_names.items():
         path = getattr(config, field)
         if path is None:
@@ -261,7 +268,20 @@ def get_config():
     return _public_config(manager.load())
 
 
-@router.post("/config")
+@router.post("/gemini/models/refresh", dependencies=[Depends(require_local_control)])
+def refresh_gemini_models():
+    from mkv_episode_matcher.core.environment import load_environment_settings
+    from mkv_episode_matcher.media.gemini_catalog import GeminiCatalogError, list_gemini_models
+
+    settings = load_environment_settings()
+    api_key = settings.gemini_primary_api_key or settings.gemini_paid_api_key
+    try:
+        return {"models": list_gemini_models(api_key)}
+    except GeminiCatalogError as exc:
+        raise HTTPException(status_code=502 if api_key else 409, detail=str(exc)) from None
+
+
+@router.post("/config", dependencies=[Depends(require_local_control)])
 def update_config(config_data: dict):
     """Update non-secret configuration and locally store submitted credentials."""
     from mkv_episode_matcher.core.config_manager import (

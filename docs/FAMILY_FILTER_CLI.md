@@ -4,6 +4,37 @@ RipWeaver can build a separate Family MKV from a saved analysis of one original
 movie MKV. This first implementation starts at the saved findings. It works
 independently of disc acquisition and produces a staging file.
 
+## Scan after a rip
+
+In Settings, select a trusted local Family analyzer executable and enable
+**Scan ripped movies for Family edits by default**. Automatic processing must
+be active. The drive card's **Scan this disc for Family edits** setting applies
+to the current rip job and exact disc. It can change while ripping. The Family
+worker waits for a completed rip and a confirmed main feature. TV and bonus
+titles continue through the usual pipeline.
+
+The analyzer is an optional local executable, supplied separately. RipWeaver
+starts it with these arguments.
+
+```text
+--source <verified-original.mkv> --evidence-out <new-private-json>
+--source-sha256 <sha256> --duration-ms <milliseconds> --audio-stream-index <index>
+```
+
+The executable reads the specified movie, keeps it intact, and writes the
+saved analysis contract below. ReScript's current transcription helper needs a
+wrapper and a visual detector to produce that complete contract. RipWeaver
+checks the edition, duration, track, coverage and edit limits before saving a
+private `family-revision.json` in the application data directory under
+`orchestration/family-scans/<job-id>/<media-id>/<attempt-id>/`. The original
+remains available for later restores. Use the CLI to review and separately
+authorize rendering for that revision.
+
+**Update AI models** in Settings lists compatible models from Google's
+catalog using the saved Gemini credential. Choose the preferred model and
+save Settings. The refresh sends only a catalog request with credentials, and
+the Family analyzer uses its own local configuration.
+
 ## Prepare and review an edit list
 
 The analysis contract uses the SHA-256 and millisecond duration of the exact

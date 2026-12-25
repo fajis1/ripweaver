@@ -1,5 +1,15 @@
 # Project Status
 
+## 2026-12-25 - Family scan controls and Gemini catalog refresh
+
+The drive card supports a durable per-job, per-disc Family scan preference that
+can change during ripping. A completed rip hands the verified original to the
+configured local analyzer after a confirmed movie identification. The worker
+saves a validated revision for the existing renderer. A compatible analyzer is
+required. RipWeaver does not yet bundle the feature-length analysis models or
+automatically publish render outputs. Settings can refresh the Gemini catalog
+and keeps the selected model until the owner saves a new one.
+
 ## 2026-12-25 - Family filter CLI and renderer
 
 `mkv-match family-filter` now plans and revises edits from saved analysis.

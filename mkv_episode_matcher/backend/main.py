@@ -21,6 +21,7 @@ from mkv_episode_matcher.backend.dependencies import (
     stop_windows_drive_events,
 )
 from mkv_episode_matcher.backend.downstream_worker import DownstreamWorker
+from mkv_episode_matcher.backend.family_scan import FamilyScanWorker
 from mkv_episode_matcher.backend.routers import (
     acquisition,
     catalogue,
@@ -50,6 +51,7 @@ from mkv_episode_matcher.pipeline_queue import (
 )
 
 _downstream_worker: DownstreamWorker | None = None
+_family_scan_worker: FamilyScanWorker | None = None
 _catalogue_contribution_worker: CatalogueContributionWorker | None = None
 UVICORN_GRACEFUL_SHUTDOWN_SECONDS = 15
 
@@ -277,6 +279,10 @@ async def startup_event():
             len(reconciled_pipeline),
         )
     _arm_startup_queue_resume(config, pipeline_store)
+    if not automatic_rip_startup_held():
+        global _family_scan_worker
+        _family_scan_worker = FamilyScanWorker(get_orchestration_store(), pipeline_store)
+        _family_scan_worker.start()
     if start_windows_drive_events():
         logger.info("Windows optical-drive event watcher attached")
     else:
@@ -358,7 +364,7 @@ async def startup_event():
 
 @app.on_event("shutdown")
 async def shutdown_event():
-    global _catalogue_contribution_worker, _downstream_worker
+    global _catalogue_contribution_worker, _downstream_worker, _family_scan_worker
     cancel_startup_queue_resume()
     if _catalogue_contribution_worker is not None:
         _catalogue_contribution_worker.stop()
@@ -366,6 +372,9 @@ async def shutdown_event():
     if _downstream_worker is not None:
         _downstream_worker.stop()
         _downstream_worker = None
+    if _family_scan_worker is not None:
+        _family_scan_worker.stop()
+        _family_scan_worker = None
     stop_windows_drive_events()
     try:
         shutdown = shutdown_makemkv_process_control()

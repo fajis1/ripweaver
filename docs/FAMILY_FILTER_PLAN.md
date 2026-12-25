@@ -10,8 +10,10 @@ RipWeaver so that changing players or restoring a scene never requires a new rip
 `mkv-match family-filter` plans from saved detector findings, shows the
 effective edit ranges, saves immutable revisions and renders one explicitly
 authorized staging MKV. No timestamps need to be entered when the detector
-has already supplied findings. The local feature-length detectors, automatic
-handoff after ripping, dashboard controls, and Jellyfin placement are pending.
+has already supplied findings. Settings and the drive card can schedule a
+configured local analyzer after a completed movie rip. A bundled feature-length
+detector, dashboard edit review, automatic rendering and Jellyfin placement are
+pending.
 
 Start with [the CLI workflow](FAMILY_FILTER_CLI.md). A render with only mutes
 copies the original video stream. Exact scene cuts default to FFV1 lossless

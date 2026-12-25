@@ -33,6 +33,8 @@ interface Config {
     remember_last_handbrake_profile: boolean;
     automatic_processing_enabled: boolean;
     automatic_eject_after_rip: boolean;
+    automatic_family_scan?: boolean;
+    family_analyzer_path?: string;
     automatic_gemini_ambiguity_fallback: boolean;
     automatic_organization_enabled: boolean;
     thediscdb_lookup_enabled: boolean;
@@ -186,6 +188,25 @@ const SettingsView: React.FC = () => {
     const [catalogueStatusError, setCatalogueStatusError] = useState<string | null>(null);
     const [connectingCatalogue, setConnectingCatalogue] = useState(false);
     const [pendingCredentialTarget, setPendingCredentialTarget] = useState<string | null>(null);
+    const [geminiModels, setGeminiModels] = useState(GEMINI_MODEL_OPTIONS);
+    const [refreshingModels, setRefreshingModels] = useState(false);
+    const [modelRefreshMessage, setModelRefreshMessage] = useState('');
+
+    const refreshGeminiModels = async () => {
+        setRefreshingModels(true);
+        setModelRefreshMessage('');
+        try {
+            const response = await fetch('/system/gemini/models/refresh', { method: 'POST' });
+            const payload = await response.json();
+            if (!response.ok) throw new Error(payload.detail || 'Gemini models could not be updated.');
+            setGeminiModels(payload.models);
+            setModelRefreshMessage('Model list updated. Choose a model and save Settings to use it.');
+        } catch (error) {
+            setModelRefreshMessage(error instanceof Error ? error.message : 'Gemini models could not be updated.');
+        } finally {
+            setRefreshingModels(false);
+        }
+    };
     const [profileDraft, setProfileDraft] = useState({
         profile_id: '', display_name: '', encoder: 'vce_h265', encoder_preset: 'quality', quality: 24, quality_480p: 26, quality_720p: 25, quality_1080p: 24, quality_2160p: 22,
         selective_decomb: true, content_kind: 'unknown', nlmeans_preset: '', nlmeans_tune: 'none',
@@ -572,15 +593,19 @@ const SettingsView: React.FC = () => {
                         <div>
                             <h4 className="font-semibold text-indigo-100">Gemini model selection and fallback</h4>
                             <p className="mt-1 text-xs text-indigo-100/70">Choose the primary model and up to two models RipWeaver may try in order when capacity is exhausted.</p>
+                            <button type="button" className="btn btn-secondary mt-3 text-sm" onClick={() => void refreshGeminiModels()} disabled={refreshingModels}>
+                                {refreshingModels ? 'Updating AI models…' : 'Update AI models'}
+                            </button>
+                            {modelRefreshMessage && <p className="mt-2 text-xs text-indigo-100" role="status">{modelRefreshMessage}</p>}
                         </div>
                         <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
                             <label className="space-y-2 rounded-lg border border-indigo-300/15 bg-black/10 p-3">
                                 <span className="flex items-center gap-2 text-sm font-medium text-indigo-100"><span className="rounded-full bg-indigo-400/20 px-2 py-0.5 text-xs">1</span>Primary model</span>
                                 <select value={config.gemini_model} onChange={(event) => handleChange('gemini_model', event.target.value)} className="w-full rounded-lg border border-indigo-300/25 bg-slate-950 px-3 py-2 text-white focus:outline-none focus:ring-2 focus:ring-indigo-400">
-                                    {!GEMINI_MODEL_OPTIONS.some((option) => option.value === config.gemini_model) && (
+                                    {!geminiModels.some((option) => option.value === config.gemini_model) && (
                                         <option className="bg-slate-950 text-white" value={config.gemini_model}>{config.gemini_model} (saved custom model)</option>
                                     )}
-                                    {GEMINI_MODEL_OPTIONS.map((option) => <option className="bg-slate-950 text-white" key={option.value} value={option.value}>{option.label}</option>)}
+                                    {geminiModels.map((option) => <option className="bg-slate-950 text-white" key={option.value} value={option.value}>{option.label}</option>)}
                                 </select>
                             </label>
                             {[0, 1].map((index) => (
@@ -588,10 +613,10 @@ const SettingsView: React.FC = () => {
                                     <span className="flex items-center gap-2 text-sm font-medium text-indigo-100"><span className="rounded-full bg-indigo-400/20 px-2 py-0.5 text-xs">{index + 2}</span>{index === 0 ? 'First fallback model' : 'Second fallback model'}</span>
                                     <select value={config.gemini_fallback_models?.[index] || ''} onChange={(event) => handleGeminiFallbackChange(index, event.target.value)} className="w-full rounded-lg border border-indigo-300/25 bg-slate-950 px-3 py-2 text-white focus:outline-none focus:ring-2 focus:ring-indigo-400">
                                         <option className="bg-slate-950 text-white" value="">None</option>
-                                        {config.gemini_fallback_models?.[index] && !GEMINI_MODEL_OPTIONS.some((option) => option.value === config.gemini_fallback_models[index]) && (
+                                        {config.gemini_fallback_models?.[index] && !geminiModels.some((option) => option.value === config.gemini_fallback_models[index]) && (
                                             <option className="bg-slate-950 text-white" value={config.gemini_fallback_models[index]}>{config.gemini_fallback_models[index]} (saved custom model)</option>
                                         )}
-                                        {GEMINI_MODEL_OPTIONS.map((option) => <option className="bg-slate-950 text-white" key={option.value} value={option.value}>{option.label}</option>)}
+                                        {geminiModels.map((option) => <option className="bg-slate-950 text-white" key={option.value} value={option.value}>{option.label}</option>)}
                                     </select>
                                 </label>
                             ))}
@@ -687,6 +712,19 @@ const SettingsView: React.FC = () => {
                         <input type="checkbox" className="mr-3" checked={config.automatic_gemini_ambiguity_fallback} onChange={(event) => handleChange('automatic_gemini_ambiguity_fallback', event.target.checked)} />
                         Use Gemini as the final fallback for unresolved bonus features after local catalogue, subtitle, OCR, and transcription evidence is exhausted. Each external use remains visible; no MKV, local path, credential, or full transcript is sent.
                     </label>
+                    <div className="space-y-3 rounded-xl border border-[var(--border-color)] p-4 text-sm text-white">
+                        <label className="block">
+                            <input type="checkbox" className="mr-3" checked={Boolean(config.automatic_family_scan)} onChange={(event) => handleChange('automatic_family_scan', event.target.checked)} />
+                            Scan ripped movies for Family edits by default
+                        </label>
+                        <p className="text-xs text-[var(--text-muted)]">Uses a local analyzer after the rip finishes and identifies a main feature. You can turn this off for a disc from its drive card during the rip.</p>
+                        <label className="block">
+                            Local Family analyzer executable
+                            <input type="text" value={config.family_analyzer_path || ''} onChange={(event) => handleChange('family_analyzer_path', event.target.value)} className="mt-2 block w-full rounded-lg bg-[var(--bg-tertiary)] px-4 py-2 text-white" />
+                            {toolErrors.family_analyzer_path && <span className="block text-xs text-red-400">{toolErrors.family_analyzer_path}</span>}
+                        </label>
+                        <p className="text-xs text-[var(--text-muted)]">Choose an analyzer you trust to read the original movie and return timed findings.</p>
+                    </div>
                     <label className="block rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 text-sm text-emerald-100">
                         <input type="checkbox" className="mr-3" checked={config.thediscdb_lookup_enabled} onChange={(event) => handleChange('thediscdb_lookup_enabled', event.target.checked)} />
                         Look up inserted discs in TheDiscDB. RipWeaver reads only disc file names and sizes needed for the database identifier, sends only that identifier to TheDiscDB, and accepts episode names only when the returned source playlist and segment map agree with MakeMKV.

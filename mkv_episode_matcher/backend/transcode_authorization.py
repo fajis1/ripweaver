@@ -14,6 +14,34 @@ from mkv_episode_matcher.media.handbrake_profiles import HandBrakeProfileStore
 from mkv_episode_matcher.pipeline_queue import PipelineQueueError, PipelineQueueStore
 
 
+class FamilyScanPendingError(PipelineQueueError):
+    pass
+
+
+def _family_scan_protection(config: Config) -> tuple[frozenset[str], frozenset[str]]:
+    cache_dir = getattr(config, "cache_dir", None)
+    if (
+        cache_dir is None
+        or not (cache_dir.parent / "orchestration" / "jobs.sqlite3").is_file()
+    ):
+        return frozenset(), frozenset()
+    from mkv_episode_matcher.backend.dependencies import get_orchestration_store
+
+    job_store = get_orchestration_store()
+    return (
+        job_store.pending_family_media_ids(default=config.automatic_family_scan),
+        job_store.retained_family_media_ids(),
+    )
+
+
+def _is_identified_family_movie(item) -> bool:
+    try:
+        payload = json.loads(item.artifact.contract_path.read_text(encoding="utf-8"))
+        return isinstance(payload, dict) and payload.get("family_main_feature") is True
+    except (OSError, ValueError):
+        return False
+
+
 @dataclass(frozen=True)
 class TranscodeAuthorizationPlan:
     media_ids: tuple[str, ...]
@@ -25,6 +53,7 @@ class TranscodeAuthorizationPlan:
     output_root: Path
     profile_override_id: str | None
     resolution_profile_ids: dict[str, str]
+    retain_original_media_ids: frozenset[str] = frozenset()
 
     def public_dict(self) -> dict[str, object]:
         return {
@@ -34,7 +63,9 @@ class TranscodeAuthorizationPlan:
             "default_profile_id": self.default_profile_id,
             "profile_display_name": self.profile_display_name,
             "profile_selection": (
-                "explicit" if self.profile_override_id is not None else "source-resolution"
+                "explicit"
+                if self.profile_override_id is not None
+                else "source-resolution"
             ),
             "resolution_profile_ids": self.resolution_profile_ids,
             "output_destination": "configured encoded staging root",
@@ -50,13 +81,24 @@ def build_transcode_authorization_plan(
     *,
     profile_id: str | None = None,
 ) -> TranscodeAuthorizationPlan:
-    items = tuple(
+    protected, retained = _family_scan_protection(config)
+    queued = tuple(
         item
         for item in store.list_items()
         if item.stage == "transcode" and item.state == "queued"
     )
+    items = tuple(
+        item
+        for item in queued
+        if item.media_id not in protected or not _is_identified_family_movie(item)
+    )
     if not items:
+        if queued:
+            raise FamilyScanPendingError(
+                "The queued movies are waiting for Family analysis."
+            )
         raise PipelineQueueError("No queued transcode jobs are ready")
+    retained = retained.intersection(item.media_id for item in items)
     available = {item.profile_id: item for item in profiles.list()}
     selected_profile_id = profile_id or config.default_handbrake_profile
     selected = available.get(selected_profile_id)
@@ -72,8 +114,12 @@ def build_transcode_authorization_plan(
         }.items()
         if configured is not None
     }
-    if any(configured not in available for configured in resolution_profile_ids.values()):
-        raise PipelineQueueError("A resolution-specific HandBrake profile is unavailable")
+    if any(
+        configured not in available for configured in resolution_profile_ids.values()
+    ):
+        raise PipelineQueueError(
+            "A resolution-specific HandBrake profile is unavailable"
+        )
     if (
         config.transcode_output_root is None
         or not config.transcode_output_root.is_dir()
@@ -110,6 +156,8 @@ def build_transcode_authorization_plan(
         "ffprobe": str(ffprobe),
         "output_root": str(config.transcode_output_root.resolve()),
     }
+    if retained:
+        identity["retain_original_media_ids"] = sorted(retained)
     digest = hashlib.sha256(
         json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
@@ -127,4 +175,5 @@ def build_transcode_authorization_plan(
         output_root=config.transcode_output_root.resolve(),
         profile_override_id=profile_id,
         resolution_profile_ids=resolution_profile_ids,
+        retain_original_media_ids=retained,
     )

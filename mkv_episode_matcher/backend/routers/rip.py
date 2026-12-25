@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from loguru import logger
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from mkv_episode_matcher.backend.control_access import require_local_control
 from mkv_episode_matcher.backend.dependencies import (
@@ -742,6 +742,8 @@ class OrchestrationJobResponse(BaseModel):
     pipeline_handoff_status: str = "not_configured"
     pipeline_queued_title_count: int | None = None
     pipeline_handoff_pending_title_count: int = 0
+    family_scan_preferences: dict[str, bool] = Field(default_factory=dict)
+    family_scan_states: dict[str, str] = Field(default_factory=dict)
 
 
 class OrchestrationEventResponse(BaseModel):
@@ -757,6 +759,8 @@ class OrchestrationJobListResponse(BaseModel):
     automatic_processing_enabled: bool
     automatic_eject_after_rip: bool
     watcher_attached: bool
+    automatic_family_scan: bool = False
+    family_analyzer_configured: bool = False
     jobs: list[OrchestrationJobResponse]
 
 
@@ -4027,6 +4031,9 @@ def _job_response(job, store: OrchestrationStore | None = None) -> dict[str, obj
         "pipeline_handoff_pending_title_count": 0,
     })
     if store is not None:
+        preferences, states = store.family_scan_status(job.job_id)
+        response["family_scan_preferences"] = preferences
+        response["family_scan_states"] = states
         events = store.list_events(job.job_id)
         response.update(_pipeline_handoff_response(events))
         samples = [event for event in events if event.event_type == "rip_progress"]
@@ -4169,6 +4176,27 @@ def update_rip_pipeline_settings(
         return _job_response(job, store)
     except RipError as exc:
         raise _store_error(exc) from exc
+
+
+class FamilyScanPreferenceRequest(BaseModel):
+    disc_fingerprint: str = Field(pattern=r"^[0-9a-f]{16}$")
+    enabled: StrictBool
+
+
+@router.put("/jobs/{job_id}/family-scan", response_model=OrchestrationJobResponse)
+def update_family_scan_preference(
+    job_id: str,
+    request: FamilyScanPreferenceRequest,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key")],
+    store: Annotated[OrchestrationStore, Depends(get_orchestration_store)],
+) -> dict[str, object]:
+    try:
+        store.set_family_scan(
+            job_id, request.disc_fingerprint, request.enabled, idempotency_key=idempotency_key
+        )
+        return _job_response(store.get_job(job_id), store)
+    except RipError as exc:
+        raise _store_error(exc) from None
 
 
 @router.post(
@@ -4430,6 +4458,8 @@ def list_rip_jobs(
             config, "automatic_eject_after_rip", False
         ),
         "watcher_attached": False,
+        "automatic_family_scan": getattr(config, "automatic_family_scan", False),
+        "family_analyzer_configured": bool(getattr(config, "family_analyzer_path", None)),
         "jobs": [_job_response(job, store) for job in jobs],
     }
 
@@ -4695,11 +4725,11 @@ def _enqueue_completed_rip_results(  # noqa: C901
             ),
         }
         try:
-            enqueue_verified_rip_results(pipeline_store, **enqueue_arguments)
+            admitted = enqueue_verified_rip_results(pipeline_store, **enqueue_arguments)
         except PipelineQueueError as exc:
             if "media ID has a different artifact" not in str(exc):
                 raise
-            enqueue_verified_rip_results(
+            admitted = enqueue_verified_rip_results(
                 pipeline_store,
                 **enqueue_arguments,
                 media_id_overrides={
@@ -4707,6 +4737,12 @@ def _enqueue_completed_rip_results(  # noqa: C901
                     for completed_job in completed_jobs
                 },
             )
+        from mkv_episode_matcher.backend.family_scan import register_scan_handoff
+
+        try:
+            register_scan_handoff(store, pipeline_store, orchestration_job_id, admitted)
+        except Exception as exc:
+            logger.error("Family scan handoff could not be saved: {}", type(exc).__name__)
     except (OSError, PipelineQueueError) as exc:
         for result in results:
             try:
@@ -4908,6 +4944,8 @@ def execute_rip_job(
             )
 
         config = get_config_manager().load()
+        if job.state in {"queued", "running", "paused"}:
+            store.snapshot_family_scan_default(job, getattr(config, "automatic_family_scan", False))
         executable = resolve_makemkv_path(
             Path(request.makemkv_executable)
             if request.makemkv_executable
@@ -7170,6 +7208,7 @@ def authorize_transcode_batch(
             profiles=available,
             profile_override_id=plan.profile_override_id,
             resolution_profile_ids=plan.resolution_profile_ids,
+            retain_original_media_ids=plan.retain_original_media_ids,
             tv_library_root=config.jellyfin_tv_root,
             movie_library_root=config.jellyfin_movie_root,
             allow_version_coexistence=config.automatic_organization_enabled,
