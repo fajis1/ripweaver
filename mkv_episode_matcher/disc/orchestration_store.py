@@ -311,7 +311,7 @@ class OrchestrationStore:
         if not re.fullmatch(r"[0-9a-f]{16}", fingerprint):
             raise RipError("Disc fingerprint is invalid")
         key = self._validate_idempotency_key(idempotency_key)
-        action = f"family-scan-{fingerprint}-{int(enabled)}"
+        action = "family-scan"
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()

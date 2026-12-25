@@ -50,7 +50,14 @@ def register_scan_handoff(
 ) -> None:
     inputs = []
     for item in items:
-        rip = _read_artifact(pipeline.rip_artifact(item.media_id), "rip")
+        try:
+            rip = _read_artifact(pipeline.rip_artifact(item.media_id), "rip")
+        except (OSError, FamilyFilterError, PipelineQueueError, ValueError) as exc:
+            logger.warning(
+                "Could not bind a verified title for Family analysis: {}",
+                type(exc).__name__,
+            )
+            continue
         fingerprint = rip.get("disc_fingerprint")
         if isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{16}", fingerprint):
             inputs.append((fingerprint, item.media_id))
@@ -269,7 +276,9 @@ class FamilyScanWorker:
                 / "family-scans"
                 / job_id
                 / media_id
-            )
+            ).resolve()
+            if root.is_relative_to(config.rip_output_root.resolve()):
+                raise FamilyFilterError("Family evidence must be outside the media staging root")
             self.analyzer(
                 config.family_analyzer_path,
                 source,

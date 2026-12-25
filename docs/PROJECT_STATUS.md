@@ -9,6 +9,9 @@ saves a validated revision for the existing renderer. A compatible analyzer is
 required. RipWeaver does not yet bundle the feature-length analysis models or
 automatically publish render outputs. Settings can refresh the Gemini catalog
 and keeps the selected model until the owner saves a new one.
+The production frontend build, changed component lint, and 1,259 tests passed
+with synthetic handoff and model-catalog data. No live analyzer or Gemini
+request was used for validation.
 
 ## 2026-12-25 - Family filter CLI and renderer
 
