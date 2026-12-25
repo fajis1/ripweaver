@@ -79,13 +79,16 @@ substitutes another model does not satisfy this contract.
 [Ollama chat API](https://docs.ollama.com/api/chat) ·
 [Structured outputs](https://docs.ollama.com/capabilities/structured-outputs)
 
-RipWeaver sends up to 12 sampled frames per request at roughly one frame per
+RipWeaver sends up to six sampled frames per request at roughly one frame per
 second, plus the nearby transcript excerpt if there is dialogue. It processes
 one scan at a time. The original MKV and audio stream remain on Windows.
 The frames and transcript excerpts sent to this guest are still private
 media. Keep request bodies and model responses out of shared logs and reports.
 The vision sampling can miss brief events. The pilot should measure performance
 and check whether real scene boundaries are usable before relying on the filter.
+The P100 rejected a synthetic 12-frame Qwen 8B request because it used about
+13,050 prompt tokens with an 8,192-token context. A six-frame request passed
+over the Windows tunnel. The smaller window keeps the same sampling rate.
 
 ## Synthetic acceptance check
 

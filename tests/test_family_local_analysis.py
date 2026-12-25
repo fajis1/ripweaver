@@ -139,7 +139,8 @@ def test_local_scan_samples_silent_final_window_and_keeps_tight_dialogue(
             reads.append((len(frames), words))
             hit = Candidate(first=0, last=0, uncertain=False)
             return WindowFindings(
-                dialogue=(hit,) if words else (), scenes=() if words else (hit,)
+                dialogue=(hit,) if words else (),
+                scenes=(hit,) if len(frames) < 6 else (),
             )
 
     # Keep subprocess.run's real FFmpeg runner while replacing only the timing child.
@@ -170,7 +171,7 @@ def test_local_scan_samples_silent_final_window_and_keeps_tight_dialogue(
     findings = analysis.scan(
         source, attempt, duration=13_400, audio_index=1, video_index=0
     )
-    assert reads == [(12, ["fixture"]), (2, [])]
+    assert reads == [(6, ["fixture"]), (6, []), (2, [])]
     assert [(row.start_ms, row.end_ms, row.category) for row in findings] == [
         (470, 730, "sexual_dialogue"),
         (11_000, 13_400, "sexual_scene"),

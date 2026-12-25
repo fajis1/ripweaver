@@ -1,5 +1,16 @@
 # Project Status
 
+## 2026-12-25 - Family vision window compatibility
+
+The P100 accepted a six-frame synthetic request over the private Windows
+tunnel. It rejected the prior 12-frame window because its roughly 13,050
+prompt tokens exceeded the configured 8,192-token context. The analyzer now
+uses six-second windows at the same one-frame-per-second sampling rate.
+The 8B comparison model returned the expected red-square classification.
+The 4B model returned valid JSON with the finding under dialogue. The default
+model remains unchanged while the real-frame comparison is pending.
+All 15 focused Family tests passed.
+
 ## 2026-12-25 - Family analyzer setup and local scan
 
 The built-in Family analyzer uses CrisperWhisper 2 Small, the Nyra English

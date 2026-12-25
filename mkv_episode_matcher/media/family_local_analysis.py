@@ -25,7 +25,10 @@ from mkv_episode_matcher.media.family_vision import LocalVision, WindowFindings
 TIMING_WORKER = Path(__file__).with_name("family_timing_worker.py")
 CHUNK_MS = 120_000
 OVERLAP_MS = 3_000
-WINDOW_MS = 12_000
+# Qwen vision on Ollama consumed roughly 13k prompt tokens for 12 images at
+# our input size, beyond the 8,192-token request. Keep the same sampling rate
+# with fewer images in each request and leave space for nearby dialogue.
+WINDOW_MS = 6_000
 _MAX_SCAN_SECONDS = 21_600
 _MAX_WORD_BYTES = 2 * 1024 * 1024
 
