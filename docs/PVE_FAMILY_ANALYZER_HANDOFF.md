@@ -17,6 +17,40 @@ handles only the Qwen model used for dialogue classification and sampled
 visual analysis. No ReScript, Whisper, Nyra, MakeMKV, Jellyfin, or copy of the
 movie is needed on the Proxmox side.
 
+## Current Windows pilot
+
+The owner's existing tunnel forwards the Windows loopback Ollama port to the
+Proxmox GPU arbiter. Both `qwen3-vl:8b-instruct` and `qwen3-vl:4b-instruct`
+were visible from Windows. Confirm the tunnel and arbiter state before a new
+inference test. A competing GPU workload can delay admission past the
+120-second read timeout. Use the already configured route for this pilot.
+The direct-to-guest instructions below are for a new deployment.
+
+The P100's 8B synthetic image request passed at full GPU residency. In the
+approved five-frame Transformers pilot both tags returned valid keep results.
+Those samples lacked a verified positive. The 8B text-only test used fictional
+dialogue. It passed with an explicit policy and stable utterance IDs after a
+less specific prompt missed the positive. These checks establish that the
+private service can accept the request and return structured results.
+
+Full-movie timing runs on Windows. The proposed next step, once the owner
+approves specifically sending dialogue, is a text-only 8B review. Send bounded
+batches with overlapping context and stable utterance IDs. Request only the
+IDs, supported category and uncertainty. On Windows, validate the returned
+IDs, deduplicate overlaps, and resolve the IDs to original movie times. Keep
+the local phrase matches when the contextual model misses an explicit term.
+Use a bounded skip for plausible ambiguity and preserve visible restore
+decisions. Refusals, invalid IDs, truncation and failed batches leave coverage
+incomplete. Keep transcripts, audio, source files and raw replies out of
+shared logs and reports.
+
+The prior approval covered five frames. The built-in 4B vision path can send
+images and nearby dialogue together, so it cannot serve as the approved
+frame-only pilot or the proposed text-only review. No real movie dialogue
+has been sent for this pilot. Gemini catalog refresh is independent of the
+Family scan. See the latest
+[Windows status](PROJECT_STATUS.md#2026-12-25---transformers-2007-family-pilot-handoff).
+
 ## Find the right guest
 
 1. Identify the existing P100 owner. Prefer a Linux guest that already has
@@ -243,8 +277,9 @@ schema-compliant JSON.
   reported separately from detection misses.
 - Any guest, driver, firewall, or service changes that still need approval.
 
-Once those checks pass, open **Settings → Set up Family analyzer → Check Family
-setup** over the running tunnel. The Windows timing tools already passed a
-generated speech test, with all seven recognized words aligned by Nyra. The
-planned first real test is a short, explicitly approved *Transformers* sample.
-The full movie, Family render and Jellyfin placement are separate steps.
+For the built-in analyzer, open **Settings → Set up Family analyzer → Check
+Family setup** over the running tunnel. The Windows timing tools passed a
+generated speech test, with all seven recognized words aligned by Nyra. Check
+the [current pilot status](#current-windows-pilot) before starting a movie
+request. The full feature vision pass, Family render and Jellyfin placement
+each require their own approval.

@@ -1,5 +1,46 @@
 # Project Status
 
+## 2026-12-25 - Transformers (2007) Family pilot handoff
+
+The approved main feature is already ripped and verified in private staging.
+The active test uses the source checkout and the existing ReScript timing
+environment. The approved full-movie run reads the default English 5.1 track
+(FFprobe stream index 1) and runs CrisperWhisper 2 Small and Nyra on Windows.
+
+- At 16:42 Pacific, the collector was running with 5 of 72 chunks saved.
+  The final transcript, metrics and phrase candidates were still pending.
+- The local run ID is `transformers-2007-pilot`. In its ignored
+  `.mkv-preflight` pilot output, `dialogue-v1` contains the saved probe and
+  the `words.private.chunks/` checkpoints. Successful timing writes
+  `words.private.json` and `words.metrics.json`. The same command session
+  then runs `find-dialogue` with the pilot term list and saves
+  `dialogue-candidates.json`.
+- Check the running collector and those artifacts before resuming. If the
+  collector stopped before it wrote final reports, reuse the exact approved
+  source, probe, track, runtime and report path to resume the bound chunks.
+  Preserve the original and any existing reports. If timing finished and only
+  phrase matching failed, run `find-dialogue` against the saved word file and
+  a fresh candidate output path. Follow the [CLI guide](FAMILY_FILTER_CLI.md).
+- Verify the timed candidate for the owner-recalled dialogue before any
+  edit decision. Share counts, original-timeline ranges and alignment status.
+  Keep dialogue, frame samples, raw model replies and machine paths private.
+
+The proposed contextual pass uses `qwen3-vl:8b-instruct` over the existing
+private Windows-to-Proxmox tunnel. A synthetic text test succeeded with
+explicit policy and stable utterance IDs. A less specific prompt missed the
+positive fixture, so keep exact phrase matching as an independent pass. The
+five-frame real vision pilot completed with 4B and 8B, with no verified
+positive frame in that sample. The built-in combined scan still uses 4B.
+No real dialogue was sent to either model. Text-only review is a proposed
+separate pass awaiting owner approval. See the
+[Proxmox handoff](PVE_FAMILY_ANALYZER_HANDOFF.md#current-windows-pilot).
+
+The vocabulary report does not establish contextual dialogue or visual
+coverage. A whole-movie visual pass, a rendered Family MKV and Jellyfin
+placement are separate steps with their own authorization. The latest timing
+and resume fixes passed 1,268 tests and are in checkpoint `4da61d2e547c`
+on `origin/wip/main`.
+
 ## 2026-12-25 - Local full-movie dialogue timing
 
 `collect-transcripts --sampling-mode family-full` reads one explicitly
@@ -41,8 +82,8 @@ with no refusals or schema errors. The pilot did not contain a verified
 positive, so it establishes transport and response validity only.
 Windows request times were 4.1–13.7 seconds for 8B and 37.6–51.5 seconds
 for 4B. Ollama reported full GPU residency for 8B and partial residency
-for 4B immediately after the pilot. The default model was kept. No
-full-movie analysis or Family render was started.
+for 4B immediately after the pilot. The default model was kept. This pilot
+ended after the five frames.
 
 ## 2026-12-25 - Family analyzer setup and local scan
 

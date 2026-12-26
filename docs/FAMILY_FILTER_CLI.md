@@ -75,14 +75,19 @@ family-full` with that report, one media ID, the configured
 
 This mode runs CrisperWhisper and Nyra over overlapping chunks of the
 complete track. The report uses original movie offsets and records which
-words have aligned boundaries. It does not start Ollama or upload dialogue.
-Keep the word timeline out of Git. It can be reused for multiple local rules.
+words have aligned boundaries. Timing is offline. Keep the word timeline
+and its sibling `.chunks` directory out of Git. A retry with the same source,
+probe, track, timing runtime and report path reuses validated chunks if both
+final output paths are still unused. Check for an active collector before
+starting a retry. The final source hash binds the completed reports.
 
 Run `mkv-match family-filter find-dialogue words.json terms.json --out
 dialogue-candidates.json` to locate matches from the saved word and policy
 formats below. It writes timed candidates without quoting the transcript.
 These are vocabulary matches, with broader context and visual review still
 pending. The report does not authorize or qualify a complete Family render.
+For the active Transformers pilot and its authorization scope, see the
+[project status](PROJECT_STATUS.md#2026-12-25---transformers-2007-family-pilot-handoff).
 
 The analysis contract uses the SHA-256 and millisecond duration of the exact
 original and the FFprobe container index of the dialogue track. An illustrative

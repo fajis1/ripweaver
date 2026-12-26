@@ -74,16 +74,19 @@ hold that job for a policy check and display the affected span.
   Verify timing again after any remux or transcode. Reject reuse on a different
   cut or an unverified time shift.
 - Feed CrisperWhisper 2 Small local 16 kHz mono audio in overlapping chunks
-  below the current 3,600-second worker limit. Start with 20-minute chunks and
-  10 seconds of overlap. Preserve presentation timestamps, reconcile duplicate
-  words across seams and check coverage to the end. Carry dialogue context
-  across boundaries. Compare subtitles, when available, for missed cues.
-- Combine phrase matching with a local contextual classifier over adjacent
-  dialogue for sexual references and euphemisms. Pass explicit candidate word
-  IDs and neighbors to Nyra for forced alignment. The current Rescript helper
-  targets fillers and repeats, so extend its selection first. Apply configurable
-  lead and tail margins once, check neighboring speech and keep every channel
-  muted for the full interval. Escalate uncertain boundaries to a phrase skip.
+  below the worker's sample limit. The current implementation uses two-minute
+  chunks with overlap, retains original presentation offsets and reconciles
+  words at chunk boundaries. Nyra refines word bounds and falls back to the
+  recognized time when a refinement conflicts with neighboring words. The
+  standalone full-track command saves validated chunks for resume.
+- Match explicit vocabulary locally against the saved timed words. For
+  euphemisms and ambiguous exchanges, the proposed text-only pass gives
+  Qwen 8B adjacent utterances with stable IDs and uses the saved word times
+  to map results to the original timeline. Reliable explicit terms can be
+  muted. Plausible ambiguous exchanges default to a reversible skip with
+  bounds taken from the timed dialogue. Treat missing or invalid batches as
+  incomplete. See the [pilot status](PROJECT_STATUS.md#2026-12-25---transformers-2007-family-pilot-handoff)
+  and [Proxmox handoff](PVE_FAMILY_ANALYZER_HANDOFF.md#current-windows-pilot).
 - Run a separate visual pass across the entire movie, including silent stretches.
   Use a local frame classifier and a short sequence classifier for context.
   Combine regular sampling with shot-change frames and short-shot coverage.
