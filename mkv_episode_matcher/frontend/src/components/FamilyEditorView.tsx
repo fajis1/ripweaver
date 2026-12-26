@@ -62,6 +62,34 @@ interface DiscoveredScan {
   update_summary: string[];
 }
 
+interface RenderProfileOption {
+  profile_id: string;
+  display_name: string;
+  built_in: boolean;
+  encoder: string;
+  encoder_preset: string;
+  effective_quality: number;
+  selective_decomb: boolean;
+  nlmeans_preset: 'ultralight' | 'light' | 'medium' | 'strong' | null;
+  nlmeans_tune: 'none' | 'film' | 'grain' | 'highmotion' | 'animation' | 'tape' | 'sprite';
+  audio_primary_layout: string;
+  audio_secondary_layout: string;
+}
+
+interface RenderOptions {
+  source_height: number | null;
+  source_resolution_tier: string;
+  source_field_order: string | null;
+  is_dvd_or_interlaced: boolean;
+  handbrake_available: boolean;
+  default_handbrake_profile_id: string;
+  recommended_pipeline: 'single_pass_ffmpeg' | 'two_pass_handbrake';
+  profiles: RenderProfileOption[];
+}
+
+type NlmeansChoice = 'none' | 'ultralight' | 'light' | 'medium' | 'strong';
+type NlmeansTuneChoice = 'none' | 'film' | 'grain' | 'highmotion' | 'animation' | 'tape' | 'sprite';
+
 interface SessionDetail {
   session: FamilySessionSummary;
   words: TimelineWord[];
@@ -134,9 +162,14 @@ function FamilyEditorView() {
   const [mergePath, setMergePath] = useState('');
   const [showRender, setShowRender] = useState(false);
   const [renderDest, setRenderDest] = useState('');
-  const [renderProfile, setRenderProfile] = useState<'compatible' | 'lossless'>('compatible');
+  const [renderOptions, setRenderOptions] = useState<RenderOptions | null>(null);
+  const [selectedPreset, setSelectedPreset] = useState('__compatible__');
+  const [pipelineMode, setPipelineMode] = useState<'single_pass_ffmpeg' | 'two_pass_handbrake'>('single_pass_ffmpeg');
+  const [overrideDecomb, setOverrideDecomb] = useState(true);
+  const [overrideNlmeans, setOverrideNlmeans] = useState<NlmeansChoice>('none');
+  const [overrideNlmeansTune, setOverrideNlmeansTune] = useState<NlmeansTuneChoice>('none');
   const [allowIncomplete, setAllowIncomplete] = useState(false);
-  const [renderState, setRenderState] = useState<{ status: string; error: string | null } | null>(null);
+  const [renderState, setRenderState] = useState<{ status: string; error: string | null; stage?: string | null } | null>(null);
 
   const [openLabel, setOpenLabel] = useState('');
   const [openWords, setOpenWords] = useState('');
@@ -333,26 +366,88 @@ function FamilyEditorView() {
     }
   };
 
+  const loadRenderOptions = useCallback(async (sessionId: string) => {
+    try {
+      const res = await fetch(`/family/sessions/${encodeURIComponent(sessionId)}/render-options`);
+      if (!res.ok) return;
+      const data: RenderOptions = await res.json();
+      setRenderOptions(data);
+      const def = data.profiles.find((p) => p.profile_id === data.default_handbrake_profile_id) ?? data.profiles[0];
+      if (def) {
+        setSelectedPreset(def.profile_id);
+        setPipelineMode(data.recommended_pipeline);
+        setOverrideDecomb(def.selective_decomb);
+        setOverrideNlmeans(def.nlmeans_preset ?? 'none');
+        setOverrideNlmeansTune(def.nlmeans_tune);
+      }
+    } catch {
+      // Keep standalone fallback presets available.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (showRender && activeId) {
+      void loadRenderOptions(activeId);
+    }
+  }, [showRender, activeId, loadRenderOptions]);
+
+  const handleSelectPreset = (value: string) => {
+    setSelectedPreset(value);
+    if (!renderOptions || value === '__compatible__' || value === '__lossless__') return;
+    const found = renderOptions.profiles.find((p) => p.profile_id === value);
+    if (!found) return;
+    setOverrideDecomb(found.selective_decomb);
+    setOverrideNlmeans(found.nlmeans_preset ?? 'none');
+    setOverrideNlmeansTune(found.nlmeans_tune);
+    const needsHb = Boolean(found.nlmeans_preset) || renderOptions.is_dvd_or_interlaced;
+    setPipelineMode(needsHb && renderOptions.handbrake_available ? 'two_pass_handbrake' : 'single_pass_ffmpeg');
+  };
+
+  const handleChangeNlmeans = (value: NlmeansChoice) => {
+    setOverrideNlmeans(value);
+    if (value === 'none') {
+      setOverrideNlmeansTune('none');
+      return;
+    }
+    if (overrideNlmeansTune === 'none') setOverrideNlmeansTune('film');
+    if (renderOptions?.handbrake_available) setPipelineMode('two_pass_handbrake');
+  };
+
   const handleStartRender = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!detail || !renderDest.trim()) return;
     setBusy(true);
     setError(null);
+    const isStandalone = selectedPreset === '__compatible__' || selectedPreset === '__lossless__';
+    const body = isStandalone
+      ? {
+          revision_sha256: detail.session.revision_sha256,
+          destination_path: renderDest.trim(),
+          render_mode: selectedPreset === '__lossless__' ? 'lossless' : 'compatible',
+          profile: selectedPreset === '__lossless__' ? 'lossless' : 'compatible',
+          confirm_render: true,
+          allow_incomplete: allowIncomplete,
+        }
+      : {
+          revision_sha256: detail.session.revision_sha256,
+          destination_path: renderDest.trim(),
+          render_mode: pipelineMode,
+          handbrake_profile_id: selectedPreset,
+          selective_decomb: overrideDecomb,
+          nlmeans_preset: overrideNlmeans,
+          nlmeans_tune: overrideNlmeans === 'none' ? 'none' : overrideNlmeansTune,
+          confirm_render: true,
+          allow_incomplete: allowIncomplete,
+        };
     try {
       const res = await fetch(`/family/sessions/${encodeURIComponent(detail.session.session_id)}/render`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          revision_sha256: detail.session.revision_sha256,
-          destination_path: renderDest.trim(),
-          profile: renderProfile,
-          confirm_render: true,
-          allow_incomplete: allowIncomplete,
-        }),
+        body: JSON.stringify(body),
       });
       const payload = await res.json();
       if (!res.ok) throw new Error(typeof payload.detail === 'string' ? payload.detail : 'Render failed to start.');
-      setRenderState({ status: payload.status, error: payload.error ?? null });
+      setRenderState({ status: payload.status, error: payload.error ?? null, stage: payload.stage ?? null });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Render failed to start.');
     } finally {
@@ -367,7 +462,7 @@ function FamilyEditorView() {
         const res = await fetch(`/family/sessions/${encodeURIComponent(activeId)}/render-status`);
         if (!res.ok) return;
         const payload = await res.json();
-        setRenderState({ status: payload.status, error: payload.error ?? null });
+        setRenderState({ status: payload.status, error: payload.error ?? null, stage: payload.stage ?? null });
       } catch {
         // Retry on next tick
       }
@@ -929,39 +1024,156 @@ function FamilyEditorView() {
         </form>
       )}
 
-      {showRender && detail && (
+      {showRender && detail && (() => {
+        const isStandalone = selectedPreset === '__compatible__' || selectedPreset === '__lossless__';
+        const activeProfile = !isStandalone
+          ? renderOptions?.profiles.find((p) => p.profile_id === selectedPreset) ?? null
+          : null;
+        const nlmeansActive = overrideNlmeans !== 'none';
+        const highDefTwoPass =
+          !isStandalone &&
+          pipelineMode === 'two_pass_handbrake' &&
+          detail.session.skip_count > 0 &&
+          (renderOptions?.source_height ?? 0) >= 720;
+        return (
         <form
           onSubmit={handleStartRender}
           className="p-4 rounded-xl bg-[var(--bg-secondary)]/80 border border-emerald-500/40 flex flex-col gap-2.5 text-xs flex-shrink-0"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="font-semibold text-emerald-200 text-sm">
-              Approve &amp; Build Family MKV — Rev v{detail.session.revision_version}
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-emerald-200 text-sm">
+                Approve &amp; Build Family MKV — Rev v{detail.session.revision_version}
+              </span>
+              {renderOptions?.source_height && (
+                <span className="px-2 py-0.5 rounded bg-slate-700/80 text-slate-200 font-mono">
+                  {renderOptions.source_resolution_tier}
+                  {renderOptions.is_dvd_or_interlaced ? ' DVD / interlaced' : ` ${renderOptions.source_field_order ?? 'progressive'}`}
+                </span>
+              )}
             </div>
             <span className="font-mono text-[var(--text-muted)]">SHA-256: {detail.session.revision_sha256.slice(0, 16)}…</span>
           </div>
           <div className="flex flex-wrap gap-4 text-[var(--text-muted)]">
             <span>Mutes: <strong className="text-amber-300">{detail.session.mute_count}</strong> ({(detail.session.total_muted_ms / 1000).toFixed(1)}s)</span>
             <span>Skips: <strong className="text-rose-300">{detail.session.skip_count}</strong> ({(detail.session.total_removed_ms / 1000).toFixed(1)}s)</span>
-            <span>Video: <strong className="text-white">{detail.session.skip_count > 0 ? (renderProfile === 'lossless' ? 'FFV1 lossless re-encode' : 'H.264 compatible re-encode') : 'Stream copy (no video re-encode)'}</strong></span>
+            {activeProfile && (
+              <span>Output: <strong className="text-white">{activeProfile.encoder} · Q{activeProfile.effective_quality}</strong> ({activeProfile.encoder_preset})</span>
+            )}
+            {isStandalone && (
+              <span>Video: <strong className="text-white">{detail.session.skip_count > 0 ? (selectedPreset === '__lossless__' ? 'FFV1 lossless re-encode' : 'H.264 compatible re-encode') : 'Stream copy (no video re-encode)'}</strong></span>
+            )}
           </div>
           <div className="grid grid-cols-1 md:grid-cols-4 gap-2">
             <input
-              className="input text-xs md:col-span-3"
+              className="input text-xs md:col-span-2"
               placeholder="New output MKV path in a separate staging folder (e.g. G:\...\Family\Movie - Family.mkv)"
               value={renderDest}
               onChange={(e) => setRenderDest(e.target.value)}
               required
             />
             <select
-              className="input text-xs"
-              value={renderProfile}
-              onChange={(e) => setRenderProfile(e.target.value as 'compatible' | 'lossless')}
+              className="input text-xs md:col-span-2"
+              value={selectedPreset}
+              onChange={(e) => handleSelectPreset(e.target.value)}
             >
-              <option value="compatible">Compatible H.264</option>
-              <option value="lossless">Lossless FFV1</option>
+              {renderOptions && renderOptions.profiles.length > 0 && (
+                <optgroup label="RipWeaver HandBrake Profiles">
+                  {renderOptions.profiles.map((prof) => (
+                    <option key={prof.profile_id} value={prof.profile_id}>
+                      {prof.display_name} ({prof.encoder}, Q{prof.effective_quality})
+                      {prof.profile_id === renderOptions.default_handbrake_profile_id ? ' — default' : ''}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              <optgroup label="Standalone FFmpeg">
+                <option value="__compatible__">Compatible H.264 + FLAC</option>
+                <option value="__lossless__">Lossless FFV1 + FLAC</option>
+              </optgroup>
             </select>
           </div>
+          {!isStandalone && activeProfile && (
+            <div className="flex flex-col gap-2 p-2.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-tertiary)]/30">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[var(--text-muted)] font-medium">Pipeline:</span>
+                <button
+                  type="button"
+                  disabled={nlmeansActive}
+                  title={nlmeansActive ? 'NLMeans grain cleanup requires 2-Pass via HandBrakeCLI' : undefined}
+                  onClick={() => setPipelineMode('single_pass_ffmpeg')}
+                  className={`px-2.5 py-1 rounded border font-medium transition disabled:opacity-40 ${
+                    pipelineMode === 'single_pass_ffmpeg'
+                      ? 'bg-emerald-500/25 border-emerald-400/60 text-emerald-200'
+                      : 'bg-[var(--bg-secondary)] border-[var(--border-color)] text-[var(--text-muted)] hover:text-white'
+                  }`}
+                >
+                  1-Pass Direct (Blu-ray / 4K)
+                </button>
+                <button
+                  type="button"
+                  disabled={!renderOptions?.handbrake_available}
+                  title={!renderOptions?.handbrake_available ? 'HandBrakeCLI is not configured in RipWeaver' : undefined}
+                  onClick={() => setPipelineMode('two_pass_handbrake')}
+                  className={`px-2.5 py-1 rounded border font-medium transition disabled:opacity-40 ${
+                    pipelineMode === 'two_pass_handbrake'
+                      ? 'bg-sky-500/25 border-sky-400/60 text-sky-200'
+                      : 'bg-[var(--bg-secondary)] border-[var(--border-color)] text-[var(--text-muted)] hover:text-white'
+                  }`}
+                >
+                  2-Pass via HandBrakeCLI (DVDs · Decomb / NLMeans)
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="flex items-center gap-1.5 cursor-pointer text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={overrideDecomb}
+                    onChange={(e) => setOverrideDecomb(e.target.checked)}
+                  />
+                  <span>Decomb</span>
+                </label>
+                <label className="flex items-center gap-1.5 text-slate-200">
+                  <span>Denoise (NLMeans):</span>
+                  <select
+                    className="input text-xs py-0.5"
+                    value={overrideNlmeans}
+                    onChange={(e) => handleChangeNlmeans(e.target.value as NlmeansChoice)}
+                  >
+                    <option value="none">Off</option>
+                    <option value="ultralight">Ultralight</option>
+                    <option value="light">Light</option>
+                    <option value="medium">Medium</option>
+                    <option value="strong">Strong</option>
+                  </select>
+                </label>
+                {nlmeansActive && (
+                  <label className="flex items-center gap-1.5 text-slate-200">
+                    <span>Tune:</span>
+                    <select
+                      className="input text-xs py-0.5"
+                      value={overrideNlmeansTune}
+                      onChange={(e) => setOverrideNlmeansTune(e.target.value as NlmeansTuneChoice)}
+                    >
+                      <option value="film">Film</option>
+                      <option value="grain">Grain</option>
+                      <option value="animation">Animation</option>
+                      <option value="highmotion">High Motion</option>
+                      <option value="tape">Tape</option>
+                      <option value="sprite">Sprite</option>
+                    </select>
+                  </label>
+                )}
+              </div>
+              <div className="text-[11px] text-[var(--text-muted)]">
+                {pipelineMode === 'single_pass_ffmpeg'
+                  ? `Cuts, mutes, and encodes ${activeProfile.encoder} (Q${activeProfile.effective_quality}) directly in one pass with no large temp file.`
+                  : highDefTwoPass
+                    ? 'Pass 1 writes a lossless FFV1 intermediate (~150–300 GB temp on HD/Blu-ray with cuts), Pass 2 runs HandBrakeCLI, then temp files are deleted.'
+                    : 'Pass 1 applies lossless cuts/mutes, Pass 2 runs HandBrakeCLI with your selected filters, then temp files are deleted.'}
+              </div>
+            </div>
+          )}
           {detail.session.incomplete_categories.length > 0 && (
             <label className="flex items-center gap-2 text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded px-2.5 py-1.5 cursor-pointer">
               <input
@@ -982,7 +1194,7 @@ function FamilyEditorView() {
                   ? 'bg-red-500/15 border-red-500/40 text-red-200'
                   : 'bg-sky-500/15 border-sky-500/40 text-sky-200'
             }`}>
-              {renderState.status === 'running' && 'Rendering and verifying Family MKV in staging… (original MKV stays untouched)'}
+              {renderState.status === 'running' && (renderState.stage || 'Rendering and verifying Family MKV in staging… (original MKV stays untouched)')}
               {renderState.status === 'completed' && 'Family MKV passed stream and full-decode verification in staging!'}
               {renderState.status === 'failed' && `Render stopped: ${renderState.error ?? 'Unknown error'}`}
             </div>
@@ -992,13 +1204,20 @@ function FamilyEditorView() {
             <button
               type="submit"
               className="btn btn-primary text-xs"
-              disabled={busy || renderState?.status === 'running' || !detail.session.has_source_preview || (detail.session.incomplete_categories.length > 0 && !allowIncomplete)}
+              disabled={
+                busy ||
+                renderState?.status === 'running' ||
+                !detail.session.has_source_preview ||
+                (detail.session.incomplete_categories.length > 0 && !allowIncomplete) ||
+                (!isStandalone && nlmeansActive && pipelineMode === 'single_pass_ffmpeg')
+              }
             >
               Approve &amp; Start Family Render
             </button>
           </div>
         </form>
-      )}
+        );
+      })()}
 
       {!detail || !viewWindow || !draftRange ? (
         <div className="flex-1 flex flex-col gap-3 overflow-y-auto rounded-xl border border-[var(--border-color)] bg-[var(--bg-secondary)]/40 p-4 text-sm text-[var(--text-muted)]">

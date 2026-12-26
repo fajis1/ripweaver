@@ -34,9 +34,19 @@ from mkv_episode_matcher.media.family_local_analysis import (
     LocalMovieAnalysis,
     TimedWord,
 )
-from mkv_episode_matcher.media.family_render import _probe, render_family_mkv
+from mkv_episode_matcher.media.family_render import (
+    RenderPipelineMode,
+    _probe,
+    render_family_mkv,
+    render_family_with_profile,
+)
 from mkv_episode_matcher.media.family_setup import tool_environment
 from mkv_episode_matcher.media.family_words import WordTimeline
+from mkv_episode_matcher.media.handbrake import (
+    HandBrakeProfile,
+    _quality_for_profile,
+    _quality_for_source_height,
+)
 
 MAX_PREVIEW_MS = 45_000
 _SESSION_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
@@ -58,6 +68,51 @@ def _fmt_sec(ms: int) -> str:
 
 def _finding_modality(category: Category) -> Literal["video", "audio"]:
     return "video" if category == "sexual_scene" else "audio"
+
+
+def _resolution_tier(height: int | None) -> str:
+    if height is None:
+        return "general"
+    if height <= 576:
+        return "480p"
+    if height <= 720:
+        return "720p"
+    if height <= 1080:
+        return "1080p"
+    return "2160p"
+
+
+def _default_handbrake_profile_id(config, tier: str, profile_ids: list[str]) -> str:
+    candidates: list[str | None] = []
+    if tier != "general":
+        candidates.append(getattr(config, f"default_handbrake_profile_{tier}", None))
+    candidates.extend([getattr(config, "default_handbrake_profile", None), "balanced"])
+    for candidate in candidates:
+        if candidate and candidate in profile_ids:
+            return candidate
+    return profile_ids[0]
+
+
+def _effective_quality(profile: HandBrakeProfile, height: int | None) -> float:
+    if profile.resolution_policy == "source":
+        return _quality_for_source_height(profile, height)
+    return _quality_for_profile(profile)
+
+
+def _probe_video_shape(ffprobe: Path | None, source_raw: str | None) -> tuple:
+    if ffprobe is None or not source_raw or not Path(source_raw).is_file():
+        return None, None
+    try:
+        payload = _probe(ffprobe, Path(source_raw))
+        video = next(
+            row
+            for row in payload["streams"]
+            if row.get("codec_type") == "video"
+            and not row.get("disposition", {}).get("attached_pic")
+        )
+        return int(video["height"]), video.get("field_order")
+    except (FamilyFilterError, KeyError, StopIteration, TypeError, ValueError):
+        return None, None
 
 
 def _load_metadata_map(path: Path | None) -> dict[str, dict]:
@@ -1758,6 +1813,57 @@ class FamilyReviewStore:
         detail["added_findings"] = len(new_findings)
         return detail
 
+    def get_render_options(
+        self,
+        session_id: str,
+        *,
+        ffprobe: Path | None,
+        config,
+        profile_store,
+        handbrake_available: bool,
+    ) -> dict:
+        entry = self._entry(session_id)
+        height, field_order = _probe_video_shape(ffprobe, entry.get("source_path"))
+        stored = list(profile_store.list())
+        tier = _resolution_tier(height)
+        default_id = _default_handbrake_profile_id(
+            config, tier, [item.profile_id for item in stored]
+        )
+        default_profile = next(i for i in stored if i.profile_id == default_id).profile
+        interlaced = (height is not None and height <= 576) or (
+            field_order not in (None, "progressive", "unknown")
+        )
+        needs_hb = interlaced or default_profile.nlmeans_preset is not None
+        return {
+            "source_height": height,
+            "source_resolution_tier": tier,
+            "source_field_order": field_order,
+            "is_dvd_or_interlaced": interlaced,
+            "handbrake_available": handbrake_available,
+            "default_handbrake_profile_id": default_id,
+            "recommended_pipeline": (
+                "two_pass_handbrake"
+                if needs_hb and handbrake_available
+                else "single_pass_ffmpeg"
+            ),
+            "profiles": [
+                {
+                    "profile_id": item.profile_id,
+                    "display_name": item.display_name,
+                    "built_in": item.built_in,
+                    "encoder": item.profile.encoder,
+                    "encoder_preset": item.profile.encoder_preset,
+                    "effective_quality": _effective_quality(item.profile, height),
+                    "selective_decomb": item.profile.selective_decomb,
+                    "nlmeans_preset": item.profile.nlmeans_preset,
+                    "nlmeans_tune": item.profile.nlmeans_tune,
+                    "audio_primary_layout": item.profile.audio_primary_layout,
+                    "audio_secondary_layout": item.profile.audio_secondary_layout,
+                }
+                for item in stored
+            ],
+        }
+
     def get_render_status(self, session_id: str) -> dict:
         self._entry(session_id)
         with _RENDER_LOCK:
@@ -1767,11 +1873,36 @@ class FamilyReviewStore:
                     "status": "idle",
                     "revision_sha256": None,
                     "profile": None,
+                    "stage": None,
                     "started_at": None,
                     "finished_at": None,
                     "error": None,
                 }
             return dict(job)
+
+    @staticmethod
+    def _validate_render_mode(
+        confirm_render: bool,
+        profile: Literal["compatible", "lossless"],
+        render_mode: RenderPipelineMode | None,
+        handbrake_profile: HandBrakeProfile | None,
+    ) -> tuple[bool, Literal["compatible", "lossless"]]:
+        if not confirm_render:
+            raise FamilyFilterError("Explicit render approval is required")
+        use_profile = render_mode in ("single_pass_ffmpeg", "two_pass_handbrake")
+        if use_profile and handbrake_profile is None:
+            raise FamilyFilterError("Choose a HandBrake profile for this render")
+        if (
+            render_mode == "single_pass_ffmpeg"
+            and handbrake_profile is not None
+            and handbrake_profile.nlmeans_preset is not None
+        ):
+            raise FamilyFilterError(
+                "NLMeans grain cleanup requires 2-Pass via HandBrakeCLI"
+            )
+        if render_mode in ("compatible", "lossless"):
+            profile = render_mode
+        return use_profile, profile
 
     def start_render(
         self,
@@ -1785,9 +1916,14 @@ class FamilyReviewStore:
         ffmpeg: Path,
         ffprobe: Path,
         runner=render_family_mkv,
+        render_mode: RenderPipelineMode | None = None,
+        handbrake_profile: HandBrakeProfile | None = None,
+        handbrake_executable: Path | None = None,
+        profile_runner=render_family_with_profile,
     ) -> dict:
-        if not confirm_render:
-            raise FamilyFilterError("Explicit render approval is required")
+        use_profile, profile = self._validate_render_mode(
+            confirm_render, profile, render_mode, handbrake_profile
+        )
         entry = self._entry(session_id)
         source_raw = entry.get("source_path")
         if not source_raw or not Path(source_raw).is_file():
@@ -1810,27 +1946,48 @@ class FamilyReviewStore:
             job = {
                 "status": "running",
                 "revision_sha256": digest,
-                "profile": profile,
+                "profile": render_mode if use_profile else profile,
+                "stage": None,
                 "started_at": _utc_now(),
                 "finished_at": None,
                 "error": None,
             }
             _RENDER_JOBS[session_id] = job
 
+        def _progress(stage: str) -> None:
+            with _RENDER_LOCK:
+                if _RENDER_JOBS.get(session_id) is job:
+                    job["stage"] = stage
+
         def _worker() -> None:
             error_msg: str | None = None
             final_status = "completed"
             try:
-                runner(
-                    source,
-                    target,
-                    revision,
-                    ffmpeg=ffmpeg,
-                    ffprobe=ffprobe,
-                    profile=profile,
-                    confirm_render=True,
-                    allow_incomplete=allow_incomplete,
-                )
+                if use_profile:
+                    profile_runner(
+                        source,
+                        target,
+                        revision,
+                        ffmpeg=ffmpeg,
+                        ffprobe=ffprobe,
+                        handbrake_profile=handbrake_profile,
+                        pipeline_mode=render_mode,
+                        handbrake_executable=handbrake_executable,
+                        confirm_render=True,
+                        allow_incomplete=allow_incomplete,
+                        progress_callback=_progress,
+                    )
+                else:
+                    runner(
+                        source,
+                        target,
+                        revision,
+                        ffmpeg=ffmpeg,
+                        ffprobe=ffprobe,
+                        profile=profile,
+                        confirm_render=True,
+                        allow_incomplete=allow_incomplete,
+                    )
             except Exception as exc:
                 final_status = "failed"
                 error_msg = (

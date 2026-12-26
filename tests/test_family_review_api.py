@@ -809,3 +809,320 @@ def test_discover_and_open_or_sync_local_scans(tmp_path):
     }
     with pytest.raises(Exception, match="not found"):
         store.open_discovered_scan("0" * 16)
+
+
+def _make_render_fixture(tmp_path: Path, *, width: int = 160, height: int = 90):
+    import hashlib
+
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        pytest.skip("FFmpeg and FFprobe required for profile render test")
+    src_dir = tmp_path / f"src-{width}x{height}"
+    src_dir.mkdir(exist_ok=True)
+    source_path = src_dir / "sample.mkv"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-v",
+            "error",
+            "-nostdin",
+            "-n",
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc2=size={width}x{height}:rate=24:duration=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=4:sample_rate=48000",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-metadata:s:a:0",
+            "language=eng",
+            str(source_path),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    digest = hashlib.sha256(source_path.read_bytes()).hexdigest()
+    probe = _probe(Path(ffprobe), source_path)
+    duration_ms = round(float(probe["format"]["duration"]) * 1000)
+    evidence = FamilyEvidence(
+        mode="family-filter-evidence",
+        schema_version=1,
+        source_sha256=digest,
+        duration_ms=duration_ms,
+        audio_stream_index=1,
+        completed_categories=("sexual_dialogue", "sexual_scene", "profanity"),
+        findings=(
+            Finding(
+                finding_id="m-1",
+                category="sexual_dialogue",
+                start_ms=500,
+                end_ms=900,
+                uncertain=False,
+            ),
+            Finding(
+                finding_id="s-1",
+                category="sexual_scene",
+                start_ms=2000,
+                end_ms=3000,
+                uncertain=True,
+            ),
+        ),
+    )
+    return Path(ffmpeg), Path(ffprobe), source_path, evidence
+
+
+def test_render_family_with_profile_single_and_two_pass(tmp_path):
+    from mkv_episode_matcher.media.family_filter import FamilyRevision
+    from mkv_episode_matcher.media.family_render import render_family_with_profile
+    from mkv_episode_matcher.media.handbrake import HandBrakeError, HandBrakeProfile
+
+    ffmpeg, ffprobe, source_path, evidence = _make_render_fixture(tmp_path)
+    revision = FamilyRevision(evidence=evidence, include_profanity=True)
+
+    # 1-pass direct FFmpeg render matching a RipWeaver profile (x264 for CPU tests)
+    out_dir = tmp_path / "out-1pass"
+    out_dir.mkdir()
+    out_single = out_dir / "movie-family.mkv"
+    single_profile = HandBrakeProfile(
+        encoder="x264",
+        encoder_preset="ultrafast",
+        quality=24.0,
+        selective_decomb=False,
+        audio_primary_layout="stereo",
+        audio_secondary_layout="none",
+    )
+    render_family_with_profile(
+        source_path,
+        out_single,
+        revision,
+        ffmpeg=ffmpeg,
+        ffprobe=ffprobe,
+        handbrake_profile=single_profile,
+        pipeline_mode="single_pass_ffmpeg",
+        confirm_render=True,
+    )
+    assert out_single.is_file()
+    assert not out_single.with_suffix(".family-work").exists()
+    probed = _probe(ffprobe, out_single)
+    video_stream = next(s for s in probed["streams"] if s["codec_type"] == "video")
+    audio_streams = [s for s in probed["streams"] if s["codec_type"] == "audio"]
+    assert video_stream["codec_name"] == "h264"
+    assert len(audio_streams) == 1
+    assert audio_streams[0]["codec_name"] == "aac"
+    assert int(audio_streams[0]["channels"]) == 2
+    out_ms = round(float(probed["format"]["duration"]) * 1000)
+    assert out_ms == pytest.approx(evidence.duration_ms - 1000, abs=200)
+
+    # 2-pass lossless FFV1 -> HandBrakeCLI (fake runner) verifies intermediate + cleanup
+    fake_hb = tmp_path / "HandBrakeCLI.exe"
+    fake_hb.write_bytes(b"hb")
+    out_two_dir = tmp_path / "out-2pass"
+    out_two_dir.mkdir()
+    out_two = out_two_dir / "movie-family.mkv"
+    two_profile = HandBrakeProfile(
+        encoder="x264",
+        encoder_preset="ultrafast",
+        quality=24.0,
+        selective_decomb=True,
+        content_kind="live_action",
+        nlmeans_preset="ultralight",
+        nlmeans_tune="film",
+        audio_primary_layout="stereo",
+        audio_secondary_layout="5.1",
+    )
+    seen: list[tuple] = []
+    stages: list[str] = []
+
+    def fake_hb_runner(_exec, _probe_bin, job, _run_dir, **_kw):
+        inter = _probe(ffprobe, job.source)
+        inter_video = next(s for s in inter["streams"] if s["codec_type"] == "video")
+        assert inter_video["codec_name"] == "ffv1"
+        seen.append((
+            job.profile.nlmeans_preset,
+            job.profile.content_kind,
+            job.profile.selective_decomb,
+            job.profile.audio_track,
+            job.profile.audio_language,
+            job.profile.retain_subtitles,
+            job.profile.audio_secondary_layout,
+        ))
+        job.destination.write_bytes(b"ok")
+
+    render_family_with_profile(
+        source_path,
+        out_two,
+        revision,
+        ffmpeg=ffmpeg,
+        ffprobe=ffprobe,
+        handbrake_profile=two_profile,
+        pipeline_mode="two_pass_handbrake",
+        handbrake_executable=fake_hb,
+        confirm_render=True,
+        progress_callback=stages.append,
+        handbrake_runner=fake_hb_runner,
+    )
+    assert out_two.is_file()
+    assert not out_two.with_suffix(".family-work").exists()
+    assert seen == [("ultralight", "live_action", True, 1, "default", False, "none")]
+    assert len(stages) == 2
+
+    # Failure in Pass 2 preserves .family-work for inspection
+    out_fail_dir = tmp_path / "out-fail"
+    out_fail_dir.mkdir()
+    out_fail = out_fail_dir / "movie-family.mkv"
+
+    def failing_hb_runner(*_args, **_kwargs):
+        raise HandBrakeError("Simulated encoder error")
+
+    with pytest.raises(Exception, match="HandBrake pass failed"):
+        render_family_with_profile(
+            source_path,
+            out_fail,
+            revision,
+            ffmpeg=ffmpeg,
+            ffprobe=ffprobe,
+            handbrake_profile=two_profile,
+            pipeline_mode="two_pass_handbrake",
+            handbrake_executable=fake_hb,
+            confirm_render=True,
+            handbrake_runner=failing_hb_runner,
+        )
+    assert out_fail.with_suffix(".family-work").is_dir()
+
+
+def test_render_options_resolution_defaults_and_nlmeans_guard(tmp_path):
+    from types import SimpleNamespace
+
+    from mkv_episode_matcher.backend import family_review_store as frs
+    from mkv_episode_matcher.media.handbrake import HandBrakeProfile
+    from mkv_episode_matcher.media.handbrake_profiles import (
+        HandBrakeProfileStore,
+        StoredHandBrakeProfile,
+    )
+
+    store = _make_store(tmp_path)
+    words_path, evidence_path, meta_path, _ = _write_fixtures(tmp_path)
+    fake_source = tmp_path / "src-opt" / "movie.mkv"
+    fake_source.parent.mkdir()
+    fake_source.write_bytes(b"mkv")
+    opened = store.open_local_session(
+        label="Options Movie",
+        words_path=words_path,
+        evidence_path=evidence_path,
+        metadata_path=meta_path,
+        source_path=fake_source,
+        ffprobe=None,
+    )
+    session_id = opened["session_id"]
+
+    class FakeProfileStore(HandBrakeProfileStore):
+        def __init__(self):
+            pass
+
+        def list(self):
+            return (
+                StoredHandBrakeProfile(
+                    "balanced-custom",
+                    "AMD VCN Balanced Custom",
+                    False,
+                    HandBrakeProfile(
+                        encoder="vce_h265",
+                        encoder_preset="quality",
+                        quality=26.0,
+                        quality_1080p=24.0,
+                        nlmeans_preset=None,
+                    ),
+                ),
+                StoredHandBrakeProfile(
+                    "balanced-custom-480",
+                    "AMD VCN Balanced 480",
+                    False,
+                    HandBrakeProfile(
+                        encoder="vce_h265",
+                        encoder_preset="quality",
+                        quality=26.0,
+                        quality_480p=26.0,
+                        content_kind="live_action",
+                        nlmeans_preset="ultralight",
+                        nlmeans_tune="film",
+                    ),
+                ),
+            )
+
+    cfg = SimpleNamespace(
+        default_handbrake_profile="balanced-custom",
+        default_handbrake_profile_480p="balanced-custom-480",
+        default_handbrake_profile_720p=None,
+        default_handbrake_profile_1080p=None,
+        default_handbrake_profile_2160p=None,
+    )
+    orig_probe = frs._probe
+    try:
+        # 1080p progressive -> balanced-custom + single_pass_ffmpeg
+        frs._probe = lambda _exe, _p: {
+            "streams": [
+                {"codec_type": "video", "height": 1080, "field_order": "progressive"}
+            ]
+        }
+        opts_hd = store.get_render_options(
+            session_id,
+            ffprobe=Path("ffprobe"),
+            config=cfg,
+            profile_store=FakeProfileStore(),
+            handbrake_available=True,
+        )
+        assert opts_hd["source_resolution_tier"] == "1080p"
+        assert opts_hd["is_dvd_or_interlaced"] is False
+        assert opts_hd["default_handbrake_profile_id"] == "balanced-custom"
+        assert opts_hd["recommended_pipeline"] == "single_pass_ffmpeg"
+
+        # 480p DVD -> balanced-custom-480 + two_pass_handbrake
+        frs._probe = lambda _exe, _p: {
+            "streams": [{"codec_type": "video", "height": 480, "field_order": "tt"}]
+        }
+        opts_dvd = store.get_render_options(
+            session_id,
+            ffprobe=Path("ffprobe"),
+            config=cfg,
+            profile_store=FakeProfileStore(),
+            handbrake_available=True,
+        )
+        assert opts_dvd["source_resolution_tier"] == "480p"
+        assert opts_dvd["is_dvd_or_interlaced"] is True
+        assert opts_dvd["default_handbrake_profile_id"] == "balanced-custom-480"
+        assert opts_dvd["recommended_pipeline"] == "two_pass_handbrake"
+    finally:
+        frs._probe = orig_probe
+
+    # NLMeans + single_pass_ffmpeg is rejected cleanly before launching work
+    out_dir = tmp_path / "out-guard"
+    out_dir.mkdir()
+    digest = store.get_session_detail(session_id)["session"]["revision_sha256"]
+    with pytest.raises(Exception, match="NLMeans"):
+        store.start_render(
+            session_id,
+            revision_sha256=digest,
+            destination_path=out_dir / "movie-family.mkv",
+            profile="compatible",
+            confirm_render=True,
+            allow_incomplete=True,
+            ffmpeg=Path("ffmpeg"),
+            ffprobe=Path("ffprobe"),
+            render_mode="single_pass_ffmpeg",
+            handbrake_profile=HandBrakeProfile(
+                content_kind="live_action",
+                nlmeans_preset="ultralight",
+                nlmeans_tune="film",
+            ),
+        )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -10,9 +11,18 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, ValidationError
 
 from mkv_episode_matcher.backend.control_access import require_local_control
+from mkv_episode_matcher.backend.dependencies import get_handbrake_profile_store
 from mkv_episode_matcher.backend.family_review_store import FamilyReviewStore
+from mkv_episode_matcher.core.config_manager import get_config_manager
 from mkv_episode_matcher.media.family_filter import Category, FamilyFilterError
 from mkv_episode_matcher.media.ffprobe_runner import resolve_ffprobe_path
+from mkv_episode_matcher.media.handbrake import (
+    HandBrakeError,
+    HandBrakeProfile,
+    resolve_handbrake_path,
+    validate_handbrake_profile,
+)
+from mkv_episode_matcher.media.handbrake_profiles import HandBrakeProfileStoreError
 from mkv_episode_matcher.media.transcript_batch import (
     TranscriptBatchError,
     resolve_ffmpeg_path,
@@ -258,6 +268,87 @@ class RenderRequest(BaseModel):
     profile: Literal["compatible", "lossless"] = "compatible"
     confirm_render: bool = False
     allow_incomplete: bool = False
+    render_mode: (
+        Literal["single_pass_ffmpeg", "two_pass_handbrake", "compatible", "lossless"]
+        | None
+    ) = None
+    handbrake_profile_id: str | None = Field(default=None, max_length=64)
+    selective_decomb: bool | None = None
+    nlmeans_preset: (
+        Literal["none", "ultralight", "light", "medium", "strong"] | None
+    ) = None
+    nlmeans_tune: (
+        Literal["none", "film", "grain", "highmotion", "animation", "tape", "sprite"]
+        | None
+    ) = None
+
+
+def _resolve_render_profile(
+    body: RenderRequest, cfg, profile_store
+) -> HandBrakeProfile:
+    target_id = body.handbrake_profile_id or cfg.default_handbrake_profile
+    stored = next(
+        (item for item in profile_store.list() if item.profile_id == target_id),
+        None,
+    )
+    if stored is None:
+        raise FamilyFilterError("Selected HandBrake profile was not found")
+    profile = stored.profile
+    if body.selective_decomb is not None:
+        profile = replace(profile, selective_decomb=body.selective_decomb)
+    if body.nlmeans_preset == "none":
+        profile = replace(profile, nlmeans_preset=None, nlmeans_tune="none")
+    elif body.nlmeans_preset is not None:
+        tune = (
+            body.nlmeans_tune
+            if body.nlmeans_tune and body.nlmeans_tune != "none"
+            else "film"
+        )
+        profile = replace(
+            profile,
+            nlmeans_preset=body.nlmeans_preset,
+            nlmeans_tune=tune,
+            content_kind="live_action",
+        )
+    elif body.nlmeans_tune is not None and profile.nlmeans_preset is not None:
+        profile = replace(profile, nlmeans_tune=body.nlmeans_tune)
+    try:
+        validate_handbrake_profile(profile)
+    except HandBrakeError as exc:
+        raise FamilyFilterError(str(exc)) from None
+    return profile
+
+
+@router.get("/sessions/{session_id}/render-options")
+def render_options(session_id: str, store: StoreDep) -> dict:
+    try:
+        try:
+            ffprobe = resolve_ffprobe_path(None)
+        except Exception:
+            ffprobe = None
+        cfg = get_config_manager().load()
+        profile_store = get_handbrake_profile_store()
+        try:
+            resolve_handbrake_path(cfg.handbrake_path)
+            hb_available = True
+        except HandBrakeError:
+            hb_available = False
+        return store.get_render_options(
+            session_id,
+            ffprobe=ffprobe,
+            config=cfg,
+            profile_store=profile_store,
+            handbrake_available=hb_available,
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Session not found") from None
+    except (FamilyFilterError, HandBrakeProfileStoreError, OSError) as exc:
+        detail = (
+            str(exc)
+            if isinstance(exc, FamilyFilterError | HandBrakeProfileStoreError)
+            else type(exc).__name__
+        )
+        raise HTTPException(status_code=400, detail=detail) from None
 
 
 @router.post("/sessions/{session_id}/merge-evidence")
@@ -288,18 +379,52 @@ def start_render(session_id: str, body: RenderRequest, store: StoreDep) -> dict:
     try:
         ffmpeg = resolve_ffmpeg_path(None)
         ffprobe = resolve_ffprobe_path(None)
+        hb_profile: HandBrakeProfile | None = None
+        hb_exec: Path | None = None
+        profile_arg = body.profile
+        if body.render_mode in ("single_pass_ffmpeg", "two_pass_handbrake"):
+            cfg = get_config_manager().load()
+            hb_profile = _resolve_render_profile(
+                body, cfg, get_handbrake_profile_store()
+            )
+            if body.render_mode == "two_pass_handbrake":
+                try:
+                    hb_exec = resolve_handbrake_path(cfg.handbrake_path)
+                except HandBrakeError as exc:
+                    raise FamilyFilterError(str(exc)) from None
+        elif body.render_mode in ("compatible", "lossless"):
+            profile_arg = body.render_mode
         return store.start_render(
             session_id,
             revision_sha256=body.revision_sha256,
             destination_path=Path(body.destination_path),
-            profile=body.profile,
+            profile=profile_arg,
             confirm_render=body.confirm_render,
             allow_incomplete=body.allow_incomplete,
             ffmpeg=ffmpeg,
             ffprobe=ffprobe,
+            render_mode=body.render_mode,
+            handbrake_profile=hb_profile,
+            handbrake_executable=hb_exec,
         )
     except KeyError:
         raise HTTPException(status_code=404, detail="Session not found") from None
-    except (FamilyFilterError, TranscriptBatchError, OSError) as exc:
-        detail = str(exc) if isinstance(exc, FamilyFilterError) else type(exc).__name__
+    except (
+        FamilyFilterError,
+        HandBrakeError,
+        HandBrakeProfileStoreError,
+        TranscriptBatchError,
+        OSError,
+    ) as exc:
+        detail = (
+            str(exc)
+            if isinstance(
+                exc,
+                FamilyFilterError
+                | HandBrakeError
+                | HandBrakeProfileStoreError
+                | TranscriptBatchError,
+            )
+            else type(exc).__name__
+        )
         raise HTTPException(status_code=400, detail=detail) from None
