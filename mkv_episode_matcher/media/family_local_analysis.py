@@ -300,6 +300,10 @@ class LocalMovieAnalysis:
         deadline: float,
     ) -> list[TimedWord]:
         self._check_stop(deadline)
+        if timing.poll() is not None:
+            raise FamilyFilterError(
+                "The local timing runtime stopped before accepting audio"
+            )
         left = max(0, start - OVERLAP_MS)
         right = min(duration, start + CHUNK_MS + OVERLAP_MS)
         with TemporaryDirectory(prefix="audio-", dir=attempt) as working:
@@ -322,8 +326,15 @@ class LocalMovieAnalysis:
                     str(wav),
                 ],
             )
-            timing.stdin.write(json.dumps({"wav": str(wav), "out": str(timed)}) + "\n")
-            timing.stdin.flush()
+            try:
+                timing.stdin.write(
+                    json.dumps({"wav": str(wav), "out": str(timed)}) + "\n"
+                )
+                timing.stdin.flush()
+            except OSError as exc:
+                raise FamilyFilterError(
+                    "The local timing runtime could not accept the audio chunk"
+                ) from exc
             word_deadline = min(deadline, time.monotonic() + 1200)
             while not timed.exists():
                 self._check_stop(word_deadline)

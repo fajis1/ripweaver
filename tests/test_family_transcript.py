@@ -1,4 +1,5 @@
 import json
+import os
 
 from typer.testing import CliRunner
 
@@ -13,6 +14,7 @@ from mkv_episode_matcher.media.family_local_analysis import (
     merge_chunk_words,
     owned_chunk_words,
 )
+from mkv_episode_matcher.media.family_setup import tool_environment
 from mkv_episode_matcher.media.family_words import WordTimeline
 
 
@@ -33,6 +35,16 @@ def test_overlap_has_one_owner_and_prefers_nyra_at_the_seam():
         ("yes", True),
         ("yes", True),
     ]
+
+
+def test_timing_environment_keeps_a_nonpersonal_windows_cache_label(monkeypatch):
+    monkeypatch.setenv("USERNAME", "fixture-user")
+    monkeypatch.setenv("GEMINI_API_KEY", "fixture-value")
+    environment = tool_environment()
+    assert "USERNAME" not in environment
+    assert "GEMINI_API_KEY" not in environment
+    if os.name == "nt":
+        assert environment["LOGNAME"] == "ripweaver"
 
 
 def test_saved_dialogue_scan_redacts_words_and_keeps_analysis_incomplete(tmp_path):

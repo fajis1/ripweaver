@@ -77,7 +77,14 @@ def tool_environment() -> dict[str, str]:
         "programfiles",
         "programfiles(x86)",
     }
-    return {key: value for key, value in os.environ.items() if key.lower() in allowed}
+    environment = {
+        key: value for key, value in os.environ.items() if key.lower() in allowed
+    }
+    if os.name == "nt":
+        # PyTorch asks getpass for a cache label. Without an account variable,
+        # Python tries the Unix-only pwd module on Windows.
+        environment["LOGNAME"] = "ripweaver"
+    return environment
 
 
 def _run(command: list[str], *, stage: str, timeout: int) -> None:

@@ -11,6 +11,12 @@ claiming a completed Family edit plan. Focused validation passed 15 tests,
 including the full-track command's explicit read confirmation. The full
 suite passed 1,266 tests.
 
+The first approved Windows run exposed a PyTorch startup failure in the
+scrubbed subprocess environment. The worker now uses a fixed nonpersonal
+cache label, and the final source hash runs after timing so an early model
+failure does not first read the entire MKV. Ten focused tests passed after
+this fix. Private timing reports and audio remain outside Git.
+
 ## 2026-12-25 - Family vision window compatibility
 
 The P100 accepted a six-frame synthetic request over the private Windows

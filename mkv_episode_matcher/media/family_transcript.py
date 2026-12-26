@@ -104,10 +104,6 @@ def collect_full_family_transcript(
         environment=tool_environment(),
         stop=threading.Event(),
     )
-    digest = hashlib.sha256()
-    with source.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
     with TemporaryDirectory(prefix="family-timing-", dir=report_out.parent) as tmp:
         words = worker.transcribe(
             source,
@@ -116,11 +112,15 @@ def collect_full_family_transcript(
             audio_index=track,
             progress=progress,
         )
+    if not words:
+        raise FamilyFilterError("No words were recognized on the selected track")
+    digest = hashlib.sha256()
+    with source.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
     current = source.stat()
     if (stat.st_size, stat.st_mtime_ns) != (current.st_size, current.st_mtime_ns):
         raise FamilyFilterError("The source changed during transcription")
-    if not words:
-        raise FamilyFilterError("No words were recognized on the selected track")
     timeline = WordTimeline.model_validate({
         "mode": "family-filter-words",
         "schema_version": 1,
