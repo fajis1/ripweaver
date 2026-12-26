@@ -98,8 +98,9 @@ Chunks saved by an earlier run may already contain Nyra timings and stay valid.
 uv run mkv-match family-filter refine-timing words.json dialogue-candidates.json original.mkv --words-out words-refined.json --evidence-out dialogue-refined.json --family-timing-python <python.exe> --confirm-read
 ```
 
-The command verifies the exact MKV hash, extracts short padded clips around
-each dialogue or profanity finding, and merges neighbors. Nyra then tightens the
+The command verifies the exact MKV hash, extracts padded clips (default
+`--padding-seconds 60`, one minute before and after) around each dialogue or
+profanity finding, and merges overlaps before splitting evenly. Nyra then tightens the
 words inside those clips. Unaligned vocabulary matches stay uncertain with a
 wide skip. Aligned ones become tight mutes. Contextual findings keep their
 uncertainty and only get tighter bounds. Scene findings are unchanged. Output

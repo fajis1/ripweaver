@@ -353,6 +353,35 @@ function FamilyEditorView() {
     );
   };
 
+  const handleAlignWindow = async () => {
+    if (!activeId || !draftRange) return;
+    setBusy(true);
+    setError(null);
+    setStatusNote('Running Nyra alignment for ±1 min around selection…');
+    try {
+      const res = await fetch(`/family/sessions/${encodeURIComponent(activeId)}/align-window`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          start_ms: draftRange.start_ms,
+          end_ms: draftRange.end_ms,
+          padding_ms: 60_000,
+        }),
+      });
+      const payload = await res.json();
+      if (!res.ok) throw new Error(typeof payload.detail === 'string' ? payload.detail : 'Nyra alignment failed.');
+      setDetail(payload);
+      setSessions((prev) => prev.map((row) => (row.session_id === payload.session.session_id ? payload.session : row)));
+      const added = typeof payload.aligned_added === 'number' ? payload.aligned_added : 0;
+      setStatusNote(`Nyra tightened +${added} words in ±1m window.`);
+    } catch (err) {
+      setStatusNote(null);
+      setError(err instanceof Error ? err.message : 'Nyra alignment failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleSeek = (movieMs: number) => {
     setPlayheadMs(movieMs);
     const video = videoRef.current;
@@ -698,6 +727,14 @@ function FamilyEditorView() {
               </button>
               <button className="px-3 py-1 rounded bg-zinc-700 hover:bg-zinc-600 text-white font-medium" disabled={busy} onClick={() => commitDraftAction('restore')}>
                 Restore
+              </button>
+              <button
+                className="px-2.5 py-1 rounded bg-sky-600/80 hover:bg-sky-500 text-white font-medium disabled:opacity-40"
+                disabled={!detail.session.has_source_preview || busy}
+                title="Run Nyra forced alignment for 1 minute before and after this selection"
+                onClick={() => void handleAlignWindow()}
+              >
+                Tighten ±1m (Nyra)
               </button>
               {activeFinding && (
                 <button className="ml-auto text-[var(--text-muted)] hover:text-white underline" onClick={() => setActiveFindingId(null)}>

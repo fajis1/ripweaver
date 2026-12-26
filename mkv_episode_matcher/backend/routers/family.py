@@ -139,6 +139,53 @@ def preview_clip(
     return FileResponse(clip, media_type="video/mp4")
 
 
+class AlignWindowRequest(BaseModel):
+    start_ms: int = Field(ge=0, le=43_200_000)
+    end_ms: int = Field(ge=1, le=43_200_000)
+    padding_ms: int = Field(default=60_000, ge=0, le=120_000)
+
+
+@router.post("/sessions/{session_id}/align-window")
+def align_window(session_id: str, body: AlignWindowRequest, store: StoreDep) -> dict:
+    from mkv_episode_matcher.core.config_manager import get_config_manager
+    from mkv_episode_matcher.media.family_setup import (
+        check_timing_runtime,
+        detected_timing_tools,
+    )
+
+    try:
+        ffmpeg = resolve_ffmpeg_path(None)
+        cfg = get_config_manager().load()
+        python_raw = getattr(cfg, "family_timing_python", None)
+        snap_raw = getattr(cfg, "family_crisper_snapshot", None)
+        if python_raw:
+            timing_python = Path(python_raw)
+            snapshot = Path(snap_raw) if snap_raw else None
+        else:
+            tools = detected_timing_tools()
+            if not tools:
+                raise FamilyFilterError(
+                    "Set up the isolated Family timing runtime first"
+                )
+            timing_python = Path(tools[0]["python"])
+            snapshot = Path(tools[0]["snapshot"]) if tools[0].get("snapshot") else None
+        check_timing_runtime(timing_python, snapshot)
+        return store.align_window(
+            session_id,
+            start_ms=body.start_ms,
+            end_ms=body.end_ms,
+            padding_ms=body.padding_ms,
+            ffmpeg=ffmpeg,
+            timing_python=timing_python,
+            snapshot=snapshot,
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Session not found") from None
+    except (FamilyFilterError, TranscriptBatchError, OSError) as exc:
+        detail = str(exc) if isinstance(exc, FamilyFilterError) else type(exc).__name__
+        raise HTTPException(status_code=400, detail=detail) from None
+
+
 @router.get("/sessions/{session_id}/waveform")
 def waveform_peaks(
     session_id: str,

@@ -17,6 +17,7 @@ from mkv_episode_matcher.media.family_filter import (
     write_record,
 )
 from mkv_episode_matcher.media.family_local_analysis import (
+    ALIGN_PADDING_MS,
     LocalMovieAnalysis,
     TimedWord,
     merge_alignment_clips,
@@ -152,6 +153,7 @@ def refine_family_dialogue_timing(
     ffprobe: Path,
     timing_python: Path,
     snapshot: Path | None,
+    padding_ms: int = ALIGN_PADDING_MS,
     progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, int]:
     """Run Nyra only around flagged dialogue and tighten the saved findings."""
@@ -193,6 +195,7 @@ def refine_family_dialogue_timing(
             audio_index=timeline.audio_stream_index,
             words=words,
             spans=spans,
+            padding_ms=padding_ms,
             progress=progress,
         )
     after = source.stat()
@@ -216,7 +219,9 @@ def refine_family_dialogue_timing(
         write_record(evidence_out, updated)
     write_record(words_out, refined, compact=True)
     return {
-        "clips": len(merge_alignment_clips(spans, timeline.duration_ms)),
+        "clips": len(
+            merge_alignment_clips(spans, timeline.duration_ms, padding_ms=padding_ms)
+        ),
         "words_aligned_before": sum(word.aligned for word in words),
         "words_aligned_after": sum(word.aligned for word in refined_words),
         "tightened_findings": tightened,

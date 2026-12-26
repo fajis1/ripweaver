@@ -6,9 +6,11 @@ import hashlib
 import json
 import re
 import subprocess
+import threading
 from array import array
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Literal
 from uuid import uuid4
 
@@ -27,7 +29,12 @@ from mkv_episode_matcher.media.family_filter import (
     load_record,
     write_record,
 )
+from mkv_episode_matcher.media.family_local_analysis import (
+    LocalMovieAnalysis,
+    TimedWord,
+)
 from mkv_episode_matcher.media.family_render import _probe
+from mkv_episode_matcher.media.family_setup import tool_environment
 from mkv_episode_matcher.media.family_words import WordTimeline
 
 MAX_PREVIEW_MS = 45_000
@@ -840,3 +847,88 @@ class FamilyReviewStore:
         temp.write_text(json.dumps(payload), encoding="utf-8")
         temp.replace(cached)
         return payload
+
+    def align_window(
+        self,
+        session_id: str,
+        *,
+        start_ms: int,
+        end_ms: int,
+        padding_ms: int = 60_000,
+        ffmpeg: Path,
+        timing_python: Path,
+        snapshot: Path | None,
+    ) -> dict:
+        entry = self._entry(session_id)
+        source_raw = entry.get("source_path")
+        words_raw = entry.get("words_path")
+        if not source_raw or not Path(source_raw).is_file():
+            raise FamilyFilterError(
+                "Attach an existing source MKV path to run Nyra alignment"
+            )
+        if not words_raw or not Path(words_raw).is_file():
+            raise FamilyFilterError("The word timeline file is unavailable")
+        if not 0 <= padding_ms <= 120_000:
+            raise FamilyFilterError("Alignment padding must be between 0 and 120s")
+        timeline, _ = load_record(Path(words_raw), WordTimeline)
+        if not 0 <= start_ms < end_ms <= timeline.duration_ms:
+            raise FamilyFilterError("Alignment range falls outside the movie")
+        words = [
+            TimedWord(
+                row.text,
+                round(row.start * 1000),
+                round(row.end * 1000),
+                row.aligned,
+            )
+            for row in timeline.words
+        ]
+        before_aligned = sum(word.aligned for word in words)
+        worker = LocalMovieAnalysis(
+            ffmpeg=ffmpeg,
+            timing_python=timing_python,
+            snapshot=snapshot,
+            environment=tool_environment(),
+            stop=threading.Event(),
+        )
+        revisions_dir = Path(entry["revisions_dir"])
+        revisions_dir.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix="family-ui-align-", dir=revisions_dir) as tmp:
+            refined_words = worker.align_spans(
+                Path(source_raw),
+                Path(tmp),
+                duration=timeline.duration_ms,
+                audio_index=timeline.audio_stream_index,
+                words=words,
+                spans=[(start_ms, end_ms)],
+                padding_ms=padding_ms,
+            )
+        after_aligned = sum(word.aligned for word in refined_words)
+        updated_rows = []
+        for word in refined_words:
+            s_sec, e_sec = word.start_ms / 1000, word.end_ms / 1000
+            item: dict = {"text": word.text, "start": s_sec, "end": e_sec}
+            if word.aligned:
+                item["nyraTiming"] = {"start": s_sec, "end": e_sec}
+            updated_rows.append(item)
+        refined = WordTimeline.model_validate({
+            "mode": "family-filter-words",
+            "schema_version": 1,
+            "source_sha256": timeline.source_sha256,
+            "duration_ms": timeline.duration_ms,
+            "audio_stream_index": timeline.audio_stream_index,
+            "words": updated_rows,
+        })
+        next_num = 1
+        words_out = revisions_dir / f"words-v{next_num}.json"
+        while words_out.exists():
+            next_num += 1
+            words_out = revisions_dir / f"words-v{next_num}.json"
+        write_record(words_out, refined, compact=True)
+        entry["words_path"] = str(words_out)
+        registry = self._load_registry()
+        registry[session_id] = entry
+        self._save_registry(registry)
+        detail = self.get_session_detail(session_id)
+        detail["aligned_added"] = after_aligned - before_aligned
+        detail["aligned_total"] = after_aligned
+        return detail

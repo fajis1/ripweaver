@@ -444,17 +444,34 @@ def test_align_only_mode_tightens_given_words(monkeypatch):
 
 
 def test_alignment_clips_pad_merge_and_split():
-    assert merge_alignment_clips([(10_000, 11_000)], 60_000) == [(5_000, 16_000)]
-    assert merge_alignment_clips([(1_000, 2_000)], 60_000) == [(0, 7_000)]
-    assert merge_alignment_clips([(58_000, 59_500)], 60_000) == [(53_000, 60_000)]
+    # Explicit 5s padding
+    assert merge_alignment_clips([(10_000, 11_000)], 60_000, padding_ms=5_000) == [
+        (5_000, 16_000)
+    ]
+    assert merge_alignment_clips([(1_000, 2_000)], 60_000, padding_ms=5_000) == [
+        (0, 7_000)
+    ]
+    assert merge_alignment_clips([(58_000, 59_500)], 60_000, padding_ms=5_000) == [
+        (53_000, 60_000)
+    ]
     assert merge_alignment_clips(
-        [(10_000, 11_000), (14_000, 15_000), (40_000, 41_000)], 60_000
+        [(10_000, 11_000), (14_000, 15_000), (40_000, 41_000)],
+        60_000,
+        padding_ms=5_000,
     ) == [(5_000, 20_000), (35_000, 46_000)]
     assert merge_alignment_clips([(30_000, 20_000)], 60_000) == []
-    clips = merge_alignment_clips([(0, 250_000)], 300_000, max_clip_ms=120_000)
+    # Default 60s padding before and after, merged before balanced splitting
+    assert merge_alignment_clips([(120_000, 121_000)], 300_000) == [
+        (60_000, 120_500),
+        (120_500, 181_000),
+    ]
+    clips = merge_alignment_clips([(0, 250_000)], 400_000, max_clip_ms=120_000)
     assert all(right - left <= 120_000 for left, right in clips)
     assert clips[0][0] == 0
-    assert clips[-1][1] == 255_000
+    assert clips[-1][1] == 310_000
+    # Disjoint and contiguous (no overlapping duplicate clips)
+    for (_, prev_end), (next_start, _) in zip(clips, clips[1:], strict=False):
+        assert prev_end == next_start
 
 
 def test_aligned_clip_keeps_timeline_ordered_and_rejects_mismatches():

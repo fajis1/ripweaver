@@ -34,7 +34,8 @@ OVERLAP_MS = 3_000
 WINDOW_MS = 6_000
 _MAX_SCAN_SECONDS = 21_600
 _MAX_WORD_BYTES = 2 * 1024 * 1024
-ALIGN_PADDING_MS = 5_000
+ALIGN_PADDING_MS = 60_000
+SCAN_ALIGN_PADDING_MS = 5_000
 MAX_ALIGN_CLIP_MS = 120_000
 _SPEECH = re.compile(r"\w")
 _WORKER_STAGES = frozenset({"audio", "transcribe", "align", "refine", "write"})
@@ -87,23 +88,34 @@ def merge_alignment_clips(
     padding_ms: int = ALIGN_PADDING_MS,
     max_clip_ms: int = MAX_ALIGN_CLIP_MS,
 ) -> list[tuple[int, int]]:
-    """Pad flagged spans, split overlong ones and merge nearby ones into clips."""
-    pieces: list[tuple[int, int]] = []
-    for start, end in spans:
-        if not 0 <= start < end:
+    """Pad flagged spans, merge overlaps, and split long unions evenly."""
+    expanded = sorted(
+        (max(0, start - padding_ms), min(duration_ms, end + padding_ms))
+        for start, end in spans
+        if 0 <= start < end
+    )
+    unions: list[tuple[int, int]] = []
+    for left, right in expanded:
+        if left >= right:
             continue
-        left = max(0, start - padding_ms)
-        right = min(duration_ms, end + padding_ms)
-        while left < right:
-            pieces.append((left, min(right, left + max_clip_ms)))
-            left += max_clip_ms
-    merged: list[tuple[int, int]] = []
-    for left, right in sorted(pieces):
-        if merged and left <= merged[-1][1] and right - merged[-1][0] <= max_clip_ms:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], right))
+        if unions and left <= unions[-1][1]:
+            unions[-1] = (unions[-1][0], max(unions[-1][1], right))
         else:
-            merged.append((left, right))
-    return merged
+            unions.append((left, right))
+    clips: list[tuple[int, int]] = []
+    for left, right in unions:
+        total = right - left
+        if total <= max_clip_ms:
+            clips.append((left, right))
+            continue
+        count = math.ceil(total / max_clip_ms)
+        step = math.ceil(total / count)
+        cursor = left
+        while cursor < right:
+            next_end = min(right, cursor + step)
+            clips.append((cursor, next_end))
+            cursor = next_end
+    return clips
 
 
 def apply_aligned_clip(
@@ -593,10 +605,10 @@ class LocalMovieAnalysis:
         })
         if not selected or all(words[index].aligned for index in selected):
             return words
-        left = max(0, words[selected[0]].start_ms - ALIGN_PADDING_MS)
+        left = max(0, words[selected[0]].start_ms - SCAN_ALIGN_PADDING_MS)
         right = min(
             duration,
-            words[selected[-1]].end_ms + ALIGN_PADDING_MS,
+            words[selected[-1]].end_ms + SCAN_ALIGN_PADDING_MS,
             left + MAX_ALIGN_CLIP_MS,
         )
         return self._align_range(
@@ -759,11 +771,12 @@ class LocalMovieAnalysis:
         audio_index: int,
         words: list[TimedWord],
         spans: list[tuple[int, int]],
+        padding_ms: int = ALIGN_PADDING_MS,
         progress: Callable[[int, int], None] | None = None,
     ) -> list[TimedWord]:
         """Run Nyra only on short padded clips around the requested spans."""
         attempt = attempt.resolve()
-        clips = merge_alignment_clips(spans, duration)
+        clips = merge_alignment_clips(spans, duration, padding_ms=padding_ms)
         updated = list(words)
         if not clips:
             return updated

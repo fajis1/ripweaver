@@ -281,3 +281,49 @@ def test_family_preview_renders_original_and_edited_clips(tmp_path):
     assert max(wave["peaks"]) > 0
     assert all(0.0 <= p <= 1.0 for p in wave["peaks"])
     assert len(list(store.preview_cache.glob("wave-*.json"))) == 1
+
+
+def test_align_window_writes_new_words_revision(tmp_path, monkeypatch):
+    from mkv_episode_matcher.backend import family_review_store
+    from mkv_episode_matcher.media.family_local_analysis import TimedWord
+
+    store = _make_store(tmp_path)
+    words_path, evidence_path, meta_path, _ = _write_fixtures(tmp_path)
+    fake_source = tmp_path / "fixture.mkv"
+    fake_source.write_bytes(b"mkv")
+    opened = store.open_local_session(
+        label="Align Movie",
+        words_path=words_path,
+        evidence_path=evidence_path,
+        metadata_path=meta_path,
+        source_path=fake_source,
+        ffprobe=None,
+    )
+    session_id = opened["session_id"]
+
+    class FakeAnalysis:
+        def __init__(self, **_kwargs):
+            pass
+
+        def align_spans(self, _source, _attempt, *, words, spans, padding_ms, **_kw):
+            assert spans == [(1200, 1600)]
+            assert padding_ms == 60_000
+            return [
+                TimedWord(w.text, w.start_ms + 10, w.end_ms + 10, True) for w in words
+            ]
+
+    monkeypatch.setattr(family_review_store, "LocalMovieAnalysis", FakeAnalysis)
+    detail = store.align_window(
+        session_id,
+        start_ms=1200,
+        end_ms=1600,
+        padding_ms=60_000,
+        ffmpeg=Path("ffmpeg"),
+        timing_python=Path("python.exe"),
+        snapshot=None,
+    )
+    assert detail["aligned_added"] == 4
+    assert detail["aligned_total"] == 4
+    assert all(word["aligned"] for word in detail["words"])
+    # Original words file was never overwritten.
+    assert len(list((store.revisions_root / session_id).glob("words-v*.json"))) == 1

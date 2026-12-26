@@ -164,6 +164,15 @@ def refine_timing(
     ] = None,
     ffmpeg_path: Annotated[Path | None, typer.Option("--ffmpeg-path")] = None,
     ffprobe_path: Annotated[Path | None, typer.Option("--ffprobe-path")] = None,
+    padding_seconds: Annotated[
+        int,
+        typer.Option(
+            "--padding-seconds",
+            min=0,
+            max=300,
+            help="Seconds before and after each flagged span to align",
+        ),
+    ] = 60,
     confirm_read: Annotated[
         bool,
         typer.Option("--confirm-read", help="Authorize reading the exact MKV"),
@@ -204,6 +213,7 @@ def refine_timing(
             ffprobe=ffprobe,
             timing_python=timing_python,
             snapshot=crisper_snapshot,
+            padding_ms=padding_seconds * 1000,
             progress=lambda done, total: typer.echo(f"Aligned clip {done} of {total}"),
         )
     except (FamilyFilterError, ValidationError, OSError) as exc:
