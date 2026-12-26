@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Annotated
 
 from pydantic import Field, TypeAdapter, ValidationError
@@ -211,7 +211,10 @@ class LocalMovieAnalysis:
     def _timing_process(self, attempt: Path) -> Iterator:
         with subprocess.Popen(
             self.command,
-            cwd=attempt,
+            # On Windows a child can keep its working directory locked until
+            # every launcher process has exited. Use the stable parent so the
+            # per-run directory can always be cleaned independently.
+            cwd=attempt.parent,
             env=self.environment,
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
@@ -224,7 +227,13 @@ class LocalMovieAnalysis:
                 yield timing
             finally:
                 if timing.poll() is None:
-                    timing.kill()
+                    try:
+                        if timing.stdin is not None:
+                            timing.stdin.close()
+                        timing.wait(timeout=10)
+                    except (OSError, subprocess.TimeoutExpired):
+                        if timing.poll() is None:
+                            timing.kill()
 
     def transcribe(
         self,
@@ -234,6 +243,7 @@ class LocalMovieAnalysis:
         duration: int,
         audio_index: int,
         progress: Callable[[int, int], None] | None = None,
+        checkpoint_root: Path | None = None,
     ) -> list[TimedWord]:
         """Collect the full selected track without initializing a vision client."""
         deadline = time.monotonic() + _MAX_SCAN_SECONDS
@@ -249,6 +259,7 @@ class LocalMovieAnalysis:
                     duration=duration,
                     audio_index=audio_index,
                     deadline=deadline,
+                    checkpoint_root=checkpoint_root,
                 )
                 merge_chunk_words(transcript, owned_chunk_words(words, start, end))
                 if progress is not None:
@@ -298,14 +309,22 @@ class LocalMovieAnalysis:
         duration: int,
         audio_index: int,
         deadline: float,
+        checkpoint_root: Path | None = None,
     ) -> list[TimedWord]:
         self._check_stop(deadline)
+        left = max(0, start - OVERLAP_MS)
+        right = min(duration, start + CHUNK_MS + OVERLAP_MS)
+        checkpoint = (
+            checkpoint_root / f"chunk-{start:09d}.json" if checkpoint_root else None
+        )
+        if checkpoint is not None and checkpoint.exists():
+            if checkpoint.is_symlink():
+                raise FamilyFilterError("Invalid Family audio checkpoint")
+            return _read_words(checkpoint, left, right)
         if timing.poll() is not None:
             raise FamilyFilterError(
                 "The local timing runtime stopped before accepting audio"
             )
-        left = max(0, start - OVERLAP_MS)
-        right = min(duration, start + CHUNK_MS + OVERLAP_MS)
         with TemporaryDirectory(prefix="audio-", dir=attempt) as working:
             wav, timed = Path(working) / "input.wav", Path(working) / "words.json"
             _extract(
@@ -343,7 +362,17 @@ class LocalMovieAnalysis:
                         "The local timing runtime stopped before returning words"
                     )
                 self.stop.wait(0.25)
-            return _read_words(timed, left, right)
+            words = _read_words(timed, left, right)
+            if checkpoint is not None:
+                # Publish only a complete and parsed chunk, refusing collisions.
+                with NamedTemporaryFile(
+                    dir=checkpoint.parent, suffix=".partial", delete=False
+                ) as temp:
+                    staged = Path(temp.name)
+                    temp.write(timed.read_bytes())
+                checkpoint.hardlink_to(staged)
+                staged.unlink()
+            return words
 
     def _scan_chunk(
         self,

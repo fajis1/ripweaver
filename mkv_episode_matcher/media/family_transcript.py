@@ -73,6 +73,32 @@ def _timeline_words(words: list[TimedWord]) -> list[dict]:
     return result
 
 
+def _checkpoint_dir(report_out: Path, identity: dict[str, object]) -> Path:
+    root = report_out.with_suffix(".chunks")
+    if root.is_symlink():
+        raise FamilyFilterError("The Family timing checkpoint directory is invalid")
+    root.mkdir(exist_ok=True)
+    binding = root / "binding.json"
+    encoded = json.dumps(identity, sort_keys=True).encode()
+    if binding.exists():
+        if (
+            binding.is_symlink()
+            or binding.stat().st_size != len(encoded)
+            or binding.read_bytes() != encoded
+        ):
+            raise FamilyFilterError(
+                "Saved timing chunks belong to a different source or setup"
+            )
+    else:
+        if any(root.iterdir()):
+            raise FamilyFilterError(
+                "The Family timing checkpoint directory is missing its binding"
+            )
+        with binding.open("xb") as output:
+            output.write(encoded)
+    return root
+
+
 def collect_full_family_transcript(
     *,
     source: Path,
@@ -104,6 +130,20 @@ def collect_full_family_transcript(
         environment=tool_environment(),
         stop=threading.Event(),
     )
+    checkpoint = _checkpoint_dir(
+        report_out,
+        {
+            "schema_version": 1,
+            "source_identity": hashlib.sha256(str(source).encode()).hexdigest(),
+            "source_size": stat.st_size,
+            "source_mtime_ns": stat.st_mtime_ns,
+            "duration_ms": duration,
+            "audio_stream_index": track,
+            "timing_runtime": hashlib.sha256(
+                json.dumps(worker.command).encode()
+            ).hexdigest(),
+        },
+    )
     with TemporaryDirectory(prefix="family-timing-", dir=report_out.parent) as tmp:
         words = worker.transcribe(
             source,
@@ -111,6 +151,7 @@ def collect_full_family_transcript(
             duration=duration,
             audio_index=track,
             progress=progress,
+            checkpoint_root=checkpoint,
         )
     if not words:
         raise FamilyFilterError("No words were recognized on the selected track")

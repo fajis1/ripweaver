@@ -17,6 +17,12 @@ cache label, and the final source hash runs after timing so an early model
 failure does not first read the entire MKV. Ten focused tests passed after
 this fix. Private timing reports and audio remain outside Git.
 
+Full-track timing now keeps a private checkpoint for each validated audio
+chunk. A retry can reuse completed chunks when the source, track, and timing
+setup match. The timing worker exits on stdin closure and uses a working
+directory outside the disposable audio directory so Windows can remove the
+temporary files.
+
 ## 2026-12-25 - Family vision window compatibility
 
 The P100 accepted a six-frame synthetic request over the private Windows

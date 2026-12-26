@@ -84,6 +84,12 @@ class _FakeTiming:
     def kill(self):
         pass
 
+    def wait(self, timeout):
+        return 0
+
+    def close(self):
+        pass
+
     def write(self, data):
         request = json.loads(data)
         Path(request["out"]).write_text(
@@ -176,4 +182,23 @@ def test_local_scan_samples_silent_final_window_and_keeps_tight_dialogue(
         (470, 730, "sexual_dialogue"),
         (11_000, 13_400, "sexual_scene"),
     ]
+    assert not list(attempt.iterdir())
+
+    checkpoint = tmp_path / "chunks"
+    checkpoint.mkdir()
+    first_pass = analysis.transcribe(
+        source, attempt, duration=13_400, audio_index=1, checkpoint_root=checkpoint
+    )
+
+    def unexpected_extraction(*_args, **_kwargs):
+        pytest.fail("A verified timing chunk should be reused")
+
+    monkeypatch.setattr(family_local_analysis, "_extract", unexpected_extraction)
+    assert first_pass
+    assert (
+        analysis.transcribe(
+            source, attempt, duration=13_400, audio_index=1, checkpoint_root=checkpoint
+        )
+        == first_pass
+    )
     assert not list(attempt.iterdir())
