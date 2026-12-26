@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import re
 import shutil
 import subprocess
+import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from fractions import Fraction
@@ -38,6 +41,149 @@ RenderPipelineMode = Literal[
 ]
 LOSSLESS_FORMATS = {"yuv420p", "yuv422p", "yuv444p", "yuv420p10le", "yuv422p10le"}
 INTERLACED_ORDERS = {None, "unknown", "tt", "bb", "tb", "bt"}
+
+
+def _emit_progress(
+    callback: Callable[..., None] | None, stage: str, pct: float | None = None
+) -> None:
+    if callback is None:
+        return
+    clamped = round(min(100.0, max(0.0, float(pct))), 1) if pct is not None else None
+    try:
+        params = inspect.signature(callback).parameters
+    except (TypeError, ValueError):
+        params = {}
+    accepts_two = len(params) >= 2 or any(
+        p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        for p in params.values()
+    )
+    if accepts_two:
+        callback(stage, clamped)
+    else:
+        callback(stage)
+
+
+def _parse_ffmpeg_progress_us(line: str) -> int | None:
+    eq = line.find("=")
+    if eq < 0:
+        return None
+    key = line[:eq].strip()
+    if key not in ("out_time_us", "out_time_ms"):
+        return None
+    value = line[eq + 1 :].strip()
+    if not value or value == "N/A":
+        return None
+    try:
+        us = int(value)
+    except ValueError:
+        return None
+    return us if us >= 0 else None
+
+
+def _start_stderr_drain(
+    pipe, *, keep: bool = False
+) -> tuple[threading.Thread, list[str]]:
+    tail: list[str] = []
+
+    def _drain() -> None:
+        if pipe is None:
+            return
+        total = 0
+        for chunk in pipe:
+            if not keep:
+                continue
+            tail.append(chunk)
+            total += len(chunk)
+            while total > 4096 and tail:
+                total -= len(tail.pop(0))
+
+    thread = threading.Thread(target=_drain, daemon=True)
+    thread.start()
+    return thread, tail
+
+
+def _read_ffmpeg_progress_lines(
+    proc: subprocess.Popen[str],
+    deadline: float,
+    operation: str,
+    *,
+    denom: int,
+    progress_callback: Callable[..., None],
+    stage: str,
+    pct_start: float,
+    pct_end: float,
+) -> None:
+    last_emit_time = 0.0
+    last_pct = pct_start
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        if time.monotonic() > deadline:
+            proc.kill()
+            proc.wait(timeout=10)
+            raise FamilyFilterError(f"{operation} failed (TimeoutExpired)")
+        us = _parse_ffmpeg_progress_us(line)
+        if us is None:
+            continue
+        ratio = min(1.0, max(0.0, (us / 1000.0) / denom))
+        pct = pct_start + ratio * (pct_end - pct_start)
+        now = time.monotonic()
+        if (now - last_emit_time) >= 0.25 or (pct - last_pct) >= 0.2:
+            _emit_progress(progress_callback, stage, pct)
+            last_emit_time = now
+            last_pct = pct
+
+
+def _run_ffmpeg_progress(
+    command: list[str],
+    timeout: int,
+    operation: str,
+    *,
+    expected_duration_ms: int,
+    progress_callback: Callable[..., None] | None = None,
+    stage: str = "",
+    pct_start: float = 0.0,
+    pct_end: float = 100.0,
+) -> None:
+    if progress_callback is None:
+        _run(command, timeout, operation)
+        return
+    _emit_progress(progress_callback, stage, pct_start)
+    progressed = [command[0], "-progress", "pipe:1", "-nostats", *command[1:]]
+    deadline = time.monotonic() + timeout
+    try:
+        proc = subprocess.Popen(
+            progressed,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError as exc:
+        raise FamilyFilterError(f"{operation} failed ({type(exc).__name__})") from exc
+
+    stderr_thread, _ = _start_stderr_drain(proc.stderr)
+    try:
+        _read_ffmpeg_progress_lines(
+            proc,
+            deadline,
+            operation,
+            denom=max(1, expected_duration_ms),
+            progress_callback=progress_callback,
+            stage=stage,
+            pct_start=pct_start,
+            pct_end=pct_end,
+        )
+        proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired as exc:
+        proc.kill()
+        proc.wait(timeout=10)
+        raise FamilyFilterError(f"{operation} failed (TimeoutExpired)") from exc
+    finally:
+        stderr_thread.join(timeout=2)
+    if proc.returncode:
+        raise FamilyFilterError(f"{operation} failed (exit {proc.returncode})")
+    _emit_progress(progress_callback, stage, pct_end)
 
 
 def _run(command: list[str], timeout: int, operation: str) -> bytes:
@@ -184,15 +330,38 @@ class RenderSource:
 
 
 def _inspect_source(
-    source: Path, ffprobe: Path, revision: FamilyRevision, filtered: bool
+    source: Path,
+    ffprobe: Path,
+    revision: FamilyRevision,
+    filtered: bool,
+    *,
+    progress_callback: Callable[..., None] | None = None,
+    pct_start: float = 0.0,
+    pct_end: float = 8.0,
 ) -> RenderSource:
     size = source.stat()
+    _emit_progress(
+        progress_callback, "Verifying source integrity (SHA-256)...", pct_start
+    )
     digest = hashlib.sha256()
+    bytes_read = 0
+    next_report = 32 * 1024 * 1024
+    total_bytes = max(1, size.st_size)
     with source.open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
+            bytes_read += len(block)
+            if progress_callback is not None and bytes_read >= next_report:
+                ratio = min(1.0, bytes_read / total_bytes)
+                _emit_progress(
+                    progress_callback,
+                    "Verifying source integrity (SHA-256)...",
+                    pct_start + ratio * (pct_end - pct_start),
+                )
+                next_report = bytes_read + 32 * 1024 * 1024
     if digest.hexdigest() != revision.evidence.source_sha256:
         raise FamilyFilterError("The source SHA-256 does not match this edition")
+    _emit_progress(progress_callback, "Inspecting source streams...", pct_end)
     try:
         payload = _probe(ffprobe, source)
         video, audio = _tracks(payload, revision.evidence.audio_stream_index)
@@ -334,6 +503,7 @@ def render_family_mkv(  # noqa: C901
     confirm_render: bool,
     allow_incomplete: bool = False,
     timeout: int = 21_600,
+    progress_callback: Callable[..., None] | None = None,
 ) -> None:
     """Produce a new staged MKV. Preserve the original and any failed partial."""
     if not confirm_render:
@@ -359,7 +529,15 @@ def render_family_mkv(  # noqa: C901
         raise FamilyFilterError("Select a new MKV path in a separate staging directory")
     if any(path.exists() or path.is_symlink() for path in (destination, work)):
         raise FamilyFilterError("A Family output or partial already exists")
-    info = _inspect_source(source, ffprobe, revision, bool(edits))
+    info = _inspect_source(
+        source,
+        ffprobe,
+        revision,
+        bool(edits),
+        progress_callback=progress_callback,
+        pct_start=0.0,
+        pct_end=8.0,
+    )
     if shutil.disk_usage(parent).free < info.size + 256 * 1024 * 1024:
         raise FamilyFilterError("Insufficient staging space for the Family render")
     options, video_codec, audio_codec = _output_stream_options(
@@ -405,16 +583,27 @@ def render_family_mkv(  # noqa: C901
         with graph_path.open("x", encoding="ascii") as stream:
             stream.write(graph)
         cmd.extend(["-/filter_complex", str(graph_path)])
-    _run([*cmd, *options, "-threads", "4", str(partial)], timeout, "Family render")
+    expected_ms = revision.evidence.duration_ms - skipped_ms
+    _run_ffmpeg_progress(
+        [*cmd, *options, "-threads", "4", str(partial)],
+        timeout,
+        "Family render",
+        expected_duration_ms=expected_ms,
+        progress_callback=progress_callback,
+        stage="Rendering Family MKV...",
+        pct_start=8.0,
+        pct_end=80.0,
+    )
+    _emit_progress(progress_callback, "Verifying output streams...", 80.0)
     _verify_output(
         ffprobe,
         partial,
         info,
-        revision.evidence.duration_ms - skipped_ms,
+        expected_ms,
         video_codec,
         audio_codec,
     )
-    _run(
+    _run_ffmpeg_progress(
         [
             str(ffmpeg),
             "-v",
@@ -435,7 +624,13 @@ def render_family_mkv(  # noqa: C901
         ],
         timeout,
         "Family output decode",
+        expected_duration_ms=expected_ms,
+        progress_callback=progress_callback,
+        stage="Verifying output decode...",
+        pct_start=82.0,
+        pct_end=96.0,
     )
+    _emit_progress(progress_callback, "Finalizing staged Family MKV...", 96.0)
     current = source.stat()
     if (current.st_size, current.st_mtime_ns) != (info.size, info.mtime_ns):
         raise FamilyFilterError("The original changed during rendering")
@@ -634,29 +829,47 @@ def _verify_profile_output(
         raise FamilyFilterError("The Family MKV failed duration or stream verification")
 
 
-def _verify_decode(ffmpeg: Path, output: Path, timeout: int) -> None:
-    _run(
-        [
-            str(ffmpeg),
-            "-v",
-            "error",
-            "-xerror",
-            "-nostdin",
-            "-threads",
-            "4",
-            "-i",
-            str(output),
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a",
-            "-f",
-            "null",
-            "-",
-        ],
-        timeout,
-        "Family output decode",
-    )
+def _verify_decode(
+    ffmpeg: Path,
+    output: Path,
+    timeout: int,
+    *,
+    expected_duration_ms: int = 0,
+    progress_callback: Callable[..., None] | None = None,
+    pct_start: float = 82.0,
+    pct_end: float = 96.0,
+) -> None:
+    cmd = [
+        str(ffmpeg),
+        "-v",
+        "error",
+        "-xerror",
+        "-nostdin",
+        "-threads",
+        "4",
+        "-i",
+        str(output),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a",
+        "-f",
+        "null",
+        "-",
+    ]
+    if progress_callback is not None and expected_duration_ms > 0:
+        _run_ffmpeg_progress(
+            cmd,
+            timeout,
+            "Family output decode",
+            expected_duration_ms=expected_duration_ms,
+            progress_callback=progress_callback,
+            stage="Verifying output decode...",
+            pct_start=pct_start,
+            pct_end=pct_end,
+        )
+        return
+    _run(cmd, timeout, "Family output decode")
 
 
 def _prepare_profile_render(
@@ -690,6 +903,7 @@ def _single_pass_render(
     ffprobe: Path,
     profile: HandBrakeProfile,
     timeout: int,
+    progress_callback: Callable[..., None] | None = None,
 ) -> None:
     if profile.nlmeans_preset is not None:
         raise FamilyFilterError(
@@ -746,17 +960,37 @@ def _single_pass_render(
             str(channels),
         ])
     cmd.extend(_audio_language_options(info.audio, len(plan)))
-    _run([*cmd, "-threads", "4", str(partial)], timeout, "Family render")
+    expected_ms = revision.evidence.duration_ms - skipped_ms
+    _run_ffmpeg_progress(
+        [*cmd, "-threads", "4", str(partial)],
+        timeout,
+        "Family render",
+        expected_duration_ms=expected_ms,
+        progress_callback=progress_callback,
+        stage="Encoding Family MKV (1-Pass)...",
+        pct_start=8.0,
+        pct_end=80.0,
+    )
+    _emit_progress(progress_callback, "Verifying output streams...", 80.0)
     _verify_profile_output(
         ffprobe,
         partial,
         info,
-        revision.evidence.duration_ms - skipped_ms,
+        expected_ms,
         video_codec,
         [channels for channels, _ in plan],
         scaled=scale_height is not None,
     )
-    _verify_decode(ffmpeg, partial, timeout)
+    _verify_decode(
+        ffmpeg,
+        partial,
+        timeout,
+        expected_duration_ms=expected_ms,
+        progress_callback=progress_callback,
+        pct_start=82.0,
+        pct_end=96.0,
+    )
+    _emit_progress(progress_callback, "Finalizing staged Family MKV...", 96.0)
     current = source.stat()
     if (current.st_size, current.st_mtime_ns) != (info.size, info.mtime_ns):
         raise FamilyFilterError("The original changed during rendering")
@@ -780,7 +1014,7 @@ def _two_pass_render(
     handbrake_executable: Path | None,
     allow_incomplete: bool,
     timeout: int,
-    progress_callback: Callable[[str], None] | None,
+    progress_callback: Callable[..., None] | None,
     handbrake_runner,
 ) -> None:
     if handbrake_executable is None or not handbrake_executable.is_file():
@@ -789,8 +1023,16 @@ def _two_pass_render(
     edited = work / "edited-intermediate.mkv"
     run_dir = work / "handbrake-run"
     run_dir.mkdir()
-    if progress_callback:
-        progress_callback("Pass 1/2: Applying frame cuts and audio mutes (lossless)")
+    _emit_progress(
+        progress_callback,
+        "Pass 1/2: Applying frame cuts and audio mutes (lossless)...",
+        5.0,
+    )
+
+    def _pass1_progress(stage: str, pct: float | None = None) -> None:
+        scaled = 5.0 + (pct / 100.0) * 43.0 if pct is not None else None
+        _emit_progress(progress_callback, f"Pass 1/2: {stage}", scaled)
+
     render_family_mkv(
         source,
         edited,
@@ -801,6 +1043,7 @@ def _two_pass_render(
         confirm_render=True,
         allow_incomplete=allow_incomplete,
         timeout=timeout,
+        progress_callback=_pass1_progress if progress_callback else None,
     )
     stereo_only = int(info.audio.get("channels") or 2) <= 2
     hb_profile = replace(
@@ -816,8 +1059,22 @@ def _two_pass_render(
             "none" if stereo_only else profile.audio_secondary_layout
         ),
     )
-    if progress_callback:
-        progress_callback("Pass 2/2: Encoding with HandBrakeCLI")
+    _emit_progress(progress_callback, "Pass 2/2: Encoding with HandBrakeCLI...", 48.0)
+    hb_kwargs: dict[str, object] = {}
+    if progress_callback is not None:
+        try:
+            hb_params = inspect.signature(handbrake_runner).parameters
+        except (TypeError, ValueError):
+            hb_params = {}
+        if (
+            handbrake_runner is execute_handbrake_job
+            or "progress_callback" in hb_params
+        ):
+            hb_kwargs["progress_callback"] = lambda frac: _emit_progress(
+                progress_callback,
+                "Pass 2/2: Encoding with HandBrakeCLI...",
+                48.0 + max(0.0, min(1.0, float(frac))) * 48.0,
+            )
     try:
         handbrake_runner(
             handbrake_executable,
@@ -831,9 +1088,11 @@ def _two_pass_render(
             run_dir,
             confirm_transcode=True,
             timeout_seconds=timeout,
+            **hb_kwargs,
         )
     except HandBrakeError as exc:
         raise FamilyFilterError(f"HandBrake pass failed: {exc}") from exc
+    _emit_progress(progress_callback, "Finalizing staged Family MKV...", 96.0)
     shutil.rmtree(work)
 
 
@@ -850,7 +1109,7 @@ def render_family_with_profile(
     confirm_render: bool,
     allow_incomplete: bool = False,
     timeout: int = 21_600,
-    progress_callback: Callable[[str], None] | None = None,
+    progress_callback: Callable[..., None] | None = None,
     handbrake_runner=execute_handbrake_job,
 ) -> None:
     """Render a Family MKV with a saved RipWeaver HandBrake profile."""
@@ -869,7 +1128,16 @@ def render_family_with_profile(
     ffmpeg, ffprobe, source, destination, work = _prepare_profile_render(
         source, destination, ffmpeg, ffprobe
     )
-    info = _inspect_source(source, ffprobe, revision, bool(edits))
+    inspect_end = 8.0 if pipeline_mode == "single_pass_ffmpeg" else 5.0
+    info = _inspect_source(
+        source,
+        ffprobe,
+        revision,
+        bool(edits),
+        progress_callback=progress_callback,
+        pct_start=0.0,
+        pct_end=inspect_end,
+    )
     if shutil.disk_usage(destination.parent).free < info.size + 256 * 1024 * 1024:
         raise FamilyFilterError("Insufficient staging space for the Family render")
     if pipeline_mode == "single_pass_ffmpeg":
@@ -884,6 +1152,7 @@ def render_family_with_profile(
             ffprobe=ffprobe,
             profile=handbrake_profile,
             timeout=timeout,
+            progress_callback=progress_callback,
         )
         return
     _two_pass_render(

@@ -98,6 +98,31 @@ interface RenderOptions {
 type NlmeansChoice = 'none' | 'ultralight' | 'light' | 'medium' | 'strong';
 type NlmeansTuneChoice = 'none' | 'film' | 'grain' | 'highmotion' | 'animation' | 'tape' | 'sprite';
 
+interface RenderStatusState {
+  status: string;
+  error: string | null;
+  stage?: string | null;
+  progress_pct?: number | null;
+  destination_relative?: string | null;
+  started_at?: string | null;
+  updated_at?: string | null;
+  finished_at?: string | null;
+}
+
+function formatElapsed(startedAt: string | null | undefined, nowMs: number): string | null {
+  if (!startedAt) return null;
+  const startMs = Date.parse(startedAt);
+  if (!Number.isFinite(startMs)) return null;
+  const totalSec = Math.max(0, Math.floor((nowMs - startMs) / 1000));
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hours > 0) {
+    return `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
 interface SessionDetail {
   session: FamilySessionSummary;
   words: TimelineWord[];
@@ -184,12 +209,8 @@ function FamilyEditorView() {
   const [overrideNlmeans, setOverrideNlmeans] = useState<NlmeansChoice>('none');
   const [overrideNlmeansTune, setOverrideNlmeansTune] = useState<NlmeansTuneChoice>('none');
   const [allowIncomplete, setAllowIncomplete] = useState(false);
-  const [renderState, setRenderState] = useState<{
-    status: string;
-    error: string | null;
-    stage?: string | null;
-    destination_relative?: string | null;
-  } | null>(null);
+  const [renderState, setRenderState] = useState<RenderStatusState | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [openLabel, setOpenLabel] = useState('');
   const [openWords, setOpenWords] = useState('');
@@ -492,7 +513,11 @@ function FamilyEditorView() {
         status: payload.status,
         error: payload.error ?? null,
         stage: payload.stage ?? null,
+        progress_pct: typeof payload.progress_pct === 'number' ? payload.progress_pct : 0,
         destination_relative: payload.destination_relative ?? null,
+        started_at: payload.started_at ?? null,
+        updated_at: payload.updated_at ?? null,
+        finished_at: payload.finished_at ?? null,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Render failed to start.');
@@ -501,25 +526,47 @@ function FamilyEditorView() {
     }
   };
 
+  const fetchRenderStatus = useCallback(async (sessionId: string) => {
+    try {
+      const res = await fetch(`/family/sessions/${encodeURIComponent(sessionId)}/render-status`);
+      if (!res.ok) return;
+      const payload = await res.json();
+      setRenderState({
+        status: payload.status,
+        error: payload.error ?? null,
+        stage: payload.stage ?? null,
+        progress_pct: typeof payload.progress_pct === 'number' ? payload.progress_pct : null,
+        destination_relative: payload.destination_relative ?? null,
+        started_at: payload.started_at ?? null,
+        updated_at: payload.updated_at ?? null,
+        finished_at: payload.finished_at ?? null,
+      });
+    } catch {
+      // Retry on next tick
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!activeId) {
+      setRenderState(null);
+      return;
+    }
+    void fetchRenderStatus(activeId);
+  }, [activeId, fetchRenderStatus]);
+
   useEffect(() => {
     if (!activeId || renderState?.status !== 'running') return;
-    const timer = window.setInterval(async () => {
-      try {
-        const res = await fetch(`/family/sessions/${encodeURIComponent(activeId)}/render-status`);
-        if (!res.ok) return;
-        const payload = await res.json();
-        setRenderState({
-          status: payload.status,
-          error: payload.error ?? null,
-          stage: payload.stage ?? null,
-          destination_relative: payload.destination_relative ?? null,
-        });
-      } catch {
-        // Retry on next tick
-      }
-    }, 3000);
-    return () => window.clearInterval(timer);
-  }, [activeId, renderState?.status]);
+    const pollTimer = window.setInterval(() => {
+      void fetchRenderStatus(activeId);
+    }, 1500);
+    const clockTimer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => {
+      window.clearInterval(pollTimer);
+      window.clearInterval(clockTimer);
+    };
+  }, [activeId, renderState?.status, fetchRenderStatus]);
 
   const handleOpenSession = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -1015,6 +1062,99 @@ function FamilyEditorView() {
         </div>
       )}
 
+      {renderState && renderState.status !== 'idle' && (() => {
+        const rawPct =
+          renderState.status === 'completed'
+            ? 100
+            : Math.min(100, Math.max(0, renderState.progress_pct ?? 0));
+        const pctLabel =
+          renderState.status === 'completed' ? '100%' : `${rawPct.toFixed(1)}%`;
+        const elapsed =
+          renderState.status === 'running'
+            ? formatElapsed(renderState.started_at, nowMs)
+            : null;
+        return (
+          <div
+            className={`p-3 rounded-xl border text-xs flex flex-col gap-2 flex-shrink-0 ${
+              renderState.status === 'completed'
+                ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-100'
+                : renderState.status === 'failed'
+                  ? 'bg-red-500/10 border-red-500/40 text-red-100'
+                  : 'bg-sky-500/10 border-sky-400/40 text-sky-100'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full font-semibold uppercase tracking-wide text-[10px] ${
+                    renderState.status === 'completed'
+                      ? 'bg-emerald-500/25 text-emerald-200'
+                      : renderState.status === 'failed'
+                        ? 'bg-red-500/25 text-red-200'
+                        : 'bg-sky-500/25 text-sky-200'
+                  }`}
+                >
+                  {renderState.status === 'running' && (
+                    <span className="h-1.5 w-1.5 rounded-full bg-sky-300 animate-pulse" />
+                  )}
+                  {renderState.status === 'completed'
+                    ? 'Finished · 100%'
+                    : renderState.status === 'failed'
+                      ? 'Failed'
+                      : 'Rendering'}
+                </span>
+                <span className="text-[var(--text-primary)]">
+                  {renderState.status === 'running' &&
+                    (renderState.stage || 'Rendering and verifying Family MKV in staging…')}
+                  {renderState.status === 'completed' &&
+                    (renderState.destination_relative
+                      ? `Moved to Jellyfin: ${renderState.destination_relative}`
+                      : 'Family MKV verified in staging.')}
+                  {renderState.status === 'failed' &&
+                    `Render stopped: ${renderState.error ?? 'Unknown error'}`}
+                </span>
+              </div>
+              <div className="flex items-center gap-3">
+                {elapsed && (
+                  <span className="font-mono text-[var(--text-muted)]">Elapsed {elapsed}</span>
+                )}
+                <span className="font-mono text-base font-bold tabular-nums">
+                  {pctLabel}
+                </span>
+                {renderState.status !== 'running' && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary text-[11px] py-0.5 px-2"
+                    onClick={() => setRenderState(null)}
+                  >
+                    Dismiss
+                  </button>
+                )}
+              </div>
+            </div>
+            <div
+              className="w-full h-2.5 rounded-full bg-slate-800 overflow-hidden"
+              role="progressbar"
+              aria-valuenow={Math.round(rawPct)}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-label="Family MKV render progress"
+            >
+              <div
+                className={`h-full transition-all duration-300 ${
+                  renderState.status === 'completed'
+                    ? 'bg-emerald-400'
+                    : renderState.status === 'failed'
+                      ? 'bg-red-400'
+                      : 'bg-gradient-to-r from-sky-400 to-cyan-300'
+                }`}
+                style={{ width: `${rawPct}%` }}
+              />
+            </div>
+          </div>
+        );
+      })()}
+
       {showOpen && (
         <div className="p-4 rounded-xl bg-[var(--bg-secondary)]/70 border border-[var(--border-color)] flex flex-col gap-3 flex-shrink-0 max-h-[50vh] overflow-y-auto">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1331,22 +1471,47 @@ function FamilyEditorView() {
               </span>
             </label>
           )}
-          {renderState && (
-            <div className={`px-2.5 py-1.5 rounded border ${
+          {renderState && renderState.status !== 'idle' && (() => {
+            const rawPct =
               renderState.status === 'completed'
-                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
-                : renderState.status === 'failed'
-                  ? 'bg-red-500/15 border-red-500/40 text-red-200'
-                  : 'bg-sky-500/15 border-sky-500/40 text-sky-200'
-            }`}>
-              {renderState.status === 'running' && (renderState.stage || 'Rendering and verifying Family MKV in staging… (original MKV stays untouched)')}
-              {renderState.status === 'completed' &&
-                (renderState.destination_relative
-                  ? `Family MKV verified and moved to Jellyfin: ${renderState.destination_relative}`
-                  : 'Family MKV passed stream and full-decode verification in staging!')}
-              {renderState.status === 'failed' && `Render stopped: ${renderState.error ?? 'Unknown error'}`}
-            </div>
-          )}
+                ? 100
+                : Math.min(100, Math.max(0, renderState.progress_pct ?? 0));
+            const pctLabel =
+              renderState.status === 'completed' ? '100%' : `${rawPct.toFixed(1)}%`;
+            return (
+              <div className={`px-2.5 py-2 rounded border flex flex-col gap-1.5 ${
+                renderState.status === 'completed'
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
+                  : renderState.status === 'failed'
+                    ? 'bg-red-500/15 border-red-500/40 text-red-200'
+                    : 'bg-sky-500/15 border-sky-500/40 text-sky-200'
+              }`}>
+                <div className="flex items-center justify-between gap-2">
+                  <span>
+                    {renderState.status === 'running' && (renderState.stage || 'Rendering and verifying Family MKV in staging… (original MKV stays untouched)')}
+                    {renderState.status === 'completed' &&
+                      (renderState.destination_relative
+                        ? `Family MKV verified and moved to Jellyfin: ${renderState.destination_relative}`
+                        : 'Family MKV passed stream and full-decode verification in staging!')}
+                    {renderState.status === 'failed' && `Render stopped: ${renderState.error ?? 'Unknown error'}`}
+                  </span>
+                  <span className="font-mono font-bold tabular-nums">{pctLabel}</span>
+                </div>
+                <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-300 ${
+                      renderState.status === 'completed'
+                        ? 'bg-emerald-400'
+                        : renderState.status === 'failed'
+                          ? 'bg-red-400'
+                          : 'bg-sky-400'
+                    }`}
+                    style={{ width: `${rawPct}%` }}
+                  />
+                </div>
+              </div>
+            );
+          })()}
           <div className="flex justify-end gap-2">
             <button type="button" className="btn btn-secondary text-xs" onClick={() => setShowRender(false)}>Close</button>
             <button

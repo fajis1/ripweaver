@@ -248,3 +248,80 @@ def test_synthetic_family_render_preserves_retained_frames_and_mutes_samples(
     assert source.read_bytes() == original
     with pytest.raises(FamilyFilterError, match="already exists"):
         render_family_mkv(source, output, revision, **options)
+
+
+def test_progress_parsers_and_render_callbacks(tmp_path):
+    from mkv_episode_matcher.media.family_render import _parse_ffmpeg_progress_us
+    from mkv_episode_matcher.media.handbrake import parse_handbrake_json_progress
+
+    assert _parse_ffmpeg_progress_us("out_time_us=1500000\n") == 1_500_000
+    assert _parse_ffmpeg_progress_us("out_time_ms=2500000\n") == 2_500_000
+    assert _parse_ffmpeg_progress_us("out_time_us=N/A\n") is None
+    assert _parse_ffmpeg_progress_us("out_time_us=-500\n") is None
+    assert _parse_ffmpeg_progress_us("frame=12\n") is None
+
+    assert parse_handbrake_json_progress('  "Progress": 0.425,') == pytest.approx(0.425)
+    assert parse_handbrake_json_progress('  "Progress": 1.25,') is None
+    assert parse_handbrake_json_progress('  "State": "WORKING"') is None
+
+    ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        pytest.skip("FFmpeg and FFprobe required for synthetic progress test")
+    ffmpeg, ffprobe = Path(ffmpeg), Path(ffprobe)
+    source = tmp_path / "prog-src.mkv"
+    _ffmpeg(
+        ffmpeg,
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=64x64:rate=24:duration=2",
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc=0.1|-0.1:s=48000:d=2:c=stereo",
+        "-c:v",
+        "ffv1",
+        "-c:a",
+        "pcm_s16le",
+        "-n",
+        str(source),
+    )
+    evidence = _evidence(
+        Finding(
+            finding_id="m1",
+            start_ms=500,
+            end_ms=750,
+            category="sexual_dialogue",
+            uncertain=False,
+        ),
+        duration_ms=2000,
+        sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+    )
+    staging = tmp_path / "prog-staging"
+    staging.mkdir()
+    events: list[tuple[str, float | None]] = []
+
+    def on_progress(stage: str, pct: float | None = None) -> None:
+        events.append((stage, pct))
+
+    render_family_mkv(
+        source,
+        staging / "family.mkv",
+        FamilyRevision(evidence=evidence),
+        ffmpeg=ffmpeg,
+        ffprobe=ffprobe,
+        profile="lossless",
+        confirm_render=True,
+        timeout=30,
+        progress_callback=on_progress,
+    )
+    pcts = [pct for _, pct in events if pct is not None]
+    assert pcts
+    assert all(0.0 <= p <= 96.0 for p in pcts)
+    assert pcts == sorted(pcts)
+    assert pcts[-1] == 96.0
+    stages = {stage for stage, _ in events}
+    assert "Verifying source integrity (SHA-256)..." in stages
+    assert "Rendering Family MKV..." in stages
+    assert "Verifying output decode..." in stages
+    assert "Finalizing staged Family MKV..." in stages

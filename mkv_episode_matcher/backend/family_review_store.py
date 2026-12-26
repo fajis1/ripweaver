@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import re
 import shutil
@@ -2000,8 +2001,10 @@ class FamilyReviewStore:
                     "revision_sha256": None,
                     "profile": None,
                     "stage": None,
+                    "progress_pct": 0.0,
                     "destination_relative": None,
                     "started_at": None,
+                    "updated_at": None,
                     "finished_at": None,
                     "error": None,
                 }
@@ -2096,6 +2099,20 @@ class FamilyReviewStore:
                 progress_callback=progress,
             )
         else:
+            runner_kwargs: dict[str, object] = {}
+            try:
+                runner_params = inspect.signature(runner).parameters
+            except (TypeError, ValueError):
+                runner_params = {}
+            if (
+                runner is render_family_mkv
+                or "progress_callback" in runner_params
+                or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in runner_params.values()
+                )
+            ):
+                runner_kwargs["progress_callback"] = progress
             runner(
                 source,
                 target,
@@ -2105,9 +2122,10 @@ class FamilyReviewStore:
                 profile=profile,
                 confirm_render=True,
                 allow_incomplete=allow_incomplete,
+                **runner_kwargs,
             )
         if final_jf is not None:
-            progress("Moving verified Family MKV to Jellyfin…")
+            progress("Moving verified Family MKV to Jellyfin…", 97.0)
             _move_verified_to_jellyfin(target, final_jf)
 
     def start_render(
@@ -2154,22 +2172,29 @@ class FamilyReviewStore:
             current = _RENDER_JOBS.get(session_id)
             if current and current.get("status") == "running":
                 raise FamilyFilterError("A Family render is already running")
+            now = _utc_now()
             job = {
                 "status": "running",
                 "revision_sha256": digest,
                 "profile": render_mode if use_profile else profile,
-                "stage": None,
+                "stage": "Starting Family render...",
+                "progress_pct": 0.0,
                 "destination_relative": destination_relative,
-                "started_at": _utc_now(),
+                "started_at": now,
+                "updated_at": now,
                 "finished_at": None,
                 "error": None,
             }
             _RENDER_JOBS[session_id] = job
+            initial_snapshot = dict(job)
 
-        def _progress(stage: str) -> None:
+        def _progress(stage: str, pct: float | None = None) -> None:
             with _RENDER_LOCK:
                 if _RENDER_JOBS.get(session_id) is job:
                     job["stage"] = stage
+                    job["updated_at"] = _utc_now()
+                    if pct is not None:
+                        job["progress_pct"] = round(min(100.0, max(0.0, float(pct))), 1)
 
         def _worker() -> None:
             error_msg: str | None = None
@@ -2201,12 +2226,20 @@ class FamilyReviewStore:
                     else type(exc).__name__
                 )
             with _RENDER_LOCK:
+                done_at = _utc_now()
                 _RENDER_JOBS[session_id] = {
                     **job,
                     "status": final_status,
-                    "finished_at": _utc_now(),
+                    "stage": "Completed"
+                    if final_status == "completed"
+                    else job["stage"],
+                    "progress_pct": (
+                        100.0 if final_status == "completed" else job["progress_pct"]
+                    ),
+                    "updated_at": done_at,
+                    "finished_at": done_at,
                     "error": error_msg,
                 }
 
         threading.Thread(target=_worker, daemon=True).start()
-        return dict(job)
+        return initial_snapshot

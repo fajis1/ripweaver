@@ -975,7 +975,10 @@ def test_render_family_with_profile_single_and_two_pass(tmp_path):
     assert out_two.is_file()
     assert not out_two.with_suffix(".family-work").exists()
     assert seen == [("ultralight", "live_action", True, 1, "default", False, "none")]
-    assert len(stages) == 2
+    pass1_idx = next(i for i, s in enumerate(stages) if s.startswith("Pass 1/2:"))
+    pass2_idx = next(i for i, s in enumerate(stages) if s.startswith("Pass 2/2:"))
+    assert pass1_idx < pass2_idx
+    assert stages[-1] == "Finalizing staged Family MKV..."
 
     # Failure in Pass 2 preserves .family-work for inspection
     out_fail_dir = tmp_path / "out-fail"
@@ -1281,3 +1284,76 @@ def test_family_render_moves_verified_output_to_jellyfin(tmp_path):
         == "TV Shows/Sample Series/Season 02/Sample Series - S02E03 - Family 480p.mkv"
     )
     assert tv_target.parent == tv_root / "Sample Series" / "Season 02"
+
+
+def test_render_status_tracks_percentage_and_completion(tmp_path):
+    import threading
+    import time
+
+    store = _make_store(tmp_path)
+    words_path, evidence_path, meta_path, _ = _write_fixtures(tmp_path)
+    fake_source = tmp_path / "src" / "movie.mkv"
+    fake_source.parent.mkdir()
+    fake_source.write_bytes(b"mkv")
+    out_dir = tmp_path / "staging"
+    out_dir.mkdir()
+    out_mkv = out_dir / "movie-family.mkv"
+
+    opened = store.open_local_session(
+        label="Progress Movie",
+        words_path=words_path,
+        evidence_path=evidence_path,
+        metadata_path=meta_path,
+        source_path=fake_source,
+        ffprobe=None,
+    )
+    session_id = opened["session_id"]
+    idle = store.get_render_status(session_id)
+    assert idle["status"] == "idle"
+    assert idle["progress_pct"] == 0.0
+    assert idle["updated_at"] is None
+
+    digest = store.get_session_detail(session_id)["session"]["revision_sha256"]
+    entered = threading.Event()
+    release = threading.Event()
+
+    def fake_runner(_source, _dest, _rev, *, progress_callback=None, **_kwargs):
+        assert progress_callback is not None
+        progress_callback("Encoding Family MKV...", 42.34)
+        entered.set()
+        release.wait(timeout=5)
+        progress_callback("Finalizing staged Family MKV...", 96.0)
+
+    initial = store.start_render(
+        session_id,
+        revision_sha256=digest,
+        destination_path=out_mkv,
+        profile="compatible",
+        confirm_render=True,
+        allow_incomplete=True,
+        ffmpeg=Path("ffmpeg"),
+        ffprobe=Path("ffprobe"),
+        runner=fake_runner,
+    )
+    assert initial["progress_pct"] == 0.0
+    assert initial["stage"] == "Starting Family render..."
+    assert initial["updated_at"] is not None
+
+    assert entered.wait(timeout=5)
+    mid = store.get_render_status(session_id)
+    assert mid["status"] == "running"
+    assert mid["stage"] == "Encoding Family MKV..."
+    assert mid["progress_pct"] == 42.3
+    assert mid["updated_at"] is not None
+
+    release.set()
+    for _ in range(40):
+        status = store.get_render_status(session_id)
+        if status["status"] != "running":
+            break
+        time.sleep(0.05)
+
+    assert status["status"] == "completed"
+    assert status["stage"] == "Completed"
+    assert status["progress_pct"] == 100.0
+    assert status["updated_at"] is not None
