@@ -45,6 +45,23 @@ function getModality(row: Pick<FindingItem, 'category' | 'modality'>): 'video' |
   return row.modality ?? (row.category === 'sexual_scene' ? 'video' : 'audio');
 }
 
+interface DiscoveredScan {
+  bundle_id: string;
+  label: string;
+  duration_ms: number;
+  word_count: number;
+  aligned_word_count: number;
+  audio_finding_count: number;
+  video_finding_count: number;
+  completed_categories: string[];
+  missing_categories: string[];
+  has_metadata: boolean;
+  has_source_mkv: boolean;
+  existing_session_id: string | null;
+  has_updates_for_existing: boolean;
+  update_summary: string[];
+}
+
 interface SessionDetail {
   session: FamilySessionSummary;
   words: TimelineWord[];
@@ -110,6 +127,9 @@ function FamilyEditorView() {
   const [error, setError] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [showOpen, setShowOpen] = useState(false);
+  const [showManualOpen, setShowManualOpen] = useState(false);
+  const [discoveredScans, setDiscoveredScans] = useState<DiscoveredScan[]>([]);
+  const [discoverLoading, setDiscoverLoading] = useState(false);
   const [showMerge, setShowMerge] = useState(false);
   const [mergePath, setMergePath] = useState('');
   const [showRender, setShowRender] = useState(false);
@@ -159,6 +179,20 @@ function FamilyEditorView() {
     }
   };
 
+  const loadDiscoveredScans = async () => {
+    setDiscoverLoading(true);
+    try {
+      const res = await fetch('/family/discover');
+      if (!res.ok) throw new Error('Could not scan for local Family scans.');
+      const data = await res.json();
+      setDiscoveredScans(Array.isArray(data.scans) ? data.scans : []);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not scan for local Family scans.');
+    } finally {
+      setDiscoverLoading(false);
+    }
+  };
+
   const loadDetail = async (sessionId: string) => {
     if (!sessionId) {
       setDetail(null);
@@ -196,6 +230,7 @@ function FamilyEditorView() {
 
   useEffect(() => {
     void loadSessions();
+    void loadDiscoveredScans();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -367,6 +402,98 @@ function FamilyEditorView() {
       setBusy(false);
     }
   };
+
+  const handleOpenDiscovered = async (bundleId: string, mode: 'auto' | 'sync' | 'fresh') => {
+    setBusy(true);
+    setError(null);
+    setStatusNote(null);
+    try {
+      const res = await fetch('/family/sessions/open-discovered', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bundle_id: bundleId, mode }),
+      });
+      const payload = await res.json();
+      if (!res.ok) throw new Error(typeof payload.detail === 'string' ? payload.detail : 'Could not open scan.');
+      setShowOpen(false);
+      await loadSessions(payload.session.session_id);
+      setActiveId(payload.session.session_id);
+      setDetail(payload);
+      void loadDiscoveredScans();
+      const updates: string[] = Array.isArray(payload.synced_updates) ? payload.synced_updates : [];
+      setStatusNote(
+        updates.length > 0
+          ? `${payload.session.label}: ${updates.join(', ')}.`
+          : `Opened ${payload.session.label} (already up to date).`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not open scan.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const renderScanCards = () => (
+    <div className="grid grid-cols-1 gap-2">
+      {discoveredScans.length === 0 && (
+        <div className="text-xs text-[var(--text-muted)] py-2">
+          {discoverLoading ? 'Looking for saved Family scans…' : 'No saved Family scans found yet. Run a scan first, or use Advanced: Manual paths.'}
+        </div>
+      )}
+      {discoveredScans.map((scan) => (
+        <div
+          key={scan.bundle_id}
+          className="p-3 rounded-lg border border-[var(--border-color)] bg-[var(--bg-tertiary)]/30 flex flex-wrap items-center justify-between gap-3 text-xs"
+        >
+          <div className="flex flex-col gap-1 min-w-[240px]">
+            <span className="text-sm font-semibold text-white">{scan.label}</span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-mono text-[var(--text-muted)]">{formatMs(scan.duration_ms).slice(0, 8)}</span>
+              <span className="px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/35 text-sky-200 font-semibold">Audio ({scan.audio_finding_count})</span>
+              <span className="px-1.5 py-0.5 rounded bg-fuchsia-500/25 border border-fuchsia-400/40 text-fuchsia-200 font-semibold">Video ({scan.video_finding_count})</span>
+              <span className="text-[var(--text-muted)]">Nyra {scan.aligned_word_count.toLocaleString()} / {scan.word_count.toLocaleString()} words</span>
+              {scan.has_source_mkv ? (
+                <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">Video preview linked</span>
+              ) : (
+                <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">No MKV linked</span>
+              )}
+            </div>
+            {scan.has_updates_for_existing && scan.update_summary.length > 0 && (
+              <span className="text-cyan-300">New since your last open: {scan.update_summary.join(' · ')}</span>
+            )}
+            {scan.missing_categories.length > 0 && (
+              <span className="text-amber-300">Not scanned yet: {scan.missing_categories.join(', ')}</span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            {scan.existing_session_id && scan.has_updates_for_existing && (
+              <button className="btn btn-primary text-xs" disabled={busy} onClick={() => void handleOpenDiscovered(scan.bundle_id, 'sync')}>
+                Sync &amp; Open
+              </button>
+            )}
+            {scan.existing_session_id && !scan.has_updates_for_existing && (
+              <button className="btn btn-primary text-xs" disabled={busy} onClick={() => void handleOpenDiscovered(scan.bundle_id, 'auto')}>
+                Open Existing
+              </button>
+            )}
+            {scan.existing_session_id ? (
+              <button className="btn btn-secondary text-xs" disabled={busy} onClick={() => void handleOpenDiscovered(scan.bundle_id, 'fresh')}>
+                Open Fresh Copy
+              </button>
+            ) : (
+              <button className="btn btn-primary text-xs" disabled={busy} onClick={() => void handleOpenDiscovered(scan.bundle_id, 'fresh')}>
+                Open for Review
+              </button>
+            )}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+
+  const activeUpdate = discoveredScans.find(
+    (scan) => scan.existing_session_id === activeId && scan.has_updates_for_existing,
+  );
 
   const focusRange = (startMs: number, endMs: number, fid: string | null) => {
     if (!detail) return;
@@ -695,8 +822,14 @@ function FamilyEditorView() {
               </option>
             ))}
           </select>
-          <button className="btn btn-secondary text-sm" onClick={() => setShowOpen((v) => !v)}>
-            {showOpen ? 'Close Form' : 'Open Local Scan…'}
+          <button
+            className="btn btn-secondary text-sm"
+            onClick={() => {
+              if (!showOpen) void loadDiscoveredScans();
+              setShowOpen((v) => !v);
+            }}
+          >
+            {showOpen ? 'Close Scans' : 'Open Scans…'}
           </button>
           {detail && (
             <>
@@ -737,6 +870,20 @@ function FamilyEditorView() {
       )}
 
       {showOpen && (
+        <div className="p-4 rounded-xl bg-[var(--bg-secondary)]/70 border border-[var(--border-color)] flex flex-col gap-3 flex-shrink-0 max-h-[50vh] overflow-y-auto">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold text-white text-sm">Available Local Family Scans</span>
+            <div className="flex items-center gap-2">
+              <button className="btn btn-secondary text-xs" disabled={discoverLoading} onClick={() => void loadDiscoveredScans()}>
+                {discoverLoading ? 'Scanning…' : 'Refresh'}
+              </button>
+              <button className="btn btn-secondary text-xs" onClick={() => setShowManualOpen((v) => !v)}>
+                {showManualOpen ? 'Hide Manual Paths' : 'Advanced: Manual paths…'}
+              </button>
+            </div>
+          </div>
+          {renderScanCards()}
+          {showManualOpen && (
         <form
           onSubmit={handleOpenSession}
           className="p-4 rounded-xl bg-[var(--bg-secondary)]/70 border border-[var(--border-color)] grid grid-cols-1 md:grid-cols-2 gap-3 flex-shrink-0"
@@ -747,10 +894,21 @@ function FamilyEditorView() {
           <input className="input text-sm" placeholder="Optional tier metadata JSON path (bonsai27b-adjudication.safe.json)" value={openMetadata} onChange={(e) => setOpenMetadata(e.target.value)} />
           <input className="input text-sm md:col-span-2" placeholder="Optional source MKV path for live waveform & clip preview" value={openSource} onChange={(e) => setOpenSource(e.target.value)} />
           <div className="md:col-span-2 flex justify-end gap-2">
-            <button type="button" className="btn btn-secondary text-sm" onClick={() => setShowOpen(false)}>Cancel</button>
+            <button type="button" className="btn btn-secondary text-sm" onClick={() => setShowManualOpen(false)}>Cancel</button>
             <button type="submit" className="btn btn-primary text-sm" disabled={busy}>Open Session</button>
           </div>
         </form>
+          )}
+        </div>
+      )}
+
+      {activeUpdate && (
+        <div className="p-2.5 rounded-lg bg-cyan-500/10 border border-cyan-400/40 text-xs text-cyan-100 flex flex-wrap items-center justify-between gap-2 flex-shrink-0">
+          <span>New local scan data ready: {activeUpdate.update_summary.join(' · ')}</span>
+          <button className="btn btn-primary text-xs" disabled={busy} onClick={() => void handleOpenDiscovered(activeUpdate.bundle_id, 'sync')}>
+            Sync Latest Scans
+          </button>
+        </div>
       )}
 
       {showMerge && detail && (
@@ -843,8 +1001,9 @@ function FamilyEditorView() {
       )}
 
       {!detail || !viewWindow || !draftRange ? (
-        <div className="flex-1 flex items-center justify-center rounded-xl border border-[var(--border-color)] bg-[var(--bg-secondary)]/40 text-sm text-[var(--text-muted)]">
-          Open a local Family scan above to review AI edits on the draggable timeline.
+        <div className="flex-1 flex flex-col gap-3 overflow-y-auto rounded-xl border border-[var(--border-color)] bg-[var(--bg-secondary)]/40 p-4 text-sm text-[var(--text-muted)]">
+          <span>Pick a saved Family scan to review AI edits on the draggable timeline.</span>
+          {!showOpen && renderScanCards()}
         </div>
       ) : (
         <>

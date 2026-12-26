@@ -62,9 +62,44 @@ class ReviseSessionRequest(BaseModel):
     absorb_encompassed: bool = True
 
 
+class OpenDiscoveredRequest(BaseModel):
+    bundle_id: str = Field(min_length=8, max_length=64)
+    mode: Literal["auto", "sync", "fresh"] = "auto"
+    label: str | None = Field(default=None, max_length=120)
+    source_path: str | None = Field(default=None, max_length=1024)
+
+
 @router.get("/sessions")
 def list_sessions(store: StoreDep) -> dict:
     return {"sessions": store.list_sessions()}
+
+
+@router.get("/discover")
+def discover_scans(store: StoreDep) -> dict:
+    return {"scans": store.discover_local_scans()}
+
+
+@router.post("/sessions/open-discovered")
+def open_discovered(body: OpenDiscoveredRequest, store: StoreDep) -> dict:
+    try:
+        ffprobe = None
+        if body.source_path:
+            try:
+                ffprobe = resolve_ffprobe_path(None)
+            except Exception:
+                ffprobe = None
+        return store.open_discovered_scan(
+            body.bundle_id,
+            mode=body.mode,
+            label=body.label,
+            source_path=Path(body.source_path) if body.source_path else None,
+            ffprobe=ffprobe,
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Session not found") from None
+    except (FamilyFilterError, FileNotFoundError, OSError, ValidationError) as exc:
+        detail = str(exc) if isinstance(exc, FamilyFilterError) else type(exc).__name__
+        raise HTTPException(status_code=400, detail=detail) from None
 
 
 @router.post("/sessions/open")

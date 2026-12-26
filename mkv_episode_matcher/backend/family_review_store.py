@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from mkv_episode_matcher.core.config_manager import get_config_manager
 from mkv_episode_matcher.media.family_filter import (
+    MAX_JSON_BYTES,
     Category,
     Edit,
     FamilyEvidence,
@@ -342,9 +343,315 @@ def _preview_ffmpeg_args(
     ]
 
 
+_SCAN_SKIP_DIRS = frozenset({
+    "chunks",
+    "node_modules",
+    ".git",
+    "__pycache__",
+    "family-preview-cache",
+    "family-review-revisions",
+})
+_SCAN_TEST_DIR = re.compile(r"(^|-)tests?(-|$)", re.IGNORECASE)
+_SCAN_MARKERS = (
+    "family-filter-words",
+    "family-filter-evidence",
+    "family-full-transcript-metrics",
+    "surviving_edits",
+)
+_REQUIRED_CATEGORIES = ("sexual_dialogue", "sexual_scene", "profanity")
+_SHA256 = re.compile(r"^[a-f0-9]{64}$")
+
+
+def _skip_scan_dir(name: str) -> bool:
+    return (
+        name in _SCAN_SKIP_DIRS
+        or name.startswith(("pytest-", "test_"))
+        or bool(_SCAN_TEST_DIR.search(name))
+    )
+
+
+def _iter_scan_json_files(root: Path, max_depth: int = 3) -> list[Path]:
+    results: list[Path] = []
+    stack: list[tuple[Path, int]] = [(root, 0)]
+    while stack:
+        current, depth = stack.pop()
+        try:
+            children = sorted(current.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            try:
+                if child.is_symlink():
+                    continue
+                if child.is_dir():
+                    if depth < max_depth and not _skip_scan_dir(child.name):
+                        stack.append((child, depth + 1))
+                elif (
+                    child.suffix.lower() == ".json"
+                    and not child.name.startswith("chunk-")
+                    and child.stat().st_size <= MAX_JSON_BYTES
+                ):
+                    results.append(child)
+            except OSError:
+                continue
+    return results
+
+
+def _format_media_label(raw: str) -> str:
+    cleaned = re.sub(r"[-_\s]+", " ", raw).strip()
+    label = " ".join(
+        word if word.isdigit() else word.capitalize() for word in cleaned.split()
+    )
+    return label[:120] or "Family scan"
+
+
+def _plural(count: int, noun: str) -> str:
+    return f"{count} {noun}{'' if count == 1 else 's'}"
+
+
+def _count_aligned(words: list) -> int:
+    return sum(
+        isinstance(word, dict) and isinstance(word.get("nyraTiming"), dict)
+        for word in words
+    )
+
+
+def _count_aligned_file(path: Path | None) -> int:
+    if path is None or not path.is_file():
+        return 0
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    words = data.get("words") if isinstance(data, dict) else None
+    return _count_aligned(words) if isinstance(words, list) else 0
+
+
+def _read_scan_payload(path: Path) -> dict | None:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not any(marker in text for marker in _SCAN_MARKERS):
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _scan_binding(data: dict) -> tuple[str, int, int] | None:
+    sha = data.get("source_sha256")
+    duration = data.get("duration_ms")
+    track = data.get("audio_stream_index")
+    if (
+        isinstance(sha, str)
+        and _SHA256.fullmatch(sha)
+        and isinstance(duration, int)
+        and isinstance(track, int)
+    ):
+        return (sha, duration, track)
+    return None
+
+
+def _words_record(path: Path, data: dict, mtime: float) -> dict | None:
+    binding = _scan_binding(data)
+    words = data.get("words")
+    if binding is None or not isinstance(words, list):
+        return None
+    return {
+        "path": path,
+        "binding": binding,
+        "word_count": len(words),
+        "aligned_count": _count_aligned(words),
+        "mtime": mtime,
+    }
+
+
+def _evidence_record(path: Path, data: dict, mtime: float) -> dict | None:
+    binding = _scan_binding(data)
+    findings = data.get("findings")
+    if binding is None or not isinstance(findings, list):
+        return None
+    pairs = [
+        (row["finding_id"], row["category"])
+        for row in findings
+        if isinstance(row, dict)
+        and isinstance(row.get("finding_id"), str)
+        and isinstance(row.get("category"), str)
+    ]
+    completed = tuple(
+        cat for cat in (data.get("completed_categories") or ()) if isinstance(cat, str)
+    )
+    stem = path.stem.casefold()
+    return {
+        "path": path,
+        "binding": binding,
+        "completed": completed,
+        "pairs": pairs,
+        "cat_key": frozenset(completed) or frozenset(cat for _, cat in pairs),
+        "is_candidate": "candidate" in stem,
+        "is_refined": "refined" in stem,
+        "mtime": mtime,
+    }
+
+
+def _classify_scan_files(paths: list[Path]) -> dict[str, list[dict]]:
+    found: dict[str, list[dict]] = {
+        "words": [],
+        "evidence": [],
+        "metadata": [],
+        "metrics": [],
+    }
+    for path in paths:
+        data = _read_scan_payload(path)
+        if data is None:
+            continue
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        mode = data.get("mode")
+        record: dict | None = None
+        kind = ""
+        if mode == "family-filter-words":
+            kind, record = "words", _words_record(path, data, mtime)
+        elif mode == "family-filter-evidence":
+            kind, record = "evidence", _evidence_record(path, data, mtime)
+        elif mode == "family-full-transcript-metrics" and isinstance(
+            data.get("media_id"), str
+        ):
+            kind = "metrics"
+            record = {
+                "dir": path.parent.resolve(),
+                "media_id": data["media_id"],
+                "duration_ms": data.get("duration_ms"),
+                "audio_stream_index": data.get("audio_stream_index"),
+            }
+        elif isinstance(data.get("surviving_edits"), list):
+            kind = "metadata"
+            record = {
+                "path": path,
+                "ids": {
+                    row["finding_id"]
+                    for row in data["surviving_edits"]
+                    if isinstance(row, dict) and isinstance(row.get("finding_id"), str)
+                },
+                "mtime": mtime,
+            }
+        if record is not None:
+            found[kind].append(record)
+    return found
+
+
+def _evidence_rank(item: dict) -> tuple:
+    return (not item["is_candidate"], item["is_refined"], item["mtime"])
+
+
+def _select_evidence(items: list[dict]) -> list[dict]:
+    best: dict[frozenset, dict] = {}
+    for item in items:
+        current = best.get(item["cat_key"])
+        if current is None or _evidence_rank(item) > _evidence_rank(current):
+            best[item["cat_key"]] = item
+    picked = list(best.values())
+    kept = [
+        item
+        for item in picked
+        if not any(
+            item["cat_key"] < other["cat_key"] and other["mtime"] >= item["mtime"]
+            for other in picked
+        )
+    ]
+    kept.sort(key=lambda item: (item["cat_key"] == {"sexual_scene"}, item["path"].name))
+    return kept
+
+
+def _pick_metadata(items: list[dict], ids: set[str]) -> Path | None:
+    scored = [(len(ids & item["ids"]), item["mtime"], item["path"]) for item in items]
+    scored = [row for row in scored if row[0] > 0]
+    return max(scored)[2] if scored else None
+
+
+def _fresh_pairs(
+    item: dict, done: set[str], ids: set[str]
+) -> tuple[list[str], list[tuple[str, str]]]:
+    new_cats = [cat for cat in item["completed"] if cat not in done]
+    pairs = [
+        (fid, cat) for fid, cat in item["pairs"] if cat in new_cats and fid not in ids
+    ]
+    return new_cats, pairs
+
+
+def _flag_summary(pairs: list[tuple[str, str]]) -> list[str]:
+    video = sum(cat == "sexual_scene" for _, cat in pairs)
+    audio = len(pairs) - video
+    lines: list[str] = []
+    if video:
+        lines.append(f"+{_plural(video, 'video flag')}")
+    if audio:
+        lines.append(f"+{_plural(audio, 'audio flag')}")
+    return lines
+
+
+def _validate_source_mkv(
+    candidate_path: Path, expected_duration_ms: int, ffprobe: Path | None
+) -> Path:
+    candidate = candidate_path.resolve(strict=True)
+    if (
+        not candidate.is_file()
+        or candidate.suffix.casefold() != ".mkv"
+        or candidate.stat().st_size <= 0
+    ):
+        raise FamilyFilterError("Source preview must be an existing MKV file")
+    if ffprobe is not None:
+        payload = _probe(ffprobe, candidate)
+        duration = round(float(payload["format"]["duration"]) * 1000)
+        if abs(duration - expected_duration_ms) > 500:
+            raise FamilyFilterError(
+                "Source MKV duration differs from the saved evidence"
+            )
+    return candidate
+
+
+def _merge_evidence_files(
+    primary: FamilyEvidence, extra_paths: list[Path]
+) -> FamilyEvidence:
+    binding = ("source_sha256", "duration_ms", "audio_stream_index")
+    findings = list(primary.findings)
+    ids = {row.finding_id for row in findings}
+    completed = list(primary.completed_categories)
+    for extra_path in extra_paths:
+        incoming, _ = load_record(extra_path.resolve(strict=True), FamilyEvidence)
+        if any(getattr(incoming, key) != getattr(primary, key) for key in binding):
+            raise FamilyFilterError(
+                "Evidence files must match the same source and track"
+            )
+        for row in incoming.findings:
+            if row.finding_id not in ids:
+                ids.add(row.finding_id)
+                findings.append(row)
+        completed.extend(
+            cat for cat in incoming.completed_categories if cat not in completed
+        )
+    return FamilyEvidence(
+        mode=primary.mode,
+        schema_version=primary.schema_version,
+        source_sha256=primary.source_sha256,
+        duration_ms=primary.duration_ms,
+        audio_stream_index=primary.audio_stream_index,
+        completed_categories=tuple(completed),
+        findings=tuple(findings),
+    )
+
+
 class FamilyReviewStore:
-    def __init__(self, root: Path | None = None) -> None:
+    def __init__(
+        self, root: Path | None = None, scan_roots: list[Path] | None = None
+    ) -> None:
         self.root = root or _default_root()
+        self._explicit_scan_roots = list(scan_roots) if scan_roots is not None else None
         self.registry_path = self.root / "family-review-sessions.json"
         self.revisions_root = self.root / "family-review-revisions"
         self.preview_cache = self.root / "family-preview-cache"
@@ -447,6 +754,7 @@ class FamilyReviewStore:
         metadata_path: Path | None = None,
         source_path: Path | None = None,
         ffprobe: Path | None = None,
+        extra_evidence_paths: list[Path] | None = None,
     ) -> dict:
         clean_label = label.strip()[:120]
         if not clean_label:
@@ -460,6 +768,8 @@ class FamilyReviewStore:
             raise FamilyFilterError(
                 "Word timeline and evidence must match the same source and track"
             )
+        if extra_evidence_paths:
+            evidence = _merge_evidence_files(evidence, extra_evidence_paths)
         meta_resolved: Path | None = None
         if metadata_path is not None:
             candidate = metadata_path.resolve(strict=True)
@@ -468,21 +778,9 @@ class FamilyReviewStore:
             meta_resolved = candidate
         source_resolved: Path | None = None
         if source_path is not None:
-            candidate = source_path.resolve(strict=True)
-            if (
-                not candidate.is_file()
-                or candidate.suffix.casefold() != ".mkv"
-                or candidate.stat().st_size <= 0
-            ):
-                raise FamilyFilterError("Source preview must be an existing MKV file")
-            if ffprobe is not None:
-                payload = _probe(ffprobe, candidate)
-                duration = round(float(payload["format"]["duration"]) * 1000)
-                if abs(duration - evidence.duration_ms) > 500:
-                    raise FamilyFilterError(
-                        "Source MKV duration differs from the saved evidence"
-                    )
-            source_resolved = candidate
+            source_resolved = _validate_source_mkv(
+                source_path, evidence.duration_ms, ffprobe
+            )
 
         session_id = f"fam-{uuid4().hex[:12]}"
         revisions_dir = self.revisions_root / session_id
@@ -506,6 +804,342 @@ class FamilyReviewStore:
         registry[session_id] = entry
         self._save_registry(registry)
         return self._summary(entry)
+
+    def _default_scan_roots(self, registry: dict[str, dict]) -> list[Path]:
+        candidates = [
+            Path.cwd() / ".mkv-preflight",
+            Path(__file__).resolve().parents[2] / ".mkv-preflight",
+            self.root.parent / "family-scans",
+        ]
+        for entry in registry.values():
+            for key in ("words_path", "evidence_path"):
+                raw = entry.get(key)
+                if raw:
+                    candidates.append(Path(raw).parent)
+        revisions = self.revisions_root.resolve()
+        roots: list[Path] = []
+        seen: set[Path] = set()
+        for candidate in candidates:
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if (
+                resolved in seen
+                or not resolved.is_dir()
+                or resolved == revisions
+                or revisions in resolved.parents
+            ):
+                continue
+            seen.add(resolved)
+            roots.append(resolved)
+        return roots
+
+    def _load_registered(
+        self, registry: dict[str, dict]
+    ) -> list[tuple[dict, FamilyRevision]]:
+        registered: list[tuple[dict, FamilyRevision]] = []
+        for entry in registry.values():
+            try:
+                revision, _ = self._load_revision(entry)
+            except (FamilyFilterError, OSError, KeyError):
+                continue
+            registered.append((entry, revision))
+        return registered
+
+    @staticmethod
+    def _update_summary(
+        entry: dict, revision: FamilyRevision, bundle: dict
+    ) -> list[str]:
+        summary: list[str] = []
+        done = set(revision.evidence.completed_categories)
+        ids = {row.finding_id for row in revision.evidence.findings}
+        for item in bundle["evidence"]:
+            new_cats, pairs = _fresh_pairs(item, done, ids)
+            if not new_cats:
+                continue
+            lines = _flag_summary(pairs)
+            summary.extend(lines or [f"New category: {', '.join(new_cats)}"])
+            done.update(new_cats)
+            ids.update(fid for fid, _ in pairs)
+        words_raw = entry.get("words_path")
+        existing_aligned = _count_aligned_file(Path(words_raw) if words_raw else None)
+        delta = bundle["words"]["aligned_count"] - existing_aligned
+        if delta > 0:
+            summary.append(f"+{delta} Nyra-aligned words")
+        source_raw = entry.get("source_path")
+        if bundle["source_path"] and not (source_raw and Path(source_raw).is_file()):
+            summary.append("Attach video preview")
+        meta_raw = entry.get("metadata_path")
+        if bundle["metadata_path"] and not (meta_raw and Path(meta_raw).is_file()):
+            summary.append("Attach tier metadata")
+        return summary
+
+    def _bundle_for_binding(
+        self,
+        binding: tuple[str, int, int],
+        words: list[dict],
+        evidence_items: list[dict],
+        found: dict[str, list[dict]],
+        registered: list[tuple[dict, FamilyRevision]],
+    ) -> dict:
+        best_words = max(
+            words, key=lambda w: (w["aligned_count"], w["word_count"], w["mtime"])
+        )
+        evidence = _select_evidence(evidence_items)
+        completed: list[str] = []
+        ids: set[str] = set()
+        counts = {"video": 0, "audio": 0}
+        for item in evidence:
+            completed.extend(c for c in item["completed"] if c not in completed)
+            for fid, cat in item["pairs"]:
+                if fid not in ids:
+                    ids.add(fid)
+                    counts["video" if cat == "sexual_scene" else "audio"] += 1
+        matches = [
+            (entry, revision)
+            for entry, revision in registered
+            if (
+                revision.evidence.source_sha256,
+                revision.evidence.duration_ms,
+                revision.evidence.audio_stream_index,
+            )
+            == binding
+        ]
+        existing = max(
+            matches, key=lambda pair: pair[0].get("current_version", 1), default=None
+        )
+        source_path = next(
+            (
+                Path(entry["source_path"])
+                for entry, _ in matches
+                if entry.get("source_path") and Path(entry["source_path"]).is_file()
+            ),
+            None,
+        )
+        folder = best_words["path"].parent
+        metrics = next(
+            (
+                row
+                for row in found["metrics"]
+                if row["dir"] == folder.resolve()
+                and row["duration_ms"] == binding[1]
+                and row["audio_stream_index"] == binding[2]
+            ),
+            None,
+        )
+        if metrics is not None:
+            label = _format_media_label(metrics["media_id"])
+        elif existing is not None:
+            label = existing[0]["label"]
+        else:
+            label = _format_media_label(
+                folder.parent.name
+                if folder.name.startswith("dialogue")
+                else folder.name
+            )
+        bundle = {
+            "bundle_id": hashlib.sha256(
+                f"{binding[0]}:{binding[1]}:{binding[2]}".encode()
+            ).hexdigest()[:16],
+            "label": label,
+            "duration_ms": binding[1],
+            "word_count": best_words["word_count"],
+            "aligned_word_count": best_words["aligned_count"],
+            "audio_finding_count": counts["audio"],
+            "video_finding_count": counts["video"],
+            "completed_categories": completed,
+            "missing_categories": [
+                c for c in _REQUIRED_CATEGORIES if c not in completed
+            ],
+            "words": best_words,
+            "words_path": best_words["path"],
+            "evidence": evidence,
+            "evidence_paths": [item["path"] for item in evidence],
+            "metadata_path": _pick_metadata(found["metadata"], ids),
+            "source_path": source_path,
+            "existing_session_id": existing[0]["session_id"] if existing else None,
+        }
+        bundle["has_metadata"] = bundle["metadata_path"] is not None
+        bundle["has_source_mkv"] = source_path is not None
+        bundle["update_summary"] = (
+            self._update_summary(existing[0], existing[1], bundle) if existing else []
+        )
+        bundle["has_updates_for_existing"] = bool(bundle["update_summary"])
+        return bundle
+
+    def _discover_bundles_internal(self) -> list[dict]:
+        registry = self._load_registry()
+        roots = (
+            self._explicit_scan_roots
+            if self._explicit_scan_roots is not None
+            else self._default_scan_roots(registry)
+        )
+        paths: list[Path] = []
+        seen: set[Path] = set()
+        for root in roots:
+            if not root.is_dir():
+                continue
+            for path in _iter_scan_json_files(root):
+                key = path.resolve()
+                if key not in seen:
+                    seen.add(key)
+                    paths.append(path)
+        found = _classify_scan_files(paths)
+        words_by: dict[tuple, list[dict]] = {}
+        for item in found["words"]:
+            words_by.setdefault(item["binding"], []).append(item)
+        evidence_by: dict[tuple, list[dict]] = {}
+        for item in found["evidence"]:
+            evidence_by.setdefault(item["binding"], []).append(item)
+        registered = self._load_registered(registry)
+        bundles = [
+            self._bundle_for_binding(
+                binding, words, evidence_by[binding], found, registered
+            )
+            for binding, words in words_by.items()
+            if binding in evidence_by
+        ]
+        bundles.sort(key=lambda row: row["label"].casefold())
+        return bundles
+
+    def discover_local_scans(self) -> list[dict]:
+        public_keys = (
+            "bundle_id",
+            "label",
+            "duration_ms",
+            "word_count",
+            "aligned_word_count",
+            "audio_finding_count",
+            "video_finding_count",
+            "completed_categories",
+            "missing_categories",
+            "has_metadata",
+            "has_source_mkv",
+            "existing_session_id",
+            "has_updates_for_existing",
+            "update_summary",
+        )
+        return [
+            {key: bundle[key] for key in public_keys}
+            for bundle in self._discover_bundles_internal()
+        ]
+
+    def _sync_discovered(
+        self,
+        entry: dict,
+        bundle: dict,
+        source_path: Path | None,
+        ffprobe: Path | None,
+    ) -> dict:
+        revision, _ = self._load_revision(entry)
+        applied: list[str] = []
+        words_raw = entry.get("words_path")
+        words_now = Path(words_raw) if words_raw else None
+        existing_aligned = _count_aligned_file(words_now)
+        missing_words = words_now is None or not words_now.is_file()
+        if missing_words or bundle["words"]["aligned_count"] > existing_aligned:
+            delta = bundle["words"]["aligned_count"] - existing_aligned
+            entry["words_path"] = str(bundle["words_path"])
+            applied.append(
+                f"+{delta} Nyra-aligned words" if delta > 0 else "Linked words"
+            )
+        meta_raw = entry.get("metadata_path")
+        if bundle["metadata_path"] and not (meta_raw and Path(meta_raw).is_file()):
+            entry["metadata_path"] = str(bundle["metadata_path"])
+            applied.append("Attached tier metadata")
+        source_raw = entry.get("source_path")
+        source_valid = bool(source_raw and Path(source_raw).is_file())
+        candidate = source_path or (None if source_valid else bundle["source_path"])
+        if candidate is not None:
+            entry["source_path"] = str(
+                _validate_source_mkv(candidate, revision.evidence.duration_ms, ffprobe)
+            )
+            applied.append("Linked video preview")
+        ids = {row.finding_id for row in revision.evidence.findings}
+        completed = list(revision.evidence.completed_categories)
+        extra: list[Finding] = []
+        for item in bundle["evidence"]:
+            new_cats, pairs = _fresh_pairs(item, set(completed), ids)
+            if not new_cats:
+                continue
+            wanted = {fid for fid, _ in pairs}
+            incoming, _ = load_record(item["path"], FamilyEvidence)
+            added = [row for row in incoming.findings if row.finding_id in wanted]
+            extra.extend(added)
+            ids.update(row.finding_id for row in added)
+            completed.extend(new_cats)
+            applied.extend(
+                _flag_summary([(row.finding_id, row.category) for row in added])
+                or [f"New category: {', '.join(new_cats)}"]
+            )
+        if len(completed) != len(revision.evidence.completed_categories):
+            base = revision.evidence
+            merged = FamilyEvidence(
+                mode=base.mode,
+                schema_version=base.schema_version,
+                source_sha256=base.source_sha256,
+                duration_ms=base.duration_ms,
+                audio_stream_index=base.audio_stream_index,
+                completed_categories=tuple(completed),
+                findings=(*base.findings, *extra),
+            )
+            detail = self._commit_revision(
+                entry,
+                FamilyRevision(
+                    evidence=merged,
+                    include_profanity=revision.include_profanity,
+                    overrides=revision.overrides,
+                ),
+            )
+        else:
+            if applied:
+                registry = self._load_registry()
+                registry[entry["session_id"]] = entry
+                self._save_registry(registry)
+            detail = self.get_session_detail(entry["session_id"])
+        detail["synced_updates"] = applied
+        return detail
+
+    def open_discovered_scan(
+        self,
+        bundle_id: str,
+        *,
+        mode: Literal["auto", "sync", "fresh"] = "auto",
+        label: str | None = None,
+        source_path: Path | None = None,
+        ffprobe: Path | None = None,
+    ) -> dict:
+        bundle = next(
+            (
+                b
+                for b in self._discover_bundles_internal()
+                if b["bundle_id"] == bundle_id
+            ),
+            None,
+        )
+        if bundle is None:
+            raise FamilyFilterError("Scan bundle not found; click Refresh to rescan")
+        existing_id = bundle["existing_session_id"]
+        if mode in ("auto", "sync") and existing_id:
+            return self._sync_discovered(
+                self._entry(existing_id), bundle, source_path, ffprobe
+            )
+        base_label = (label or bundle["label"]).strip()
+        if existing_id and not label:
+            base_label = f"{base_label} (copy)"
+        summary = self.open_local_session(
+            label=base_label[:120],
+            words_path=bundle["words_path"],
+            evidence_path=bundle["evidence_paths"][0],
+            extra_evidence_paths=bundle["evidence_paths"][1:],
+            metadata_path=bundle["metadata_path"],
+            source_path=source_path or bundle["source_path"],
+            ffprobe=ffprobe,
+        )
+        detail = self.get_session_detail(summary["session_id"])
+        detail["synced_updates"] = ["Opened complete local scan"]
+        return detail
 
     def get_session_detail(self, session_id: str) -> dict:
         entry = self._entry(session_id)

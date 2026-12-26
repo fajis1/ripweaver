@@ -617,3 +617,195 @@ def test_family_modality_and_swallowing_encompassed_flags(tmp_path):
         session_id, family_router.ReviseSessionRequest(op="undo"), store
     )
     assert len(undone_manual["findings"]) == 6
+
+
+def _scan_words(path: Path, aligned: set[int]) -> None:
+    rows = []
+    for index, (text, start, end) in enumerate([
+        ("alpha", 0.5, 0.9),
+        ("beta", 1.2, 1.6),
+        ("gamma", 2.5, 3.5),
+        ("delta", 4.5, 5.0),
+    ]):
+        row: dict = {"text": text, "start": start, "end": end}
+        if index in aligned:
+            row["nyraTiming"] = {"start": start, "end": end}
+        rows.append(row)
+    write_record(
+        path,
+        WordTimeline.model_validate({
+            "mode": "family-filter-words",
+            "schema_version": 1,
+            "source_sha256": "a" * 64,
+            "duration_ms": 6000,
+            "audio_stream_index": 1,
+            "words": rows,
+        }),
+        compact=True,
+    )
+
+
+def _scan_evidence(path: Path, categories: tuple, findings: tuple) -> None:
+    write_record(
+        path,
+        FamilyEvidence(
+            mode="family-filter-evidence",
+            schema_version=1,
+            source_sha256="a" * 64,
+            duration_ms=6000,
+            audio_stream_index=1,
+            completed_categories=categories,
+            findings=findings,
+        ),
+    )
+
+
+def test_discover_and_open_or_sync_local_scans(tmp_path):
+    scans = tmp_path / "scans"
+    folder = scans / "movie-a" / "dialogue-v1"
+    folder.mkdir(parents=True)
+    ignored = scans / "pytest-ignore-me"
+    ignored.mkdir()
+    dialogue = ("sexual_dialogue", "profanity")
+    sex = Finding(
+        finding_id="f-sex",
+        category="sexual_dialogue",
+        start_ms=2500,
+        end_ms=3500,
+        uncertain=True,
+    )
+    prof = Finding(
+        finding_id="f-prof",
+        category="profanity",
+        start_ms=1200,
+        end_ms=1600,
+        uncertain=False,
+    )
+    _scan_words(folder / "words.private.json", {0})
+    _scan_words(folder / "words.refined-60s.json", {0, 1, 2})
+    _scan_words(ignored / "words.refined.json", {0, 1, 2, 3})
+    _scan_evidence(
+        folder / "qwen8b-dialogue-candidates.json",
+        dialogue,
+        (
+            Finding(
+                finding_id="f-cand",
+                category="sexual_dialogue",
+                start_ms=100,
+                end_ms=200,
+                uncertain=True,
+            ),
+        ),
+    )
+    _scan_evidence(folder / "bonsai-dialogue-refined-60s.json", dialogue, (sex, prof))
+    _scan_evidence(
+        folder / "qwen8b-visual-evidence.json",
+        ("sexual_scene",),
+        (
+            Finding(
+                finding_id="vis-1",
+                category="sexual_scene",
+                start_ms=4200,
+                end_ms=4800,
+                uncertain=True,
+            ),
+        ),
+    )
+    meta_path = folder / "bonsai-adjudication.safe.json"
+    meta_path.write_text(
+        json.dumps({
+            "surviving_edits": [
+                {"finding_id": "f-prof", "tier": "profanity_strong", "action": "mute"},
+                {"finding_id": "f-sex", "tier": "ambiguous_innuendo", "action": "skip"},
+            ]
+        }),
+        encoding="utf-8",
+    )
+    (folder / "words.metrics.json").write_text(
+        json.dumps({
+            "mode": "family-full-transcript-metrics",
+            "media_id": "sample-movie-2007",
+            "duration_ms": 6000,
+            "audio_stream_index": 1,
+        }),
+        encoding="utf-8",
+    )
+    fake_source = tmp_path / "src" / "movie.mkv"
+    fake_source.parent.mkdir()
+    fake_source.write_bytes(b"mkv")
+
+    store = FamilyReviewStore(root=tmp_path / "orch", scan_roots=[scans])
+    found = family_router.discover_scans(store)["scans"]
+    assert len(found) == 1
+    scan = found[0]
+    assert scan["label"] == "Sample Movie 2007"
+    assert scan["aligned_word_count"] == 3
+    assert scan["audio_finding_count"] == 2
+    assert scan["video_finding_count"] == 1
+    assert set(scan["completed_categories"]) == {
+        "sexual_dialogue",
+        "profanity",
+        "sexual_scene",
+    }
+    assert scan["has_metadata"] is True
+    assert scan["existing_session_id"] is None
+    assert str(tmp_path) not in json.dumps(found)
+    assert "words.refined" not in json.dumps(found)
+
+    # Simulate the user's older dialogue-only session with a Keep decision.
+    opened = store.open_local_session(
+        label="Older Session",
+        words_path=folder / "words.private.json",
+        evidence_path=folder / "bonsai-dialogue-refined-60s.json",
+        metadata_path=meta_path,
+        source_path=fake_source,
+        ffprobe=None,
+    )
+    session_id = opened["session_id"]
+    family_router.revise_session(
+        session_id,
+        family_router.ReviseSessionRequest(
+            op="override", finding_id="f-sex", decision="restore"
+        ),
+        store,
+    )
+    scan = family_router.discover_scans(store)["scans"][0]
+    assert scan["existing_session_id"] == session_id
+    assert scan["has_updates_for_existing"] is True
+    assert "+1 video flag" in scan["update_summary"]
+    assert "+2 Nyra-aligned words" in scan["update_summary"]
+    assert scan["has_source_mkv"] is True
+
+    synced = family_router.open_discovered(
+        family_router.OpenDiscoveredRequest(bundle_id=scan["bundle_id"], mode="sync"),
+        store,
+    )
+    assert synced["session"]["session_id"] == session_id
+    assert "+1 video flag" in synced["synced_updates"]
+    assert synced["session"]["incomplete_categories"] == []
+    by_id = {row["finding_id"]: row for row in synced["findings"]}
+    assert set(by_id) == {"f-sex", "f-prof", "vis-1"}
+    assert by_id["f-sex"]["decision"] == "restore"
+    assert sum(word["aligned"] for word in synced["words"]) == 3
+    assert (
+        family_router.discover_scans(store)["scans"][0]["has_updates_for_existing"]
+        is False
+    )
+    undone = family_router.revise_session(
+        session_id, family_router.ReviseSessionRequest(op="undo"), store
+    )
+    assert {row["finding_id"] for row in undone["findings"]} == {"f-sex", "f-prof"}
+    assert undone["session"]["incomplete_categories"] == ["sexual_scene"]
+
+    fresh = store.open_discovered_scan(scan["bundle_id"], mode="fresh")
+    assert fresh["session"]["session_id"] != session_id
+    assert fresh["session"]["revision_version"] == 1
+    assert fresh["session"]["label"] == "Sample Movie 2007 (copy)"
+    assert fresh["session"]["has_source_preview"] is True
+    assert {row["finding_id"] for row in fresh["findings"]} == {
+        "f-sex",
+        "f-prof",
+        "vis-1",
+    }
+    with pytest.raises(Exception, match="not found"):
+        store.open_discovered_scan("0" * 16)
