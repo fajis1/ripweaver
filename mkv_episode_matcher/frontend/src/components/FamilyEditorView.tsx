@@ -191,16 +191,21 @@ function FamilyEditorView() {
     if (activeId) void loadDetail(activeId);
   }, [activeId]);
 
+  const sessionId = detail?.session.session_id ?? null;
+  const hasPreview = detail?.session.has_source_preview ?? false;
+  const winStart = viewWindow?.start_ms ?? null;
+  const winEnd = viewWindow?.end_ms ?? null;
+
   // Fetch waveform peaks whenever the visible timeline window changes.
   useEffect(() => {
-    if (!detail || !viewWindow || !detail.session.has_source_preview) {
+    if (!sessionId || !hasPreview || winStart === null || winEnd === null) {
       setPeaks([]);
       return;
     }
     let cancelled = false;
     const timer = window.setTimeout(async () => {
       try {
-        const url = `/family/sessions/${encodeURIComponent(detail.session.session_id)}/waveform?start_ms=${viewWindow.start_ms}&end_ms=${viewWindow.end_ms}&bins=400`;
+        const url = `/family/sessions/${encodeURIComponent(sessionId)}/waveform?start_ms=${winStart}&end_ms=${winEnd}&bins=400`;
         const res = await fetch(url);
         if (!res.ok || cancelled) return;
         const data = await res.json();
@@ -213,7 +218,7 @@ function FamilyEditorView() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [detail?.session.session_id, detail?.session.has_source_preview, viewWindow?.start_ms, viewWindow?.end_ms]);
+  }, [sessionId, hasPreview, winStart, winEnd]);
 
   // Debounce video preview reload so dragging handles stays silky-smooth.
   useEffect(() => {
@@ -725,8 +730,8 @@ function FamilyEditorView() {
               <button className="px-3 py-1 rounded bg-rose-500/90 hover:bg-rose-400 text-white font-semibold" disabled={busy} onClick={() => commitDraftAction('skip')}>
                 Skip / Cut
               </button>
-              <button className="px-3 py-1 rounded bg-zinc-700 hover:bg-zinc-600 text-white font-medium" disabled={busy} onClick={() => commitDraftAction('restore')}>
-                Restore
+              <button className="px-3 py-1 rounded bg-emerald-600/90 hover:bg-emerald-500 text-white font-semibold" disabled={busy} onClick={() => commitDraftAction('restore')}>
+                Keep
               </button>
               <button
                 className="px-2.5 py-1 rounded bg-sky-600/80 hover:bg-sky-500 text-white font-medium disabled:opacity-40"
@@ -780,7 +785,7 @@ function FamilyEditorView() {
                       onClick={() => setFilterMode(mode)}
                       className={`px-2 py-0.5 rounded capitalize ${filterMode === mode ? 'bg-indigo-500/40 text-white' : 'bg-[var(--bg-tertiary)] text-[var(--text-muted)]'}`}
                     >
-                      {mode}
+                      {mode === 'restored' ? 'Kept' : mode}
                     </button>
                   ))}
                   <button
@@ -793,30 +798,74 @@ function FamilyEditorView() {
               </div>
               <div className="flex-1 overflow-y-auto p-2.5 space-y-1.5">
                 {filteredFindings.map((row) => (
-                  <button
+                  <div
                     key={row.finding_id}
-                    type="button"
-                    onClick={() => focusRange(row.effective_start_ms, row.effective_end_ms, row.finding_id)}
-                    className={`w-full text-left p-2.5 rounded-lg border text-xs transition ${
+                    className={`p-2.5 rounded-lg border text-xs transition ${
                       activeFindingId === row.finding_id
                         ? 'border-cyan-400 bg-cyan-500/10'
                         : 'border-[var(--border-color)] bg-[var(--bg-tertiary)]/30 hover:bg-[var(--bg-tertiary)]/60'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono text-white">
-                        {formatMs(row.effective_start_ms)} – {formatMs(row.effective_end_ms)}
-                      </span>
-                      <span className="text-[var(--text-muted)]">{((row.effective_end_ms - row.effective_start_ms) / 1000).toFixed(2)}s</span>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5 mt-1">
-                      <span className="px-1.5 py-0.5 rounded bg-slate-700/70 text-slate-200">{row.tier ?? row.category}</span>
-                      {row.uncertain && <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300">uncertain</span>}
-                      <span className={`px-1.5 py-0.5 rounded font-semibold uppercase ${row.decision === 'skip' ? 'bg-rose-500/25 text-rose-200' : row.decision === 'mute' ? 'bg-amber-500/25 text-amber-200' : 'bg-zinc-600/30 text-zinc-300'}`}>
-                        {row.decision}
-                      </span>
-                    </div>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => focusRange(row.effective_start_ms, row.effective_end_ms, row.finding_id)}
+                      className="w-full text-left"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-white hover:underline">
+                          {formatMs(row.effective_start_ms)} – {formatMs(row.effective_end_ms)}
+                        </span>
+                        <span className="text-[var(--text-muted)]">{((row.effective_end_ms - row.effective_start_ms) / 1000).toFixed(2)}s</span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                        <span className="px-1.5 py-0.5 rounded bg-slate-700/70 text-slate-200">{row.tier ?? row.category}</span>
+                        {row.uncertain && <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300">uncertain</span>}
+                        {row.decision === 'disabled' && (
+                          <span className="px-1.5 py-0.5 rounded bg-zinc-600/30 text-zinc-400 uppercase font-semibold">off</span>
+                        )}
+                      </div>
+                    </button>
+                    {row.decision !== 'disabled' && (
+                      <div className="flex items-center gap-1.5 mt-2">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void applyRevision({ op: 'override', finding_id: row.finding_id, decision: 'restore' }, 'Kept finding.')}
+                          className={`px-2.5 py-0.5 rounded transition ${
+                            row.decision === 'restore'
+                              ? 'bg-emerald-500/90 text-slate-950 font-semibold'
+                              : 'bg-zinc-700/80 text-zinc-200 hover:bg-emerald-600/70 hover:text-white'
+                          }`}
+                        >
+                          Keep
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void applyRevision({ op: 'override', finding_id: row.finding_id, decision: 'mute' }, 'Set finding to MUTE.')}
+                          className={`px-2.5 py-0.5 rounded transition ${
+                            row.decision === 'mute'
+                              ? 'bg-amber-500/90 text-slate-950 font-semibold'
+                              : 'bg-zinc-700/80 text-zinc-200 hover:bg-amber-600/70 hover:text-white'
+                          }`}
+                        >
+                          Mute
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void applyRevision({ op: 'override', finding_id: row.finding_id, decision: 'skip' }, 'Set finding to SKIP.')}
+                          className={`px-2.5 py-0.5 rounded transition ${
+                            row.decision === 'skip'
+                              ? 'bg-rose-500/90 text-white font-semibold'
+                              : 'bg-zinc-700/80 text-zinc-200 hover:bg-rose-600/70 hover:text-white'
+                          }`}
+                        >
+                          Skip
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 ))}
               </div>
             </div>
