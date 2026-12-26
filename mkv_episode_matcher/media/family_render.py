@@ -300,6 +300,7 @@ def render_family_mkv(  # noqa: C901
     ffprobe: Path,
     profile: CutProfile,
     confirm_render: bool,
+    allow_incomplete: bool = False,
     timeout: int = 21_600,
 ) -> None:
     """Produce a new staged MKV. Preserve the original and any failed partial."""
@@ -307,7 +308,7 @@ def render_family_mkv(  # noqa: C901
         raise FamilyFilterError("Explicit Family render confirmation is required")
     if not 1 <= timeout <= 86_400 or profile not in ("lossless", "compatible"):
         raise FamilyFilterError("Invalid render profile or timeout")
-    edits = build_edits(revision)
+    edits = build_edits(revision, allow_incomplete=allow_incomplete)
     skipped_ms = sum(
         edit.end_ms - edit.start_ms for edit in edits if edit.action == "skip"
     )

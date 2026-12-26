@@ -105,6 +105,13 @@ function FamilyEditorView() {
   const [error, setError] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [showOpen, setShowOpen] = useState(false);
+  const [showMerge, setShowMerge] = useState(false);
+  const [mergePath, setMergePath] = useState('');
+  const [showRender, setShowRender] = useState(false);
+  const [renderDest, setRenderDest] = useState('');
+  const [renderProfile, setRenderProfile] = useState<'compatible' | 'lossless'>('compatible');
+  const [allowIncomplete, setAllowIncomplete] = useState(false);
+  const [renderState, setRenderState] = useState<{ status: string; error: string | null } | null>(null);
 
   const [openLabel, setOpenLabel] = useState('');
   const [openWords, setOpenWords] = useState('');
@@ -249,6 +256,73 @@ function FamilyEditorView() {
       setBusy(false);
     }
   }, [activeId]);
+
+  const handleMergeEvidence = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!activeId || !mergePath.trim()) return;
+    setBusy(true);
+    setError(null);
+    setStatusNote(null);
+    try {
+      const res = await fetch(`/family/sessions/${encodeURIComponent(activeId)}/merge-evidence`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ evidence_path: mergePath.trim() }),
+      });
+      const payload = await res.json();
+      if (!res.ok) throw new Error(typeof payload.detail === 'string' ? payload.detail : 'Merge failed.');
+      setDetail(payload);
+      setSessions((prev) => prev.map((row) => (row.session_id === payload.session.session_id ? payload.session : row)));
+      setShowMerge(false);
+      setStatusNote(`Merged ${payload.added_findings ?? 0} finding(s) into v${payload.session.revision_version}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Merge failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStartRender = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!detail || !renderDest.trim()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(`/family/sessions/${encodeURIComponent(detail.session.session_id)}/render`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          revision_sha256: detail.session.revision_sha256,
+          destination_path: renderDest.trim(),
+          profile: renderProfile,
+          confirm_render: true,
+          allow_incomplete: allowIncomplete,
+        }),
+      });
+      const payload = await res.json();
+      if (!res.ok) throw new Error(typeof payload.detail === 'string' ? payload.detail : 'Render failed to start.');
+      setRenderState({ status: payload.status, error: payload.error ?? null });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Render failed to start.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!activeId || renderState?.status !== 'running') return;
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await fetch(`/family/sessions/${encodeURIComponent(activeId)}/render-status`);
+        if (!res.ok) return;
+        const payload = await res.json();
+        setRenderState({ status: payload.status, error: payload.error ?? null });
+      } catch {
+        // Retry on next tick
+      }
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [activeId, renderState?.status]);
 
   const handleOpenSession = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -570,13 +644,33 @@ function FamilyEditorView() {
             {showOpen ? 'Close Form' : 'Open Local Scan…'}
           </button>
           {detail && (
-            <button
-              className="btn btn-secondary text-sm"
-              disabled={!detail.session.can_undo || busy}
-              onClick={() => void applyRevision({ op: 'undo' }, 'Undid last edit.')}
-            >
-              Undo
-            </button>
+            <>
+              <button
+                className="btn btn-secondary text-sm"
+                onClick={() => {
+                  setShowMerge((v) => !v);
+                  setShowRender(false);
+                }}
+              >
+                Merge Scan…
+              </button>
+              <button
+                className="btn btn-primary text-sm"
+                onClick={() => {
+                  setShowRender((v) => !v);
+                  setShowMerge(false);
+                }}
+              >
+                Approve &amp; Render…
+              </button>
+              <button
+                className="btn btn-secondary text-sm"
+                disabled={!detail.session.can_undo || busy}
+                onClick={() => void applyRevision({ op: 'undo' }, 'Undid last edit.')}
+              >
+                Undo
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -600,6 +694,95 @@ function FamilyEditorView() {
           <div className="md:col-span-2 flex justify-end gap-2">
             <button type="button" className="btn btn-secondary text-sm" onClick={() => setShowOpen(false)}>Cancel</button>
             <button type="submit" className="btn btn-primary text-sm" disabled={busy}>Open Session</button>
+          </div>
+        </form>
+      )}
+
+      {showMerge && detail && (
+        <form
+          onSubmit={handleMergeEvidence}
+          className="p-3 rounded-xl bg-[var(--bg-secondary)]/70 border border-[var(--border-color)] flex flex-wrap items-center gap-2 text-xs flex-shrink-0"
+        >
+          <span className="font-semibold text-white">Merge Evidence JSON:</span>
+          <input
+            className="input text-xs flex-1 min-w-[260px]"
+            placeholder="Visual evidence JSON path (qwen8b-visual-evidence.json)"
+            value={mergePath}
+            onChange={(e) => setMergePath(e.target.value)}
+            required
+          />
+          <button type="submit" className="btn btn-primary text-xs" disabled={busy}>Merge Findings</button>
+          <button type="button" className="btn btn-secondary text-xs" onClick={() => setShowMerge(false)}>Cancel</button>
+        </form>
+      )}
+
+      {showRender && detail && (
+        <form
+          onSubmit={handleStartRender}
+          className="p-4 rounded-xl bg-[var(--bg-secondary)]/80 border border-emerald-500/40 flex flex-col gap-2.5 text-xs flex-shrink-0"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-semibold text-emerald-200 text-sm">
+              Approve &amp; Build Family MKV — Rev v{detail.session.revision_version}
+            </div>
+            <span className="font-mono text-[var(--text-muted)]">SHA-256: {detail.session.revision_sha256.slice(0, 16)}…</span>
+          </div>
+          <div className="flex flex-wrap gap-4 text-[var(--text-muted)]">
+            <span>Mutes: <strong className="text-amber-300">{detail.session.mute_count}</strong> ({(detail.session.total_muted_ms / 1000).toFixed(1)}s)</span>
+            <span>Skips: <strong className="text-rose-300">{detail.session.skip_count}</strong> ({(detail.session.total_removed_ms / 1000).toFixed(1)}s)</span>
+            <span>Video: <strong className="text-white">{detail.session.skip_count > 0 ? (renderProfile === 'lossless' ? 'FFV1 lossless re-encode' : 'H.264 compatible re-encode') : 'Stream copy (no video re-encode)'}</strong></span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-2">
+            <input
+              className="input text-xs md:col-span-3"
+              placeholder="New output MKV path in a separate staging folder (e.g. G:\...\Family\Movie - Family.mkv)"
+              value={renderDest}
+              onChange={(e) => setRenderDest(e.target.value)}
+              required
+            />
+            <select
+              className="input text-xs"
+              value={renderProfile}
+              onChange={(e) => setRenderProfile(e.target.value as 'compatible' | 'lossless')}
+            >
+              <option value="compatible">Compatible H.264</option>
+              <option value="lossless">Lossless FFV1</option>
+            </select>
+          </div>
+          {detail.session.incomplete_categories.length > 0 && (
+            <label className="flex items-center gap-2 text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded px-2.5 py-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={allowIncomplete}
+                onChange={(e) => setAllowIncomplete(e.target.checked)}
+              />
+              <span>
+                Missing categories: <strong>{detail.session.incomplete_categories.join(', ')}</strong>. I reviewed this revision and approve building without them.
+              </span>
+            </label>
+          )}
+          {renderState && (
+            <div className={`px-2.5 py-1.5 rounded border ${
+              renderState.status === 'completed'
+                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
+                : renderState.status === 'failed'
+                  ? 'bg-red-500/15 border-red-500/40 text-red-200'
+                  : 'bg-sky-500/15 border-sky-500/40 text-sky-200'
+            }`}>
+              {renderState.status === 'running' && 'Rendering and verifying Family MKV in staging… (original MKV stays untouched)'}
+              {renderState.status === 'completed' && 'Family MKV passed stream and full-decode verification in staging!'}
+              {renderState.status === 'failed' && `Render stopped: ${renderState.error ?? 'Unknown error'}`}
+            </div>
+          )}
+          <div className="flex justify-end gap-2">
+            <button type="button" className="btn btn-secondary text-xs" onClick={() => setShowRender(false)}>Close</button>
+            <button
+              type="submit"
+              className="btn btn-primary text-xs"
+              disabled={busy || renderState?.status === 'running' || !detail.session.has_source_preview || (detail.session.incomplete_categories.length > 0 && !allowIncomplete)}
+            >
+              Approve &amp; Start Family Render
+            </button>
           </div>
         </form>
       )}

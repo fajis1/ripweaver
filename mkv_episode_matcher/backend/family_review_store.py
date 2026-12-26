@@ -33,12 +33,14 @@ from mkv_episode_matcher.media.family_local_analysis import (
     LocalMovieAnalysis,
     TimedWord,
 )
-from mkv_episode_matcher.media.family_render import _probe
+from mkv_episode_matcher.media.family_render import _probe, render_family_mkv
 from mkv_episode_matcher.media.family_setup import tool_environment
 from mkv_episode_matcher.media.family_words import WordTimeline
 
 MAX_PREVIEW_MS = 45_000
 _SESSION_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+_RENDER_LOCK = threading.Lock()
+_RENDER_JOBS: dict[str, dict] = {}
 
 
 def _utc_now() -> str:
@@ -105,6 +107,26 @@ def _compute_peaks(raw: bytes, bins: int) -> list[float]:
         )
         for index in range(bins)
     ]
+
+
+def _validate_render_target(destination_path: Path, source: Path) -> Path:
+    destination = destination_path.expanduser()
+    if not destination.parent.exists() or not destination.parent.is_dir():
+        raise FamilyFilterError(
+            "Choose an output path inside an existing staging directory"
+        )
+    parent = destination.parent.resolve(strict=True)
+    target = parent / destination.name
+    if target.suffix.lower() != ".mkv" or parent == source.parent:
+        raise FamilyFilterError(
+            "Output must be a new .mkv file in a separate folder from the source"
+        )
+    if any(
+        path.exists() or path.is_symlink()
+        for path in (target, target.with_suffix(".family-work"))
+    ):
+        raise FamilyFilterError("Output file or partial directory already exists")
+    return target
 
 
 def _subtract_ranges(
@@ -932,3 +954,132 @@ class FamilyReviewStore:
         detail["aligned_added"] = after_aligned - before_aligned
         detail["aligned_total"] = after_aligned
         return detail
+
+    def merge_evidence(self, session_id: str, *, evidence_path: Path) -> dict:
+        entry = self._entry(session_id)
+        incoming, _ = load_record(evidence_path.resolve(strict=True), FamilyEvidence)
+        revision, _ = self._load_revision(entry)
+        base = revision.evidence
+        binding = ("source_sha256", "duration_ms", "audio_stream_index")
+        if any(getattr(incoming, key) != getattr(base, key) for key in binding):
+            raise FamilyFilterError(
+                "Visual evidence must match the exact same source MKV and track"
+            )
+        existing_ids = {row.finding_id for row in base.findings}
+        new_findings = [
+            row for row in incoming.findings if row.finding_id not in existing_ids
+        ]
+        if len(base.findings) + len(new_findings) > 5000:
+            raise FamilyFilterError("Merged findings exceed the 5000-finding limit")
+        completed = list(base.completed_categories)
+        for cat in incoming.completed_categories:
+            if cat not in completed:
+                completed.append(cat)
+        merged_evidence = FamilyEvidence(
+            mode=base.mode,
+            schema_version=base.schema_version,
+            source_sha256=base.source_sha256,
+            duration_ms=base.duration_ms,
+            audio_stream_index=base.audio_stream_index,
+            completed_categories=tuple(completed),
+            findings=(*base.findings, *new_findings),
+        )
+        updated = FamilyRevision(
+            evidence=merged_evidence,
+            include_profanity=revision.include_profanity,
+            overrides=revision.overrides,
+        )
+        detail = self._commit_revision(entry, updated)
+        detail["added_findings"] = len(new_findings)
+        return detail
+
+    def get_render_status(self, session_id: str) -> dict:
+        self._entry(session_id)
+        with _RENDER_LOCK:
+            job = _RENDER_JOBS.get(session_id)
+            if job is None:
+                return {
+                    "status": "idle",
+                    "revision_sha256": None,
+                    "profile": None,
+                    "started_at": None,
+                    "finished_at": None,
+                    "error": None,
+                }
+            return dict(job)
+
+    def start_render(
+        self,
+        session_id: str,
+        *,
+        revision_sha256: str,
+        destination_path: Path,
+        profile: Literal["compatible", "lossless"],
+        confirm_render: bool,
+        allow_incomplete: bool,
+        ffmpeg: Path,
+        ffprobe: Path,
+        runner=render_family_mkv,
+    ) -> dict:
+        if not confirm_render:
+            raise FamilyFilterError("Explicit render approval is required")
+        entry = self._entry(session_id)
+        source_raw = entry.get("source_path")
+        if not source_raw or not Path(source_raw).is_file():
+            raise FamilyFilterError("Attach an existing source MKV path first")
+        source = Path(source_raw).resolve(strict=True)
+        revision, digest = self._load_revision(entry)
+        if revision_sha256 != digest:
+            raise FamilyFilterError(
+                "The approved revision digest changed; reload and review again"
+            )
+        if revision.incomplete_categories and not allow_incomplete:
+            raise FamilyFilterError(
+                "Incomplete analysis: " + ", ".join(revision.incomplete_categories)
+            )
+        target = _validate_render_target(destination_path, source)
+        with _RENDER_LOCK:
+            current = _RENDER_JOBS.get(session_id)
+            if current and current.get("status") == "running":
+                raise FamilyFilterError("A Family render is already running")
+            job = {
+                "status": "running",
+                "revision_sha256": digest,
+                "profile": profile,
+                "started_at": _utc_now(),
+                "finished_at": None,
+                "error": None,
+            }
+            _RENDER_JOBS[session_id] = job
+
+        def _worker() -> None:
+            error_msg: str | None = None
+            final_status = "completed"
+            try:
+                runner(
+                    source,
+                    target,
+                    revision,
+                    ffmpeg=ffmpeg,
+                    ffprobe=ffprobe,
+                    profile=profile,
+                    confirm_render=True,
+                    allow_incomplete=allow_incomplete,
+                )
+            except Exception as exc:
+                final_status = "failed"
+                error_msg = (
+                    str(exc)
+                    if isinstance(exc, FamilyFilterError)
+                    else type(exc).__name__
+                )
+            with _RENDER_LOCK:
+                _RENDER_JOBS[session_id] = {
+                    **job,
+                    "status": final_status,
+                    "finished_at": _utc_now(),
+                    "error": error_msg,
+                }
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return dict(job)

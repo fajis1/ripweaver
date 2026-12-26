@@ -198,8 +198,10 @@ def effective_edits(revision: FamilyRevision) -> tuple[Edit, ...]:
     return tuple(sorted(result, key=lambda edit: edit.start_ms))
 
 
-def build_edits(revision: FamilyRevision) -> tuple[Edit, ...]:
-    if revision.incomplete_categories:
+def build_edits(
+    revision: FamilyRevision, *, allow_incomplete: bool = False
+) -> tuple[Edit, ...]:
+    if not allow_incomplete and revision.incomplete_categories:
         raise FamilyFilterError(
             "Incomplete analysis: " + ", ".join(revision.incomplete_categories)
         )

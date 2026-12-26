@@ -210,3 +210,60 @@ def waveform_peaks(
             str(exc) if isinstance(exc, FamilyFilterError) else "FFmpeg unavailable"
         )
         raise HTTPException(status_code=400, detail=detail) from None
+
+
+class MergeEvidenceRequest(BaseModel):
+    evidence_path: str = Field(min_length=1, max_length=1024)
+
+
+class RenderRequest(BaseModel):
+    revision_sha256: str = Field(min_length=64, max_length=64)
+    destination_path: str = Field(min_length=1, max_length=1024)
+    profile: Literal["compatible", "lossless"] = "compatible"
+    confirm_render: bool = False
+    allow_incomplete: bool = False
+
+
+@router.post("/sessions/{session_id}/merge-evidence")
+def merge_evidence(
+    session_id: str, body: MergeEvidenceRequest, store: StoreDep
+) -> dict:
+    try:
+        return store.merge_evidence(session_id, evidence_path=Path(body.evidence_path))
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Session not found") from None
+    except (FamilyFilterError, FileNotFoundError, OSError, ValidationError) as exc:
+        detail = str(exc) if isinstance(exc, FamilyFilterError) else type(exc).__name__
+        raise HTTPException(status_code=400, detail=detail) from None
+
+
+@router.get("/sessions/{session_id}/render-status")
+def render_status(session_id: str, store: StoreDep) -> dict:
+    try:
+        return store.get_render_status(session_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Session not found") from None
+    except FamilyFilterError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
+@router.post("/sessions/{session_id}/render")
+def start_render(session_id: str, body: RenderRequest, store: StoreDep) -> dict:
+    try:
+        ffmpeg = resolve_ffmpeg_path(None)
+        ffprobe = resolve_ffprobe_path(None)
+        return store.start_render(
+            session_id,
+            revision_sha256=body.revision_sha256,
+            destination_path=Path(body.destination_path),
+            profile=body.profile,
+            confirm_render=body.confirm_render,
+            allow_incomplete=body.allow_incomplete,
+            ffmpeg=ffmpeg,
+            ffprobe=ffprobe,
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Session not found") from None
+    except (FamilyFilterError, TranscriptBatchError, OSError) as exc:
+        detail = str(exc) if isinstance(exc, FamilyFilterError) else type(exc).__name__
+        raise HTTPException(status_code=400, detail=detail) from None

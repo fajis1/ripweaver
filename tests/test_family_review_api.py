@@ -327,3 +327,103 @@ def test_align_window_writes_new_words_revision(tmp_path, monkeypatch):
     assert all(word["aligned"] for word in detail["words"])
     # Original words file was never overwritten.
     assert len(list((store.revisions_root / session_id).glob("words-v*.json"))) == 1
+
+
+def test_merge_evidence_and_render_approval_guards(tmp_path):
+    store = _make_store(tmp_path)
+    words_path, evidence_path, meta_path, _ = _write_fixtures(tmp_path)
+    fake_source = tmp_path / "src" / "movie.mkv"
+    fake_source.parent.mkdir()
+    fake_source.write_bytes(b"mkv")
+    out_dir = tmp_path / "staging"
+    out_dir.mkdir()
+    out_mkv = out_dir / "movie-family.mkv"
+
+    opened = store.open_local_session(
+        label="Render Movie",
+        words_path=words_path,
+        evidence_path=evidence_path,
+        metadata_path=meta_path,
+        source_path=fake_source,
+        ffprobe=None,
+    )
+    session_id = opened["session_id"]
+
+    # Merge visual evidence while keeping existing findings
+    visual_path = tmp_path / "visual.json"
+    write_record(
+        visual_path,
+        FamilyEvidence(
+            mode="family-filter-evidence",
+            schema_version=1,
+            source_sha256="a" * 64,
+            duration_ms=6000,
+            audio_stream_index=1,
+            completed_categories=("sexual_scene",),
+            findings=(
+                Finding(
+                    finding_id="vis-1",
+                    category="sexual_scene",
+                    start_ms=4200,
+                    end_ms=4800,
+                    uncertain=True,
+                ),
+            ),
+        ),
+    )
+    merged = store.merge_evidence(session_id, evidence_path=visual_path)
+    assert merged["added_findings"] == 1
+    assert merged["session"]["incomplete_categories"] == []
+    digest = merged["session"]["revision_sha256"]
+
+    # Requires explicit confirmation and exact digest
+    with pytest.raises(Exception, match="approval"):
+        store.start_render(
+            session_id,
+            revision_sha256=digest,
+            destination_path=out_mkv,
+            profile="compatible",
+            confirm_render=False,
+            allow_incomplete=False,
+            ffmpeg=Path("ffmpeg"),
+            ffprobe=Path("ffprobe"),
+        )
+    with pytest.raises(Exception, match="digest"):
+        store.start_render(
+            session_id,
+            revision_sha256="0" * 64,
+            destination_path=out_mkv,
+            profile="compatible",
+            confirm_render=True,
+            allow_incomplete=False,
+            ffmpeg=Path("ffmpeg"),
+            ffprobe=Path("ffprobe"),
+        )
+
+    called = []
+
+    def fake_runner(source, dest, rev, **_kwargs):
+        called.append((source, dest, len(rev.evidence.findings)))
+
+    initial = store.start_render(
+        session_id,
+        revision_sha256=digest,
+        destination_path=out_mkv,
+        profile="compatible",
+        confirm_render=True,
+        allow_incomplete=False,
+        ffmpeg=Path("ffmpeg"),
+        ffprobe=Path("ffprobe"),
+        runner=fake_runner,
+    )
+    assert initial["status"] == "running"
+    import time
+
+    for _ in range(40):
+        status = store.get_render_status(session_id)
+        if status["status"] != "running":
+            break
+        time.sleep(0.05)
+    assert status["status"] == "completed"
+    assert status["error"] is None
+    assert len(called) == 1 and called[0][2] == 3
