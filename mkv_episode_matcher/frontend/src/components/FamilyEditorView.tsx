@@ -84,6 +84,14 @@ interface RenderOptions {
   handbrake_available: boolean;
   default_handbrake_profile_id: string;
   recommended_pipeline: 'single_pass_ffmpeg' | 'two_pass_handbrake';
+  jellyfin_movie_available: boolean;
+  jellyfin_tv_available: boolean;
+  jellyfin_movie_folder_name: string | null;
+  jellyfin_tv_folder_name: string | null;
+  default_destination_mode: 'jellyfin' | 'custom';
+  suggested_title: string;
+  suggested_year: string;
+  suggested_edition: string;
   profiles: RenderProfileOption[];
 }
 
@@ -162,6 +170,13 @@ function FamilyEditorView() {
   const [mergePath, setMergePath] = useState('');
   const [showRender, setShowRender] = useState(false);
   const [renderDest, setRenderDest] = useState('');
+  const [destinationMode, setDestinationMode] = useState<'jellyfin' | 'custom'>('jellyfin');
+  const [mediaKind, setMediaKind] = useState<'movie' | 'tv'>('movie');
+  const [libraryTitle, setLibraryTitle] = useState('');
+  const [libraryYear, setLibraryYear] = useState('');
+  const [editionLabel, setEditionLabel] = useState('Family');
+  const [seasonNumber, setSeasonNumber] = useState('1');
+  const [episodeId, setEpisodeId] = useState('S01E01');
   const [renderOptions, setRenderOptions] = useState<RenderOptions | null>(null);
   const [selectedPreset, setSelectedPreset] = useState('__compatible__');
   const [pipelineMode, setPipelineMode] = useState<'single_pass_ffmpeg' | 'two_pass_handbrake'>('single_pass_ffmpeg');
@@ -169,7 +184,12 @@ function FamilyEditorView() {
   const [overrideNlmeans, setOverrideNlmeans] = useState<NlmeansChoice>('none');
   const [overrideNlmeansTune, setOverrideNlmeansTune] = useState<NlmeansTuneChoice>('none');
   const [allowIncomplete, setAllowIncomplete] = useState(false);
-  const [renderState, setRenderState] = useState<{ status: string; error: string | null; stage?: string | null } | null>(null);
+  const [renderState, setRenderState] = useState<{
+    status: string;
+    error: string | null;
+    stage?: string | null;
+    destination_relative?: string | null;
+  } | null>(null);
 
   const [openLabel, setOpenLabel] = useState('');
   const [openWords, setOpenWords] = useState('');
@@ -372,6 +392,10 @@ function FamilyEditorView() {
       if (!res.ok) return;
       const data: RenderOptions = await res.json();
       setRenderOptions(data);
+      setDestinationMode(data.default_destination_mode);
+      setLibraryTitle(data.suggested_title || '');
+      setLibraryYear(data.suggested_year || '');
+      setEditionLabel(data.suggested_edition || 'Family');
       const def = data.profiles.find((p) => p.profile_id === data.default_handbrake_profile_id) ?? data.profiles[0];
       if (def) {
         setSelectedPreset(def.profile_id);
@@ -415,14 +439,31 @@ function FamilyEditorView() {
 
   const handleStartRender = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!detail || !renderDest.trim()) return;
+    if (!detail) return;
+    if (destinationMode === 'custom' && !renderDest.trim()) return;
+    if (destinationMode === 'jellyfin' && !libraryTitle.trim()) return;
     setBusy(true);
     setError(null);
     const isStandalone = selectedPreset === '__compatible__' || selectedPreset === '__lossless__';
+    const destFields =
+      destinationMode === 'jellyfin'
+        ? {
+            destination_mode: 'jellyfin' as const,
+            media_kind: mediaKind,
+            library_title: libraryTitle.trim(),
+            library_year: mediaKind === 'movie' ? libraryYear.trim() || null : null,
+            edition_label: editionLabel.trim() || 'Family',
+            season_number: mediaKind === 'tv' ? Number(seasonNumber) || 1 : null,
+            episode_id: mediaKind === 'tv' ? episodeId.trim().toUpperCase() : null,
+          }
+        : {
+            destination_mode: 'custom' as const,
+            destination_path: renderDest.trim(),
+          };
     const body = isStandalone
       ? {
           revision_sha256: detail.session.revision_sha256,
-          destination_path: renderDest.trim(),
+          ...destFields,
           render_mode: selectedPreset === '__lossless__' ? 'lossless' : 'compatible',
           profile: selectedPreset === '__lossless__' ? 'lossless' : 'compatible',
           confirm_render: true,
@@ -430,7 +471,7 @@ function FamilyEditorView() {
         }
       : {
           revision_sha256: detail.session.revision_sha256,
-          destination_path: renderDest.trim(),
+          ...destFields,
           render_mode: pipelineMode,
           handbrake_profile_id: selectedPreset,
           selective_decomb: overrideDecomb,
@@ -447,7 +488,12 @@ function FamilyEditorView() {
       });
       const payload = await res.json();
       if (!res.ok) throw new Error(typeof payload.detail === 'string' ? payload.detail : 'Render failed to start.');
-      setRenderState({ status: payload.status, error: payload.error ?? null, stage: payload.stage ?? null });
+      setRenderState({
+        status: payload.status,
+        error: payload.error ?? null,
+        stage: payload.stage ?? null,
+        destination_relative: payload.destination_relative ?? null,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Render failed to start.');
     } finally {
@@ -462,7 +508,12 @@ function FamilyEditorView() {
         const res = await fetch(`/family/sessions/${encodeURIComponent(activeId)}/render-status`);
         if (!res.ok) return;
         const payload = await res.json();
-        setRenderState({ status: payload.status, error: payload.error ?? null, stage: payload.stage ?? null });
+        setRenderState({
+          status: payload.status,
+          error: payload.error ?? null,
+          stage: payload.stage ?? null,
+          destination_relative: payload.destination_relative ?? null,
+        });
       } catch {
         // Retry on next tick
       }
@@ -1064,16 +1115,110 @@ function FamilyEditorView() {
               <span>Video: <strong className="text-white">{detail.session.skip_count > 0 ? (selectedPreset === '__lossless__' ? 'FFV1 lossless re-encode' : 'H.264 compatible re-encode') : 'Stream copy (no video re-encode)'}</strong></span>
             )}
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-2">
-            <input
-              className="input text-xs md:col-span-2"
-              placeholder="New output MKV path in a separate staging folder (e.g. G:\...\Family\Movie - Family.mkv)"
-              value={renderDest}
-              onChange={(e) => setRenderDest(e.target.value)}
-              required
-            />
+          <div className="flex flex-col gap-2 p-2.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-tertiary)]/30">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[var(--text-muted)] font-medium">Destination:</span>
+              <button
+                type="button"
+                disabled={!(renderOptions?.jellyfin_movie_available || renderOptions?.jellyfin_tv_available)}
+                onClick={() => setDestinationMode('jellyfin')}
+                className={`px-2.5 py-1 rounded border font-medium transition disabled:opacity-40 ${
+                  destinationMode === 'jellyfin'
+                    ? 'bg-emerald-500/25 border-emerald-400/60 text-emerald-200'
+                    : 'bg-[var(--bg-secondary)] border-[var(--border-color)] text-[var(--text-muted)] hover:text-white'
+                }`}
+              >
+                Move to Jellyfin (Default)
+              </button>
+              <button
+                type="button"
+                onClick={() => setDestinationMode('custom')}
+                className={`px-2.5 py-1 rounded border font-medium transition ${
+                  destinationMode === 'custom'
+                    ? 'bg-sky-500/25 border-sky-400/60 text-sky-200'
+                    : 'bg-[var(--bg-secondary)] border-[var(--border-color)] text-[var(--text-muted)] hover:text-white'
+                }`}
+              >
+                Custom Staging Path
+              </button>
+            </div>
+            {destinationMode === 'jellyfin' ? (
+              <>
+                <div className="grid grid-cols-1 md:grid-cols-6 gap-2">
+                  <select
+                    className="input text-xs"
+                    value={mediaKind}
+                    onChange={(e) => setMediaKind(e.target.value as 'movie' | 'tv')}
+                  >
+                    <option value="movie" disabled={renderOptions ? !renderOptions.jellyfin_movie_available : false}>Movie</option>
+                    <option value="tv" disabled={renderOptions ? !renderOptions.jellyfin_tv_available : false}>TV Show</option>
+                  </select>
+                  <input
+                    className="input text-xs md:col-span-2"
+                    placeholder={mediaKind === 'movie' ? 'Movie title' : 'Series title'}
+                    value={libraryTitle}
+                    onChange={(e) => setLibraryTitle(e.target.value)}
+                    required
+                  />
+                  {mediaKind === 'movie' ? (
+                    <input
+                      className="input text-xs"
+                      placeholder="Year (2007)"
+                      value={libraryYear}
+                      onChange={(e) => setLibraryYear(e.target.value)}
+                    />
+                  ) : (
+                    <>
+                      <input
+                        className="input text-xs"
+                        type="number"
+                        min={1}
+                        max={99}
+                        placeholder="Season"
+                        value={seasonNumber}
+                        onChange={(e) => setSeasonNumber(e.target.value)}
+                        required
+                      />
+                      <input
+                        className="input text-xs font-mono"
+                        placeholder="S01E01"
+                        value={episodeId}
+                        onChange={(e) => setEpisodeId(e.target.value)}
+                        required
+                      />
+                    </>
+                  )}
+                  <input
+                    className={`input text-xs ${mediaKind === 'movie' ? 'md:col-span-2' : ''}`}
+                    placeholder="Edition (Family 1080p)"
+                    value={editionLabel}
+                    onChange={(e) => setEditionLabel(e.target.value)}
+                  />
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)]">
+                  Will render &amp; verify in staging, then move to:{' '}
+                  <span className="font-mono text-emerald-200">
+                    {mediaKind === 'movie'
+                      ? `${renderOptions?.jellyfin_movie_folder_name ?? 'Movies'}/${libraryTitle.trim() || 'Title'}${libraryYear.trim() ? ` (${libraryYear.trim()})` : ''}/${libraryTitle.trim() || 'Title'}${libraryYear.trim() ? ` (${libraryYear.trim()})` : ''} - ${editionLabel.trim() || 'Family'}.mkv`
+                      : `${renderOptions?.jellyfin_tv_folder_name ?? 'TV Shows'}/${libraryTitle.trim() || 'Series'}/Season ${String(Number(seasonNumber) || 1).padStart(2, '0')}/${libraryTitle.trim() || 'Series'} - ${episodeId.trim().toUpperCase() || 'S01E01'} - ${editionLabel.trim() || 'Family'}.mkv`}
+                  </span>{' '}
+                  (never overwrites existing files; original stays untouched)
+                </div>
+              </>
+            ) : (
+              <input
+                className="input text-xs"
+                placeholder="New output MKV path in a separate staging folder (e.g. G:\...\Family\Movie - Family.mkv)"
+                value={renderDest}
+                onChange={(e) => setRenderDest(e.target.value)}
+                required
+              />
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[var(--text-muted)] font-medium">Encoding Preset:</span>
             <select
-              className="input text-xs md:col-span-2"
+              className="input text-xs flex-1 min-w-[260px]"
               value={selectedPreset}
               onChange={(e) => handleSelectPreset(e.target.value)}
             >
@@ -1195,7 +1340,10 @@ function FamilyEditorView() {
                   : 'bg-sky-500/15 border-sky-500/40 text-sky-200'
             }`}>
               {renderState.status === 'running' && (renderState.stage || 'Rendering and verifying Family MKV in staging… (original MKV stays untouched)')}
-              {renderState.status === 'completed' && 'Family MKV passed stream and full-decode verification in staging!'}
+              {renderState.status === 'completed' &&
+                (renderState.destination_relative
+                  ? `Family MKV verified and moved to Jellyfin: ${renderState.destination_relative}`
+                  : 'Family MKV passed stream and full-decode verification in staging!')}
               {renderState.status === 'failed' && `Render stopped: ${renderState.error ?? 'Unknown error'}`}
             </div>
           )}
@@ -1212,7 +1360,7 @@ function FamilyEditorView() {
                 (!isStandalone && nlmeansActive && pipelineMode === 'single_pass_ffmpeg')
               }
             >
-              Approve &amp; Start Family Render
+              {destinationMode === 'jellyfin' ? 'Approve & Render to Jellyfin' : 'Approve & Start Family Render'}
             </button>
           </div>
         </form>

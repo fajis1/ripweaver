@@ -1126,3 +1126,158 @@ def test_render_options_resolution_defaults_and_nlmeans_guard(tmp_path):
                 nlmeans_tune="film",
             ),
         )
+
+
+def test_family_render_moves_verified_output_to_jellyfin(tmp_path):
+    import time
+    from types import SimpleNamespace
+
+    from mkv_episode_matcher.backend import family_review_store as frs
+    from mkv_episode_matcher.backend.family_review_store import (
+        _resolve_jellyfin_destination,
+    )
+    from mkv_episode_matcher.media.handbrake import HandBrakeProfile
+    from mkv_episode_matcher.media.handbrake_profiles import (
+        HandBrakeProfileStore,
+        StoredHandBrakeProfile,
+    )
+
+    store = _make_store(tmp_path)
+    words_path, evidence_path, meta_path, _ = _write_fixtures(tmp_path)
+    src_dir = tmp_path / "staging" / "title-004"
+    src_dir.mkdir(parents=True)
+    fake_source = src_dir / "movie.mkv"
+    fake_source.write_bytes(b"original-movie-bytes")
+    movie_root = tmp_path / "Movies"
+    movie_root.mkdir()
+    tv_root = tmp_path / "TV Shows"
+    tv_root.mkdir()
+
+    opened = store.open_local_session(
+        label="Transformers 2007 Pilot",
+        words_path=words_path,
+        evidence_path=evidence_path,
+        metadata_path=meta_path,
+        source_path=fake_source,
+        ffprobe=None,
+    )
+    session_id = opened["session_id"]
+    cfg = SimpleNamespace(
+        default_handbrake_profile="balanced-custom",
+        default_handbrake_profile_480p=None,
+        default_handbrake_profile_720p=None,
+        default_handbrake_profile_1080p=None,
+        default_handbrake_profile_2160p=None,
+        jellyfin_movie_root=movie_root,
+        jellyfin_tv_root=tv_root,
+    )
+
+    class FakeProfiles(HandBrakeProfileStore):
+        def __init__(self):
+            pass
+
+        def list(self):
+            return (
+                StoredHandBrakeProfile(
+                    "balanced-custom",
+                    "AMD VCN Balanced Custom",
+                    False,
+                    HandBrakeProfile(encoder="vce_h265", encoder_preset="quality"),
+                ),
+            )
+
+    orig_probe = frs._probe
+    try:
+        frs._probe = lambda _exe, _p: {
+            "streams": [
+                {"codec_type": "video", "height": 1080, "field_order": "progressive"}
+            ]
+        }
+        opts = store.get_render_options(
+            session_id,
+            ffprobe=Path("ffprobe"),
+            config=cfg,
+            profile_store=FakeProfiles(),
+            handbrake_available=True,
+        )
+    finally:
+        frs._probe = orig_probe
+
+    assert opts["default_destination_mode"] == "jellyfin"
+    assert opts["jellyfin_movie_available"] is True
+    assert opts["jellyfin_movie_folder_name"] == "Movies"
+    assert opts["suggested_title"] == "Transformers"
+    assert opts["suggested_year"] == "2007"
+    assert opts["suggested_edition"] == "Family 1080p"
+    assert str(tmp_path) not in json.dumps(opts)
+
+    jf_target, jf_root, dest_rel = _resolve_jellyfin_destination(
+        config=cfg,
+        media_kind="movie",
+        title=opts["suggested_title"],
+        year=opts["suggested_year"],
+        edition=opts["suggested_edition"],
+    )
+    assert (
+        dest_rel == "Movies/Transformers (2007)/Transformers (2007) - Family 1080p.mkv"
+    )
+
+    digest = store.get_session_detail(session_id)["session"]["revision_sha256"]
+    staged_paths: list[Path] = []
+
+    def fake_runner(_source, dest, _rev, **_kwargs):
+        assert dest.parent != fake_source.parent
+        assert jf_root not in dest.parents
+        staged_paths.append(dest)
+        dest.write_bytes(b"verified-family-mkv")
+
+    store.start_render(
+        session_id,
+        revision_sha256=digest,
+        profile="compatible",
+        confirm_render=True,
+        allow_incomplete=True,
+        ffmpeg=Path("ffmpeg"),
+        ffprobe=Path("ffprobe"),
+        runner=fake_runner,
+        jellyfin_destination=jf_target,
+        jellyfin_root=jf_root,
+        destination_relative=dest_rel,
+    )
+    for _ in range(40):
+        status = store.get_render_status(session_id)
+        if status["status"] != "running":
+            break
+        time.sleep(0.05)
+
+    assert status["status"] == "completed"
+    assert status["destination_relative"] == dest_rel
+    assert jf_target.read_bytes() == b"verified-family-mkv"
+    assert fake_source.read_bytes() == b"original-movie-bytes"
+    assert len(staged_paths) == 1 and not staged_paths[0].parent.exists()
+
+    # Refuses to overwrite an existing edition in Jellyfin
+    with pytest.raises(Exception, match="already exists"):
+        _resolve_jellyfin_destination(
+            config=cfg,
+            media_kind="movie",
+            title="Transformers",
+            year="2007",
+            edition="Family 1080p",
+        )
+
+    # TV show destination resolves under Season XX
+    tv_target, _tv_root, tv_rel = _resolve_jellyfin_destination(
+        config=cfg,
+        media_kind="tv",
+        title="Sample Series",
+        year=None,
+        edition="Family 480p",
+        season=2,
+        episode_id="s02e03",
+    )
+    assert (
+        tv_rel
+        == "TV Shows/Sample Series/Season 02/Sample Series - S02E03 - Family 480p.mkv"
+    )
+    assert tv_target.parent == tv_root / "Sample Series" / "Season 02"

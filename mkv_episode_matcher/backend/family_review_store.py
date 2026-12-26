@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
 import subprocess
 import threading
 from array import array
@@ -46,6 +47,10 @@ from mkv_episode_matcher.media.handbrake import (
     HandBrakeProfile,
     _quality_for_profile,
     _quality_for_source_height,
+)
+from mkv_episode_matcher.media.organizer import (
+    OrganizationPlanError,
+    sanitize_media_component,
 )
 
 MAX_PREVIEW_MS = 45_000
@@ -113,6 +118,112 @@ def _probe_video_shape(ffprobe: Path | None, source_raw: str | None) -> tuple:
         return int(video["height"]), video.get("field_order")
     except (FamilyFilterError, KeyError, StopIteration, TypeError, ValueError):
         return None, None
+
+
+_YEAR_TOKEN = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
+_EPISODE_CODE = re.compile(r"^S\d{2}E\d{2,3}$")
+
+
+def _suggest_jellyfin_fields(label: str, resolution_tier: str) -> tuple[str, str, str]:
+    cleaned = re.sub(r"\s*\(copy\)\s*$", "", label.strip(), flags=re.IGNORECASE)
+    cleaned = re.sub(r"\bpilot\b", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\(\s*\)", "", cleaned)
+    year = ""
+    year_match = _YEAR_TOKEN.search(cleaned)
+    if year_match:
+        year = year_match.group(1)
+        cleaned = (
+            cleaned[: year_match.start()] + " " + cleaned[year_match.end() :]
+        ).strip()
+        cleaned = re.sub(r"\(\s*\)", "", cleaned)
+    title = re.sub(r"\s+", " ", cleaned).strip(" -_") or label.strip()
+    edition = f"Family {resolution_tier}" if resolution_tier != "general" else "Family"
+    return title, year, edition
+
+
+def _resolve_jellyfin_destination(
+    *,
+    config,
+    media_kind: Literal["movie", "tv"],
+    title: str,
+    year: str | None,
+    edition: str | None,
+    season: int | None = None,
+    episode_id: str | None = None,
+) -> tuple[Path, Path, str]:
+    root = config.jellyfin_tv_root if media_kind == "tv" else config.jellyfin_movie_root
+    if root is None or not Path(root).is_dir():
+        raise FamilyFilterError(
+            f"Configured Jellyfin {media_kind} library folder is unavailable"
+        )
+    try:
+        clean_title = sanitize_media_component(title)
+        clean_edition = sanitize_media_component((edition or "").strip() or "Family")
+    except OrganizationPlanError as exc:
+        raise FamilyFilterError(str(exc)) from None
+    if media_kind == "movie":
+        clean_year = (year or "").strip()
+        if clean_year and not re.fullmatch(r"(?:19|20)\d{2}", clean_year):
+            raise FamilyFilterError("Year must be a 4-digit value (for example 2007)")
+        folder = f"{clean_title} ({clean_year})" if clean_year else clean_title
+        rel_parts = (folder, f"{folder} - {clean_edition}.mkv")
+    else:
+        if season is None or not 1 <= season <= 99:
+            raise FamilyFilterError("Season number must be between 1 and 99")
+        ep_upper = (episode_id or "").strip().upper()
+        if not _EPISODE_CODE.fullmatch(ep_upper):
+            raise FamilyFilterError("Episode ID must look like S01E01")
+        rel_parts = (
+            clean_title,
+            f"Season {season:02d}",
+            f"{clean_title} - {ep_upper} - {clean_edition}.mkv",
+        )
+    root_resolved = Path(root).resolve(strict=True)
+    target = (root_resolved / Path(*rel_parts)).resolve()
+    try:
+        target.relative_to(root_resolved)
+    except ValueError as exc:
+        raise FamilyFilterError("Jellyfin destination escapes library root") from exc
+    if target.exists() or target.is_symlink():
+        raise FamilyFilterError(
+            "That Family edition already exists in Jellyfin; change the edition label or use a custom staging path"
+        )
+    return target, root_resolved, f"{root_resolved.name}/" + "/".join(rel_parts)
+
+
+def _pick_render_staging_dir(entry: dict, source: Path, jellyfin_root: Path) -> Path:
+    parent_up = source.parent.parent
+    same_drive = parent_up.drive.casefold() == jellyfin_root.drive.casefold()
+    outside_jf = jellyfin_root not in (parent_up, *parent_up.parents)
+    if parent_up.is_dir() and same_drive and outside_jf:
+        return parent_up / ".family-render-staging" / f"job-{uuid4().hex[:10]}"
+    return Path(entry["revisions_dir"]) / f"render-staging-{uuid4().hex[:10]}"
+
+
+def _move_verified_to_jellyfin(staged: Path, final_target: Path) -> None:
+    if final_target.exists() or final_target.is_symlink():
+        raise FamilyFilterError(
+            "Destination already exists in Jellyfin; verified render kept in staging"
+        )
+    final_target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        staged.replace(final_target)
+    except OSError:
+        partial = final_target.with_suffix(".partial.mkv")
+        if partial.exists() or partial.is_symlink():
+            raise FamilyFilterError(
+                "A partial file already exists in Jellyfin; verified render kept in staging"
+            ) from None
+        expected_size = staged.stat().st_size
+        shutil.copy2(staged, partial)
+        if partial.stat().st_size != expected_size:
+            partial.unlink(missing_ok=True)
+            raise FamilyFilterError(
+                "Copy size mismatch moving to Jellyfin; verified render kept in staging"
+            ) from None
+        partial.replace(final_target)
+        staged.unlink()
+    shutil.rmtree(staged.parent, ignore_errors=True)
 
 
 def _load_metadata_map(path: Path | None) -> dict[str, dict]:
@@ -1834,6 +1945,13 @@ class FamilyReviewStore:
             field_order not in (None, "progressive", "unknown")
         )
         needs_hb = interlaced or default_profile.nlmeans_preset is not None
+        movie_root = getattr(config, "jellyfin_movie_root", None)
+        tv_root = getattr(config, "jellyfin_tv_root", None)
+        movie_ok = bool(movie_root and Path(movie_root).is_dir())
+        tv_ok = bool(tv_root and Path(tv_root).is_dir())
+        sug_title, sug_year, sug_edition = _suggest_jellyfin_fields(
+            entry["label"], tier
+        )
         return {
             "source_height": height,
             "source_resolution_tier": tier,
@@ -1846,6 +1964,14 @@ class FamilyReviewStore:
                 if needs_hb and handbrake_available
                 else "single_pass_ffmpeg"
             ),
+            "jellyfin_movie_available": movie_ok,
+            "jellyfin_tv_available": tv_ok,
+            "jellyfin_movie_folder_name": Path(movie_root).name if movie_ok else None,
+            "jellyfin_tv_folder_name": Path(tv_root).name if tv_ok else None,
+            "default_destination_mode": "jellyfin" if movie_ok else "custom",
+            "suggested_title": sug_title,
+            "suggested_year": sug_year,
+            "suggested_edition": sug_edition,
             "profiles": [
                 {
                     "profile_id": item.profile_id,
@@ -1874,6 +2000,7 @@ class FamilyReviewStore:
                     "revision_sha256": None,
                     "profile": None,
                     "stage": None,
+                    "destination_relative": None,
                     "started_at": None,
                     "finished_at": None,
                     "error": None,
@@ -1904,12 +2031,91 @@ class FamilyReviewStore:
             profile = render_mode
         return use_profile, profile
 
+    @staticmethod
+    def _resolve_render_targets(
+        entry: dict,
+        source: Path,
+        destination_path: Path | None,
+        jellyfin_destination: Path | None,
+        jellyfin_root: Path | None,
+    ) -> tuple[Path, Path | None, Path | None]:
+        if jellyfin_destination is not None:
+            if jellyfin_destination.exists() or jellyfin_destination.is_symlink():
+                raise FamilyFilterError(
+                    "That Family edition already exists in Jellyfin; change the edition label or use a custom staging path"
+                )
+            jf_root = (
+                jellyfin_root.resolve(strict=True)
+                if jellyfin_root is not None
+                else jellyfin_destination.parent.parent.resolve()
+            )
+            staging_dir = _pick_render_staging_dir(entry, source, jf_root)
+            return (
+                staging_dir / jellyfin_destination.name,
+                staging_dir,
+                jellyfin_destination,
+            )
+        if destination_path is None:
+            raise FamilyFilterError("Enter a destination MKV path")
+        return _validate_render_target(destination_path, source), None, None
+
+    @staticmethod
+    def _execute_render_worker(
+        *,
+        source: Path,
+        target: Path,
+        staging_dir: Path | None,
+        final_jf: Path | None,
+        revision: FamilyRevision,
+        ffmpeg: Path,
+        ffprobe: Path,
+        use_profile: bool,
+        profile: Literal["compatible", "lossless"],
+        render_mode: RenderPipelineMode | None,
+        handbrake_profile: HandBrakeProfile | None,
+        handbrake_executable: Path | None,
+        allow_incomplete: bool,
+        progress,
+        runner,
+        profile_runner,
+    ) -> None:
+        if staging_dir is not None:
+            staging_dir.mkdir(parents=True, exist_ok=False)
+        if use_profile:
+            profile_runner(
+                source,
+                target,
+                revision,
+                ffmpeg=ffmpeg,
+                ffprobe=ffprobe,
+                handbrake_profile=handbrake_profile,
+                pipeline_mode=render_mode,
+                handbrake_executable=handbrake_executable,
+                confirm_render=True,
+                allow_incomplete=allow_incomplete,
+                progress_callback=progress,
+            )
+        else:
+            runner(
+                source,
+                target,
+                revision,
+                ffmpeg=ffmpeg,
+                ffprobe=ffprobe,
+                profile=profile,
+                confirm_render=True,
+                allow_incomplete=allow_incomplete,
+            )
+        if final_jf is not None:
+            progress("Moving verified Family MKV to Jellyfin…")
+            _move_verified_to_jellyfin(target, final_jf)
+
     def start_render(
         self,
         session_id: str,
         *,
         revision_sha256: str,
-        destination_path: Path,
+        destination_path: Path | None = None,
         profile: Literal["compatible", "lossless"],
         confirm_render: bool,
         allow_incomplete: bool,
@@ -1920,6 +2126,9 @@ class FamilyReviewStore:
         handbrake_profile: HandBrakeProfile | None = None,
         handbrake_executable: Path | None = None,
         profile_runner=render_family_with_profile,
+        jellyfin_destination: Path | None = None,
+        jellyfin_root: Path | None = None,
+        destination_relative: str | None = None,
     ) -> dict:
         use_profile, profile = self._validate_render_mode(
             confirm_render, profile, render_mode, handbrake_profile
@@ -1938,7 +2147,9 @@ class FamilyReviewStore:
             raise FamilyFilterError(
                 "Incomplete analysis: " + ", ".join(revision.incomplete_categories)
             )
-        target = _validate_render_target(destination_path, source)
+        target, staging_dir, final_jf = self._resolve_render_targets(
+            entry, source, destination_path, jellyfin_destination, jellyfin_root
+        )
         with _RENDER_LOCK:
             current = _RENDER_JOBS.get(session_id)
             if current and current.get("status") == "running":
@@ -1948,6 +2159,7 @@ class FamilyReviewStore:
                 "revision_sha256": digest,
                 "profile": render_mode if use_profile else profile,
                 "stage": None,
+                "destination_relative": destination_relative,
                 "started_at": _utc_now(),
                 "finished_at": None,
                 "error": None,
@@ -1963,31 +2175,24 @@ class FamilyReviewStore:
             error_msg: str | None = None
             final_status = "completed"
             try:
-                if use_profile:
-                    profile_runner(
-                        source,
-                        target,
-                        revision,
-                        ffmpeg=ffmpeg,
-                        ffprobe=ffprobe,
-                        handbrake_profile=handbrake_profile,
-                        pipeline_mode=render_mode,
-                        handbrake_executable=handbrake_executable,
-                        confirm_render=True,
-                        allow_incomplete=allow_incomplete,
-                        progress_callback=_progress,
-                    )
-                else:
-                    runner(
-                        source,
-                        target,
-                        revision,
-                        ffmpeg=ffmpeg,
-                        ffprobe=ffprobe,
-                        profile=profile,
-                        confirm_render=True,
-                        allow_incomplete=allow_incomplete,
-                    )
+                self._execute_render_worker(
+                    source=source,
+                    target=target,
+                    staging_dir=staging_dir,
+                    final_jf=final_jf,
+                    revision=revision,
+                    ffmpeg=ffmpeg,
+                    ffprobe=ffprobe,
+                    use_profile=use_profile,
+                    profile=profile,
+                    render_mode=render_mode,
+                    handbrake_profile=handbrake_profile,
+                    handbrake_executable=handbrake_executable,
+                    allow_incomplete=allow_incomplete,
+                    progress=_progress,
+                    runner=runner,
+                    profile_runner=profile_runner,
+                )
             except Exception as exc:
                 final_status = "failed"
                 error_msg = (

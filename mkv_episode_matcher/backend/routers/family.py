@@ -12,7 +12,10 @@ from pydantic import BaseModel, Field, ValidationError
 
 from mkv_episode_matcher.backend.control_access import require_local_control
 from mkv_episode_matcher.backend.dependencies import get_handbrake_profile_store
-from mkv_episode_matcher.backend.family_review_store import FamilyReviewStore
+from mkv_episode_matcher.backend.family_review_store import (
+    FamilyReviewStore,
+    _resolve_jellyfin_destination,
+)
 from mkv_episode_matcher.core.config_manager import get_config_manager
 from mkv_episode_matcher.media.family_filter import Category, FamilyFilterError
 from mkv_episode_matcher.media.ffprobe_runner import resolve_ffprobe_path
@@ -264,7 +267,14 @@ class MergeEvidenceRequest(BaseModel):
 
 class RenderRequest(BaseModel):
     revision_sha256: str = Field(min_length=64, max_length=64)
-    destination_path: str = Field(min_length=1, max_length=1024)
+    destination_path: str | None = Field(default=None, max_length=1024)
+    destination_mode: Literal["jellyfin", "custom"] = "custom"
+    media_kind: Literal["movie", "tv"] = "movie"
+    library_title: str | None = Field(default=None, max_length=160)
+    library_year: str | None = Field(default=None, max_length=8)
+    edition_label: str | None = Field(default=None, max_length=80)
+    season_number: int | None = Field(default=None, ge=1, le=99)
+    episode_id: str | None = Field(default=None, max_length=16)
     profile: Literal["compatible", "lossless"] = "compatible"
     confirm_render: bool = False
     allow_incomplete: bool = False
@@ -379,11 +389,11 @@ def start_render(session_id: str, body: RenderRequest, store: StoreDep) -> dict:
     try:
         ffmpeg = resolve_ffmpeg_path(None)
         ffprobe = resolve_ffprobe_path(None)
+        cfg = get_config_manager().load()
         hb_profile: HandBrakeProfile | None = None
         hb_exec: Path | None = None
         profile_arg = body.profile
         if body.render_mode in ("single_pass_ffmpeg", "two_pass_handbrake"):
-            cfg = get_config_manager().load()
             hb_profile = _resolve_render_profile(
                 body, cfg, get_handbrake_profile_store()
             )
@@ -394,10 +404,30 @@ def start_render(session_id: str, body: RenderRequest, store: StoreDep) -> dict:
                     raise FamilyFilterError(str(exc)) from None
         elif body.render_mode in ("compatible", "lossless"):
             profile_arg = body.render_mode
+        jf_target: Path | None = None
+        jf_root: Path | None = None
+        dest_rel: str | None = None
+        custom_dest: Path | None = None
+        if body.destination_mode == "jellyfin":
+            if not body.library_title or not body.library_title.strip():
+                raise FamilyFilterError("Enter a title for the Jellyfin destination")
+            jf_target, jf_root, dest_rel = _resolve_jellyfin_destination(
+                config=cfg,
+                media_kind=body.media_kind,
+                title=body.library_title,
+                year=body.library_year,
+                edition=body.edition_label,
+                season=body.season_number,
+                episode_id=body.episode_id,
+            )
+        else:
+            if not body.destination_path or not body.destination_path.strip():
+                raise FamilyFilterError("Enter a destination MKV path")
+            custom_dest = Path(body.destination_path)
         return store.start_render(
             session_id,
             revision_sha256=body.revision_sha256,
-            destination_path=Path(body.destination_path),
+            destination_path=custom_dest,
             profile=profile_arg,
             confirm_render=body.confirm_render,
             allow_incomplete=body.allow_incomplete,
@@ -406,6 +436,9 @@ def start_render(session_id: str, body: RenderRequest, store: StoreDep) -> dict:
             render_mode=body.render_mode,
             handbrake_profile=hb_profile,
             handbrake_executable=hb_exec,
+            jellyfin_destination=jf_target,
+            jellyfin_root=jf_root,
+            destination_relative=dest_rel,
         )
     except KeyError:
         raise HTTPException(status_code=404, detail="Session not found") from None
