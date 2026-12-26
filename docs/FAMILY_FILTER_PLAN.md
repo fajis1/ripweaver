@@ -5,22 +5,36 @@ experiment. The first release should work with an ordinary Jellyfin library.
 Use an existing plugin for optional playback filtering. Keep the decisions in
 RipWeaver so that changing players or restoring a scene never requires a new rip.
 
-## Implemented first pass
+## Implemented status
 
-`mkv-match family-filter` plans from saved detector findings, shows the
-effective edit ranges, saves immutable revisions and renders one explicitly
-authorized staging MKV. No timestamps need to be entered when the detector
-has already supplied findings. Settings and the drive card can schedule the
-built-in local analyzer after a completed movie rip. Its optional timing and
-vision models are installed separately. Dashboard edit review, automatic
-rendering and Jellyfin placement are pending.
+`mkv-match family-filter` and the integrated **Family Review** Web UI
+(`/family/*` loopback-only routes) plan from saved detector findings, auto-discover
+and sync local scans with path-free summaries, display **`VIDEO`** vs. **`AUDIO`**
+badges/filters, automatically swallow completely encompassed flags when expanding
+a cut/mute, provide Before/After FFmpeg clip previews with a draggable 3-lane
+timeline and on-demand ±1m Nyra tightening, and store immutable revisions with
+an explicit undo history stack. No manual timestamps are required when the
+detector has supplied findings. Settings and the drive card can schedule the
+built-in local analyzer after a completed movie rip; its optional timing and
+vision models are installed separately.
 
-Start with [the CLI workflow](FAMILY_FILTER_CLI.md). A render with only mutes
-copies the original video stream. Exact scene cuts default to FFV1 lossless
-encoding for supported progressive SDR sources. FFV1 can take more disk space
-and can require Jellyfin transcoding. An explicit H.264 compatibility profile
-uses lossy encoding. Edited audio is decoded, changed and encoded to FLAC.
-The original MKV remains the fidelity reference.
+Start with [the CLI workflow](FAMILY_FILTER_CLI.md). Rendering supports:
+- **RipWeaver HandBrake profiles** (auto-selected by source resolution tier):
+  **1-Pass Direct FFmpeg** for progressive Blu-ray/4K using the profile's
+  encoder (`hevc_amf`/`h264_amf`, `nvenc`, `qsv`, `x265`/`x264`/`svt_av1`) and
+  AAC audio layout with no large temp file, and **2-Pass lossless FFV1 →
+  HandBrakeCLI** auto-selected for DVDs, interlaced sources, or NLMeans grain
+  cleanup (with per-render Decomb/NLMeans overrides).
+- **Standalone FFmpeg fallbacks:** `Compatible H.264 + FLAC` and
+  `Lossless FFV1 + FLAC` (mutes only still stream-copy video untouched).
+- **Default staging-first Move to Jellyfin placement:** always renders and
+  verifies inside a unique temporary staging folder outside both the source and
+  library roots, then moves atomically into Jellyfin (Movie or TV Show layout),
+  refusing overwrites and leaving the original MKV untouched. A `Custom Staging
+  Path` toggle remains available.
+
+Unattended post-rip 2-pass visual/Bonsai orchestration and optional AngelFin or
+EDL playback trials remain future steps.
 
 ## What the owner sees
 
@@ -82,20 +96,21 @@ hold that job for a policy check and display the affected span.
   neighboring words. The
   standalone full-track command saves validated chunks for resume.
 - Match explicit vocabulary locally against the saved timed words. For
-  euphemisms and ambiguous exchanges, the proposed text-only pass gives
-  Qwen 8B adjacent utterances with stable IDs and uses the saved word times
-  to map results to the original timeline. Reliable explicit terms can be
-  muted. Plausible ambiguous exchanges default to a reversible skip with
-  bounds taken from the timed dialogue. Treat missing or invalid batches as
-  incomplete. See the [pilot status](PROJECT_STATUS.md#2026-12-25---transformers-2007-family-pilot-handoff)
+  euphemisms and ambiguous exchanges, Pass 1 sends adjacent utterances with
+  stable IDs to Qwen 8B for broad candidate triage, and Pass 2 adjudicates
+  candidate spans down to word-level edits via the guarded Ternary Bonsai 2.5
+  27B endpoint on CT 101 (`:11437`, OpenAI-compatible JSON schema). Results map
+  back to original movie times via saved word timings. Reliable explicit terms
+  can be muted; plausible ambiguous exchanges default to a reversible skip.
+  Treat missing or invalid batches as incomplete. See the
+  [pilot status](PROJECT_STATUS.md#2026-12-26---family-review-ui-two-stage-analysis-and-handbrakejellyfin-export)
   and [Proxmox handoff](PVE_FAMILY_ANALYZER_HANDOFF.md#current-windows-pilot).
 - Run a separate visual pass across the entire movie, including silent stretches.
-  Use a local frame classifier and a short sequence classifier for context.
-  Combine regular sampling with shot-change frames and short-shot coverage.
-  Increase sampling around positives, uncertain spans and dialogue cues, then
-  refine both edges against nearby frames. Track sampling gaps and failures.
-  Check brief flashes and silent scenes in the pilot. Sparse samples alone
-  can miss short events. No cloud upload or community submission by default.
+  The pilot validated a 2-pass coarse-to-fine Qwen 8B scan: Pass 1 screens the
+  movie sparsely (e.g., 1 frame / 5 s, 320 px), and Pass 2 re-scans flagged
+  regions densely (1 fps, 480 px, ±15 s padding) for tighter bounds. Track
+  sampling gaps and failures. Sparse samples alone can miss brief events. No
+  cloud upload or community submission by default.
 
 ## Reversible edits and RipWeaver integration
 

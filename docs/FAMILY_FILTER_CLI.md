@@ -201,3 +201,39 @@ The command checks the output streams and duration and runs a full decode before
 promotion. Check the targeted speech and scene boundaries on the intended player
 before library placement. Use a separate Family library to control who has
 access to the original edition.
+
+## Family Review Web UI
+
+Open **Family Review** in the RipWeaver sidebar to inspect and refine saved
+scans without typing file paths. All `/family/*` routes require loopback
+same-origin access, and discovery/render-option responses omit absolute paths.
+
+- **Automatic scan discovery:** Click **Open Scans…** (or pick a card on the
+  empty screen). RipWeaver discovers saved word timelines, dialogue/visual
+  evidence files, tier metadata, and linked MKVs automatically while skipping
+  test/scratch folders. Use **Sync Latest Scans** when new analysis arrives to
+  merge new categories and upgraded Nyra timings while keeping existing
+  `Keep` / `Mute` / `Skip` decisions; **Open Fresh Copy** starts a clean v1
+  session; **Advanced: Manual paths…** preserves manual entry for custom fixes.
+- **Timeline review & editing:** Zoom/pan the 3-lane timeline (time ruler,
+  clickable word chips, audio waveform), drag cyan trim/move handles, and
+  compare **Original (Before)** vs. **Edited (After)** playback. Filter and
+  spot edits quickly with **`VIDEO`** / **`AUDIO`** badges, filter pills, and
+  top-edge timeline markers. Inline **`Keep` / `Mute` / `Skip`** buttons update
+  individual rows; **Tighten ±1m (Nyra)** refines a selected window on demand.
+- **Automatic swallowing & Undo:** Expanding a selection and applying **Skip**
+  absorbs completely encompassed `skip`, `mute`, and kept flags into one edit;
+  **Mute** absorbs encompassed `mute` and kept flags while preserving `skip`
+  flags. Disabled categories and partial overlaps are untouched. Every edit
+  writes an immutable revision with an explicit undo history stack.
+- **Approve & Render:** Auto-selects your RipWeaver HandBrake profile by source
+  resolution tier (supporting AMD `hevc_amf`/`h264_amf`, NVIDIA `nvenc`, Intel
+  `qsv`, and CPU `x265`/`x264`/`svt_av1`). Choose **1-Pass Direct** for
+  progressive Blu-ray/4K (no large temp file) or **2-Pass via HandBrakeCLI**
+  (auto-selected for DVDs, interlaced sources, or when NLMeans denoising is
+  enabled, with optional Decomb and NLMeans overrides). Standalone H.264 and
+  FFV1 options remain available. **Move to Jellyfin** is the default
+  destination (Movie and TV Show layouts): RipWeaver renders and verifies in a
+  temporary staging folder first, moves atomically into Jellyfin, refuses
+  overwrites, leaves the original MKV untouched, and keeps **Custom Staging
+  Path** available.

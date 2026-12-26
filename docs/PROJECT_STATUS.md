@@ -1,5 +1,60 @@
 # Project Status
 
+## 2026-12-26 - Family Review UI, two-stage analysis, and HandBrake/Jellyfin export
+
+- **Timing reliability and two-stage alignment:** Fixed the chunk-68
+  `crisperwhisper` `continuation` `max_target_positions` decoder overflow with
+  an automatic `chunked_lcs` fallback in `family_timing_worker.py`. Added
+  path-free and dialogue-free `.stage` / `.error.json` sidecar diagnostics,
+  lazy CrisperWhisper/Nyra loading, absolute child worker paths, and targeted
+  ±1-minute Nyra refinement (`mkv-match family-filter refine-timing --padding-seconds 60`).
+- **Completed `transformers-2007-pilot` analysis milestones (counts only):**
+  - Full-movie CrisperWhisper transcription: 72/72 chunks, 13,133 words.
+  - Pass 1 Qwen 8B dialogue triage (`qwen3-vl:8b-instruct`): 72/72 chunks,
+    21 candidate spans.
+  - Pass 2 Ternary Bonsai 2.5 27B word-level adjudication (guarded CT 101
+    OpenAI-compatible `:11437` endpoint): 21/21 spans, 22 surviving word-level
+    edits.
+  - Targeted ±1-minute Nyra refinement: 22/22 clips, 4,781 aligned words.
+  - 2-pass coarse-to-fine Qwen 8B visual scene scan: 287/287 coarse windows,
+    3 regions, 23/23 dense windows, 5 `sexual_scene` spans (`uncertain: true`).
+- **Integrated Family Review UI and loopback-only `/family/*` API**
+  (`family_review_store.py`, `routers/family.py`, `FamilyEditorView.tsx`,
+  `FamilyTimeline.tsx`; `RipPipelineView.tsx` untouched; MIT attribution for
+  ReScript in `THIRD_PARTY_NOTICES.md`):
+  - ReScript-inspired 3-lane timeline (time ruler, word chips, audio waveform,
+    draggable trim/move handles, live playhead synced with cached FFmpeg
+    Original vs. Edited clip previews), inline `Keep` / `Mute` / `Skip`
+    buttons, on-demand ±1m Nyra tightening, and immutable revision files with
+    an explicit undo history stack (preventing undo from revisiting discarded
+    branches).
+  - Prominent **`VIDEO`** vs. **`AUDIO`** badges, dedicated `Video` / `Audio`
+    filter pills, and compact top-edge timeline modality markers.
+  - Automatic swallowing of completely encompassed flags (`skip` swallows
+    encompassed `skip`, `mute`, and kept flags; `mute` swallows encompassed
+    `mute` and kept flags while preserving `skip` flags; disabled categories
+    and partial overlaps remain untouched; `Undo` restores all swallowed rows).
+  - Automatic local scan discovery (`GET /family/discover`,
+    `POST /family/sessions/open-discovered`) returning path-free summaries,
+    one-click `Sync Latest Scans` banner preserving user edits, and
+    collapsible `Advanced: Manual paths…`.
+- **RipWeaver HandBrake profile rendering and default Jellyfin placement:**
+  - `GET /family/sessions/{id}/render-options` and
+    `render_family_with_profile` support RipWeaver's saved HandBrake profiles
+    (AMD `hevc_amf`/`h264_amf`, NVIDIA `nvenc`, Intel `qsv`, CPU
+    `x265`/`x264`/`svt_av1`) with automatic **1-Pass Direct FFmpeg** for
+    progressive Blu-ray/4K and **2-Pass lossless FFV1 → HandBrakeCLI** for
+    DVDs/interlaced/NLMeans, plus per-render Decomb and NLMeans overrides.
+  - **Move to Jellyfin** is the default destination (Movie and TV Show
+    layouts). Renders always write and verify inside a unique temporary staging
+    folder first before moving atomically, refuse overwrites, preserve verified
+    staged outputs if placement fails, leave original MKVs untouched, and retain
+    a `Custom Staging Path` toggle.
+- **Verification:** Ruff lint and format checks pass across changed Python
+  modules; 16 focused Family review/filter tests pass; frontend ESLint and
+  production build pass. Live Transformers render validation is in progress by
+  the owner. Latest WIP safety checkpoints are on `origin/wip/main`.
+
 ## 2026-12-25 - Transformers (2007) Family pilot handoff
 
 The approved main feature is already ripped and verified in private staging.

@@ -46,10 +46,43 @@ shared logs and reports.
 
 The prior approval covered five frames. The built-in 4B vision path can send
 images and nearby dialogue together, so it cannot serve as the approved
-frame-only pilot or the proposed text-only review. No real movie dialogue
-has been sent for this pilot. Gemini catalog refresh is independent of the
-Family scan. See the latest
-[Windows status](PROJECT_STATUS.md#2026-12-25---transformers-2007-family-pilot-handoff).
+frame-only pilot or the text-only review. Gemini catalog refresh is independent
+of the Family scan.
+
+Completed `transformers-2007-pilot` analysis milestones (counts only):
+- Full-movie CrisperWhisper transcription on Windows: 72/72 chunks, 13,133 words.
+- Pass 1 Qwen 8B dialogue triage (`qwen3-vl:8b-instruct` via `:11434`): 72/72
+  chunks, 21 candidate spans.
+- Pass 2 Ternary Bonsai 2.5 27B word-level adjudication (guarded CT 101
+  `:11437` endpoint below): 21/21 spans, 22 surviving word-level edits.
+- Targeted ±1-minute Nyra refinement on Windows: 22/22 clips, 4,781 aligned
+  words.
+- 2-pass coarse-to-fine Qwen 8B visual scene scan (1 frame/5 s coarse → 1 fps
+  dense with ±15 s padding): 287/287 coarse windows, 3 regions, 23/23 dense
+  windows, 5 `sexual_scene` spans (`uncertain: true`).
+
+See the latest
+[Windows status](PROJECT_STATUS.md#2026-12-26---family-review-ui-two-stage-analysis-and-handbrakejellyfin-export).
+
+## Guarded Bonsai 2.5 27B endpoint (CT 101)
+
+Use CT 101's guarded OpenAI-compatible `llama-server` port **`:11437`**
+(`POST /v1/chat/completions`, forwarded to `http://127.0.0.1:11437` or reached
+via the configured private LAN host). Do **not** call Ollama `:11434` / `:11435`
+for Bonsai; its legacy F16 Ollama entry is unusable for PrismML's ternary GGUF.
+
+- **Exact model ID:** `"/models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf"`.
+- **Required flags & header:** Send header `X-Project-Id: ripweaver`,
+  `"temperature": 0.0`, `"chat_template_kwargs": {"enable_thinking": false}`,
+  and OpenAI `"response_format": {"type": "json_schema", "json_schema": {..., "strict": true}}`.
+  Do **not** send Ollama's `"think"` or `"keep_alive"` parameters (ignored by
+  `llama-server`; 300-second idle auto-sleep releases VRAM automatically).
+- **Non-waking health checks:** Use `GET /health`, `GET /bonsai/status`, and
+  `GET /v1/models` (avoid `/slots`, which wakes the server).
+- **Arbiter coexistence:** The first `POST /v1/chat/completions` auto-wakes
+  Bonsai and unloads large (> 6 GB) Ollama models. While Bonsai is active or in
+  its 5-minute idle tail, large Ollama requests queue until `bonsaiSleeping`
+  returns to `true`.
 
 ## Find the right guest
 
