@@ -55,6 +55,10 @@ def _fmt_sec(ms: int) -> str:
     return f"{ms / 1000:.3f}"
 
 
+def _finding_modality(category: Category) -> Literal["video", "audio"]:
+    return "video" if category == "sexual_scene" else "audio"
+
+
 def _load_metadata_map(path: Path | None) -> dict[str, dict]:
     if path is None or not path.is_file():
         return {}
@@ -391,6 +395,12 @@ class FamilyReviewStore:
             except FamilyFilterError:
                 word_count = 0
         source_path = Path(entry["source_path"]) if entry.get("source_path") else None
+        history = entry.get("history")
+        can_undo = (
+            len(history) > 1
+            if isinstance(history, list)
+            else entry["current_version"] > 1
+        )
         return {
             "session_id": entry["session_id"],
             "label": entry["label"],
@@ -413,7 +423,7 @@ class FamilyReviewStore:
             "revision_version": entry["current_version"],
             "max_version": entry.get("max_version", entry["current_version"]),
             "revision_sha256": digest,
-            "can_undo": entry["current_version"] > 1,
+            "can_undo": can_undo,
             "has_source_preview": bool(source_path and source_path.is_file()),
         }
 
@@ -489,6 +499,7 @@ class FamilyReviewStore:
             "revisions_dir": str(revisions_dir),
             "current_version": 1,
             "max_version": 1,
+            "history": [1],
             "created_at": _utc_now(),
         }
         registry = self._load_registry()
@@ -546,6 +557,7 @@ class FamilyReviewStore:
             findings_out.append({
                 "finding_id": row.finding_id,
                 "category": row.category,
+                "modality": _finding_modality(row.category),
                 "tier": tier,
                 "recommended_action": meta.get("action")
                 or (
@@ -583,6 +595,10 @@ class FamilyReviewStore:
             next_version += 1
             target = revisions_dir / f"revision-v{next_version}.json"
         write_record(target, revision)
+        history = entry.get("history")
+        if not isinstance(history, list) or not history:
+            history = list(range(1, entry["current_version"] + 1))
+        entry["history"] = [*history, next_version]
         entry["current_version"] = next_version
         entry["max_version"] = max(entry.get("max_version", next_version), next_version)
         registry = self._load_registry()
@@ -590,42 +606,140 @@ class FamilyReviewStore:
         self._save_registry(registry)
         return self.get_session_detail(entry["session_id"])
 
+    def _absorb_encompassed_findings(
+        self,
+        previous: FamilyRevision,
+        updated: FamilyRevision,
+        *,
+        keep_finding_id: str,
+        target_action: Literal["mute", "skip"],
+        start_ms: int,
+        end_ms: int,
+    ) -> tuple[FamilyRevision, list[str]]:
+        prev_decisions = finding_edits(previous)
+        swallowed_ids: list[str] = []
+        for row in previous.evidence.findings:
+            if row.finding_id == keep_finding_id:
+                continue
+            if not previous.category_enabled(row.category):
+                continue
+            resolved = prev_decisions.get(row.finding_id)
+            if resolved is not None:
+                r_start, r_end, r_action = (
+                    resolved.start_ms,
+                    resolved.end_ms,
+                    resolved.action,
+                )
+            else:
+                r_start, r_end, r_action = row.start_ms, row.end_ms, None
+            if r_start < start_ms or r_end > end_ms:
+                continue
+            if target_action == "mute" and r_action == "skip":
+                continue
+            swallowed_ids.append(row.finding_id)
+        if not swallowed_ids:
+            return updated, []
+        swallowed_set = set(swallowed_ids)
+        evidence = FamilyEvidence(
+            mode=updated.evidence.mode,
+            schema_version=updated.evidence.schema_version,
+            source_sha256=updated.evidence.source_sha256,
+            duration_ms=updated.evidence.duration_ms,
+            audio_stream_index=updated.evidence.audio_stream_index,
+            completed_categories=updated.evidence.completed_categories,
+            findings=tuple(
+                row
+                for row in updated.evidence.findings
+                if row.finding_id not in swallowed_set
+            ),
+        )
+        kept_overrides = tuple(
+            ov
+            for ov in updated.overrides
+            if ov.finding_id is None or ov.finding_id not in swallowed_set
+        )
+        return (
+            FamilyRevision(
+                evidence=evidence,
+                include_profanity=updated.include_profanity,
+                overrides=kept_overrides,
+            ),
+            sorted(swallowed_ids),
+        )
+
     def _build_next_revision(
         self, entry: dict, revision: FamilyRevision, action: dict
-    ) -> FamilyRevision | None:
+    ) -> tuple[FamilyRevision | None, list[str]]:
         op = action.get("op")
         if op == "override":
+            decision = action.get("decision")
+            finding_id = action.get("finding_id")
             span = (
                 Span(start_ms=action["start_ms"], end_ms=action["end_ms"])
                 if action.get("start_ms") is not None
                 or action.get("end_ms") is not None
                 else None
             )
-            return revision.revise(
+            updated = revision.revise(
                 Override(
-                    decision=action.get("decision"),
-                    finding_id=action.get("finding_id"),
+                    decision=decision,
+                    finding_id=finding_id,
                     span=span,
                 )
             )
+            if (
+                action.get("absorb_encompassed", True)
+                and span is not None
+                and isinstance(finding_id, str)
+                and decision in ("mute", "skip")
+            ):
+                return self._absorb_encompassed_findings(
+                    revision,
+                    updated,
+                    keep_finding_id=finding_id,
+                    target_action=decision,
+                    start_ms=span.start_ms,
+                    end_ms=span.end_ms,
+                )
+            return updated, []
         if op == "restore_range":
             span = Span(start_ms=action["start_ms"], end_ms=action["end_ms"])
-            return revision.revise(
-                Override(decision="restore", finding_id=None, span=span)
+            return (
+                revision.revise(
+                    Override(decision="restore", finding_id=None, span=span)
+                ),
+                [],
             )
         if op == "add_manual":
-            return self._add_manual_finding(revision, action)
+            updated, finding_id = self._add_manual_finding(revision, action)
+            edit_action = action.get("action")
+            if action.get("absorb_encompassed", True) and edit_action in (
+                "mute",
+                "skip",
+            ):
+                return self._absorb_encompassed_findings(
+                    revision,
+                    updated,
+                    keep_finding_id=finding_id,
+                    target_action=edit_action,
+                    start_ms=int(action["start_ms"]),
+                    end_ms=int(action["end_ms"]),
+                )
+            return updated, []
         if op == "set_profanity":
-            return self._set_profanity(revision, bool(action["include_profanity"]))
+            return self._set_profanity(revision, bool(action["include_profanity"])), []
         if op == "toggle_tier":
-            return self._toggle_tier(
-                entry, revision, str(action["tier"]), bool(action["enabled"])
+            return (
+                self._toggle_tier(
+                    entry, revision, str(action["tier"]), bool(action["enabled"])
+                ),
+                [],
             )
         raise FamilyFilterError("Unsupported Family review operation")
 
     def _add_manual_finding(
         self, revision: FamilyRevision, action: dict
-    ) -> FamilyRevision:
+    ) -> tuple[FamilyRevision, str]:
         category: Category = action["category"]
         edit_action = action["action"]
         start_ms = int(action["start_ms"])
@@ -655,10 +769,13 @@ class FamilyReviewStore:
             overrides.append(
                 Override(decision=edit_action, finding_id=finding_id, span=None)
             )
-        return FamilyRevision(
-            evidence=evidence,
-            include_profanity=include_profanity,
-            overrides=tuple(overrides),
+        return (
+            FamilyRevision(
+                evidence=evidence,
+                include_profanity=include_profanity,
+                overrides=tuple(overrides),
+            ),
+            finding_id,
         )
 
     def _set_profanity(self, revision: FamilyRevision, include: bool) -> FamilyRevision:
@@ -716,18 +833,32 @@ class FamilyReviewStore:
     def revise_session(self, session_id: str, action: dict) -> dict:
         entry = self._entry(session_id)
         if action.get("op") == "undo":
-            if entry["current_version"] > 1:
-                entry["current_version"] -= 1
+            history = entry.get("history")
+            if not isinstance(history, list) or not history:
+                history = list(range(1, entry["current_version"] + 1))
+            if len(history) > 1:
+                history = history[:-1]
+                entry["history"] = history
+                entry["current_version"] = history[-1]
                 registry = self._load_registry()
                 registry[session_id] = entry
                 self._save_registry(registry)
-            return self.get_session_detail(session_id)
+            detail = self.get_session_detail(session_id)
+            detail["swallowed_count"] = 0
+            detail["swallowed_ids"] = []
+            return detail
 
         revision, _ = self._load_revision(entry)
-        updated = self._build_next_revision(entry, revision, action)
+        updated, swallowed_ids = self._build_next_revision(entry, revision, action)
         if updated is None:
-            return self.get_session_detail(session_id)
-        return self._commit_revision(entry, updated)
+            detail = self.get_session_detail(session_id)
+            detail["swallowed_count"] = 0
+            detail["swallowed_ids"] = []
+            return detail
+        detail = self._commit_revision(entry, updated)
+        detail["swallowed_count"] = len(swallowed_ids)
+        detail["swallowed_ids"] = swallowed_ids
+        return detail
 
     def render_preview_clip(
         self,

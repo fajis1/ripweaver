@@ -27,6 +27,7 @@ interface FamilySessionSummary {
 interface FindingItem {
   finding_id: string;
   category: 'sexual_dialogue' | 'profanity' | 'sexual_scene';
+  modality?: 'video' | 'audio';
   tier: string | null;
   recommended_action: 'mute' | 'skip';
   start_ms: number;
@@ -38,6 +39,10 @@ interface FindingItem {
   effective_action: 'mute' | 'skip' | null;
   overridden: boolean;
   manual: boolean;
+}
+
+function getModality(row: Pick<FindingItem, 'category' | 'modality'>): 'video' | 'audio' {
+  return row.modality ?? (row.category === 'sexual_scene' ? 'video' : 'audio');
 }
 
 interface SessionDetail {
@@ -120,7 +125,7 @@ function FamilyEditorView() {
   const [openSource, setOpenSource] = useState('');
 
   const [sortMode, setSortMode] = useState<'uncertain' | 'timeline'>('uncertain');
-  const [filterMode, setFilterMode] = useState<'all' | 'uncertain' | 'sexual' | 'profanity' | 'restored'>('all');
+  const [filterMode, setFilterMode] = useState<'all' | 'video' | 'audio' | 'uncertain' | 'profanity' | 'restored'>('all');
 
   const [activeFindingId, setActiveFindingId] = useState<string | null>(null);
   const [draftRange, setDraftRange] = useState<{ start_ms: number; end_ms: number } | null>(null);
@@ -249,7 +254,18 @@ function FamilyEditorView() {
       if (!res.ok) throw new Error(typeof payload.detail === 'string' ? payload.detail : 'Edit failed.');
       setDetail(payload);
       setSessions((prev) => prev.map((row) => (row.session_id === payload.session.session_id ? payload.session : row)));
-      if (note) setStatusNote(note);
+      if (Array.isArray(payload.findings)) {
+        setActiveFindingId((prev) =>
+          prev && payload.findings.some((row: FindingItem) => row.finding_id === prev) ? prev : null,
+        );
+      }
+      const swallowedCount = typeof payload.swallowed_count === 'number' ? payload.swallowed_count : 0;
+      const swallowSuffix =
+        swallowedCount > 0
+          ? ` (swallowed ${swallowedCount} encompassed flag${swallowedCount === 1 ? '' : 's'})`
+          : '';
+      if (note) setStatusNote(`${note}${swallowSuffix}`);
+      else if (swallowSuffix) setStatusNote(`Updated${swallowSuffix}.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Edit failed.');
     } finally {
@@ -550,11 +566,50 @@ function FamilyEditorView() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [applyRevision, busy, detail?.session.can_undo, draftRange, playheadMs]);
 
+  const { videoCount, audioCount } = useMemo(() => {
+    if (!detail) return { videoCount: 0, audioCount: 0 };
+    let video = 0;
+    let audio = 0;
+    for (const row of detail.findings) {
+      if (getModality(row) === 'video') video += 1;
+      else audio += 1;
+    }
+    return { videoCount: video, audioCount: audio };
+  }, [detail]);
+
+  const swallowPreview = useMemo(() => {
+    if (!detail || !draftRange) return { forSkip: 0, forMute: 0 };
+    let forSkip = 0;
+    let forMute = 0;
+    for (const row of detail.findings) {
+      if (row.finding_id === activeFindingId || row.decision === 'disabled') continue;
+      if (row.effective_start_ms >= draftRange.start_ms && row.effective_end_ms <= draftRange.end_ms) {
+        forSkip += 1;
+        if (row.decision !== 'skip') forMute += 1;
+      }
+    }
+    return { forSkip, forMute };
+  }, [detail, draftRange, activeFindingId]);
+
+  const timelineFindings = useMemo(
+    () =>
+      (detail?.findings ?? []).map((row) => ({
+        finding_id: row.finding_id,
+        start_ms: row.effective_start_ms,
+        end_ms: row.effective_end_ms,
+        modality: getModality(row),
+        decision: row.decision,
+        uncertain: row.uncertain,
+      })),
+    [detail?.findings],
+  );
+
   const filteredFindings = useMemo(() => {
     if (!detail) return [];
     const rows = detail.findings.filter((row) => {
+      if (filterMode === 'video') return getModality(row) === 'video';
+      if (filterMode === 'audio') return getModality(row) === 'audio';
       if (filterMode === 'uncertain') return row.uncertain;
-      if (filterMode === 'sexual') return row.category === 'sexual_dialogue' || row.category === 'sexual_scene';
       if (filterMode === 'profanity') return row.category === 'profanity';
       if (filterMode === 'restored') return row.decision === 'restore';
       return true;
@@ -864,9 +919,15 @@ function FamilyEditorView() {
               viewEndMs={viewWindow.end_ms}
               words={detail.words}
               effectiveEdits={detail.effective_edits}
+              findings={timelineFindings}
+              activeFindingId={activeFindingId}
               draftStartMs={draftRange.start_ms}
               draftEndMs={draftRange.end_ms}
-              draftLabel={activeFinding ? `Editing ${activeFinding.tier ?? activeFinding.category}` : 'New selection'}
+              draftLabel={
+                activeFinding
+                  ? `Editing ${getModality(activeFinding).toUpperCase()} · ${activeFinding.tier ?? activeFinding.category.replace('_', ' ')}`
+                  : `New ${draftCategory === 'sexual_scene' ? 'VIDEO' : 'AUDIO'} selection`
+              }
               playheadMs={playheadMs}
               peaks={peaks}
               onChangeDraft={(s, e) => setDraftRange({ start_ms: s, end_ms: e })}
@@ -902,10 +963,17 @@ function FamilyEditorView() {
                   value={draftCategory}
                   onChange={(e) => setDraftCategory(e.target.value as 'sexual_dialogue' | 'profanity' | 'sexual_scene')}
                 >
-                  <option value="sexual_dialogue">Sexual dialogue</option>
-                  <option value="sexual_scene">Sexual scene</option>
-                  <option value="profanity">Profanity</option>
+                  <option value="sexual_dialogue">Audio · Sexual dialogue</option>
+                  <option value="sexual_scene">Video · Sexual scene</option>
+                  <option value="profanity">Audio · Profanity</option>
                 </select>
+              )}
+              {swallowPreview.forSkip > 0 && (
+                <span className="px-2 py-0.5 rounded bg-cyan-500/20 border border-cyan-400/40 text-cyan-200 font-medium">
+                  {swallowPreview.forMute === swallowPreview.forSkip
+                    ? `Will swallow ${swallowPreview.forSkip} flag${swallowPreview.forSkip === 1 ? '' : 's'}`
+                    : `Skip swallows ${swallowPreview.forSkip} · Mute swallows ${swallowPreview.forMute}`}
+                </span>
               )}
               <button className="px-3 py-1 rounded bg-amber-500/90 hover:bg-amber-400 text-slate-950 font-semibold" disabled={busy} onClick={() => commitDraftAction('mute')}>
                 Mute
@@ -947,6 +1015,19 @@ function FamilyEditorView() {
                   />
                 );
               })}
+              {detail.findings
+                .filter((row) => getModality(row) === 'video' && row.decision !== 'restore' && row.decision !== 'disabled')
+                .map((row) => {
+                  const left = (row.effective_start_ms / detail.session.duration_ms) * 100;
+                  const width = Math.max(0.35, ((row.effective_end_ms - row.effective_start_ms) / detail.session.duration_ms) * 100);
+                  return (
+                    <div
+                      key={`vid-${row.finding_id}`}
+                      style={{ left: `${left}%`, width: `${width}%` }}
+                      className="pointer-events-none absolute top-0 h-1 bg-fuchsia-400"
+                    />
+                  );
+                })}
               <div
                 style={{
                   left: `${(viewWindow.start_ms / detail.session.duration_ms) * 100}%`,
@@ -962,13 +1043,19 @@ function FamilyEditorView() {
               <div className="p-2.5 border-b border-[var(--border-color)] flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="font-semibold text-white">What was filtered? ({filteredFindings.length})</span>
                 <div className="flex flex-wrap gap-1">
-                  {(['all', 'uncertain', 'sexual', 'profanity', 'restored'] as const).map((mode) => (
+                  {(['all', 'video', 'audio', 'uncertain', 'profanity', 'restored'] as const).map((mode) => (
                     <button
                       key={mode}
                       onClick={() => setFilterMode(mode)}
                       className={`px-2 py-0.5 rounded capitalize ${filterMode === mode ? 'bg-indigo-500/40 text-white' : 'bg-[var(--bg-tertiary)] text-[var(--text-muted)]'}`}
                     >
-                      {mode === 'restored' ? 'Kept' : mode}
+                      {mode === 'restored'
+                        ? 'Kept'
+                        : mode === 'video'
+                          ? `Video (${videoCount})`
+                          : mode === 'audio'
+                            ? `Audio (${audioCount})`
+                            : mode}
                     </button>
                   ))}
                   <button
@@ -1001,7 +1088,16 @@ function FamilyEditorView() {
                         <span className="text-[var(--text-muted)]">{((row.effective_end_ms - row.effective_start_ms) / 1000).toFixed(2)}s</span>
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5 mt-1">
-                        <span className="px-1.5 py-0.5 rounded bg-slate-700/70 text-slate-200">{row.tier ?? row.category}</span>
+                        {getModality(row) === 'video' ? (
+                          <span className="px-1.5 py-0.5 rounded bg-fuchsia-500/25 border border-fuchsia-400/40 text-fuchsia-200 font-semibold uppercase">
+                            Video
+                          </span>
+                        ) : (
+                          <span className="px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/35 text-sky-200 font-semibold uppercase">
+                            Audio
+                          </span>
+                        )}
+                        <span className="px-1.5 py-0.5 rounded bg-slate-700/70 text-slate-200">{row.tier ?? row.category.replace('_', ' ')}</span>
                         {row.uncertain && <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300">uncertain</span>}
                         {row.decision === 'disabled' && (
                           <span className="px-1.5 py-0.5 rounded bg-zinc-600/30 text-zinc-400 uppercase font-semibold">off</span>

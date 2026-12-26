@@ -14,12 +14,23 @@ export interface TimelineEdit {
   action: 'mute' | 'skip';
 }
 
+export interface TimelineFinding {
+  finding_id: string;
+  start_ms: number;
+  end_ms: number;
+  modality: 'video' | 'audio';
+  decision: 'restore' | 'mute' | 'skip' | 'disabled';
+  uncertain: boolean;
+}
+
 interface FamilyTimelineProps {
   durationMs: number;
   viewStartMs: number;
   viewEndMs: number;
   words: TimelineWord[];
   effectiveEdits: TimelineEdit[];
+  findings?: TimelineFinding[];
+  activeFindingId?: string | null;
   draftStartMs: number;
   draftEndMs: number;
   draftLabel: string;
@@ -64,6 +75,8 @@ function FamilyTimeline({
   viewEndMs,
   words,
   effectiveEdits,
+  findings = [],
+  activeFindingId = null,
   draftStartMs,
   draftEndMs,
   draftLabel,
@@ -300,6 +313,41 @@ function FamilyTimeline({
         {/* Waveform lane */}
         <div style={{ height: `${WAVE_H}px` }} className="relative">
           <canvas ref={canvasRef} style={{ width: '100%', height: `${WAVE_H}px` }} className="block" />
+
+          {/* Modality indicator bars along top edge */}
+          {findings
+            .filter(
+              (item) =>
+                item.decision !== 'disabled' &&
+                item.end_ms > viewStartMs &&
+                item.start_ms < viewEndMs,
+            )
+            .map((item) => {
+              const x0 = Math.max(0, toX(item.start_ms));
+              const x1 = Math.min(width, toX(item.end_ms));
+              const w = Math.max(4, x1 - x0);
+              const willSwallow =
+                item.finding_id !== activeFindingId &&
+                item.start_ms >= draftStartMs &&
+                item.end_ms <= draftEndMs;
+              const barClass =
+                item.modality === 'video'
+                  ? 'bg-fuchsia-500/85 text-white'
+                  : item.decision === 'restore'
+                    ? 'bg-sky-400/80 text-slate-950'
+                    : 'bg-amber-400/85 text-slate-950';
+              return (
+                <div
+                  key={item.finding_id}
+                  style={{ left: `${x0}px`, width: `${w}px` }}
+                  className={`pointer-events-none absolute top-0 h-3.5 rounded-b-sm flex items-center justify-center text-[9px] font-bold leading-none ${barClass} ${
+                    willSwallow ? 'ring-1 ring-white shadow' : ''
+                  }`}
+                >
+                  {w >= 16 ? (item.modality === 'video' ? 'V' : 'A') : null}
+                </div>
+              );
+            })}
 
           {/* Active draggable selection overlay */}
           {draftVisible && (

@@ -59,6 +59,7 @@ class ReviseSessionRequest(BaseModel):
     include_profanity: bool | None = None
     tier: str | None = Field(default=None, max_length=64)
     enabled: bool | None = None
+    absorb_encompassed: bool = True
 
 
 @router.get("/sessions")

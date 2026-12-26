@@ -427,3 +427,193 @@ def test_merge_evidence_and_render_approval_guards(tmp_path):
     assert status["status"] == "completed"
     assert status["error"] is None
     assert len(called) == 1 and called[0][2] == 3
+
+
+def test_family_modality_and_swallowing_encompassed_flags(tmp_path):
+    store = _make_store(tmp_path)
+    words_path, _, _, _ = _write_fixtures(tmp_path)
+    digest = "a" * 64
+    evidence_path = tmp_path / "swallow-evidence.json"
+    write_record(
+        evidence_path,
+        FamilyEvidence(
+            mode="family-filter-evidence",
+            schema_version=1,
+            source_sha256=digest,
+            duration_ms=6000,
+            audio_stream_index=1,
+            completed_categories=("sexual_dialogue", "sexual_scene", "profanity"),
+            findings=(
+                Finding(
+                    finding_id="main-skip",
+                    category="sexual_scene",
+                    start_ms=1000,
+                    end_ms=1400,
+                    uncertain=True,
+                ),
+                Finding(
+                    finding_id="inside-mute",
+                    category="sexual_dialogue",
+                    start_ms=1500,
+                    end_ms=1800,
+                    uncertain=False,
+                ),
+                Finding(
+                    finding_id="inside-kept",
+                    category="sexual_dialogue",
+                    start_ms=1900,
+                    end_ms=2200,
+                    uncertain=False,
+                ),
+                Finding(
+                    finding_id="inside-skip",
+                    category="sexual_scene",
+                    start_ms=2300,
+                    end_ms=2600,
+                    uncertain=True,
+                ),
+                Finding(
+                    finding_id="inside-prof-disabled",
+                    category="profanity",
+                    start_ms=1600,
+                    end_ms=1700,
+                    uncertain=False,
+                ),
+                Finding(
+                    finding_id="partial-overlap",
+                    category="sexual_dialogue",
+                    start_ms=2800,
+                    end_ms=3400,
+                    uncertain=False,
+                ),
+            ),
+        ),
+    )
+    opened = family_router.open_session(
+        family_router.OpenSessionRequest(
+            label="Swallow Movie",
+            words_path=str(words_path),
+            evidence_path=str(evidence_path),
+        ),
+        store,
+    )
+    session_id = opened["session_id"]
+
+    detail = family_router.get_session(session_id, store)
+    modalities = {row["finding_id"]: row["modality"] for row in detail["findings"]}
+    assert modalities["main-skip"] == "video"
+    assert modalities["inside-skip"] == "video"
+    assert modalities["inside-mute"] == "audio"
+    assert modalities["inside-prof-disabled"] == "audio"
+
+    # Keep one inside finding and give the inside mute an override to verify override cleanup.
+    family_router.revise_session(
+        session_id,
+        family_router.ReviseSessionRequest(
+            op="override", finding_id="inside-kept", decision="restore"
+        ),
+        store,
+    )
+    family_router.revise_session(
+        session_id,
+        family_router.ReviseSessionRequest(
+            op="override", finding_id="inside-mute", decision="mute"
+        ),
+        store,
+    )
+
+    # Expanding a mute over [1200, 2700] swallows inside-mute and inside-kept,
+    # leaves inside-skip (video skip) and disabled profanity untouched.
+    mute_target = family_router.revise_session(
+        session_id,
+        family_router.ReviseSessionRequest(
+            op="add_manual",
+            category="sexual_dialogue",
+            action="mute",
+            start_ms=1450,
+            end_ms=2700,
+        ),
+        store,
+    )
+    assert mute_target["swallowed_count"] == 2
+    assert mute_target["swallowed_ids"] == ["inside-kept", "inside-mute"]
+    remaining_ids = {row["finding_id"] for row in mute_target["findings"]}
+    assert "inside-skip" in remaining_ids
+    assert "inside-prof-disabled" in remaining_ids
+    assert "partial-overlap" in remaining_ids
+
+    # Undo restores the swallowed findings immediately.
+    undone_mute = family_router.revise_session(
+        session_id, family_router.ReviseSessionRequest(op="undo"), store
+    )
+    assert undone_mute["swallowed_count"] == 0
+    assert {row["finding_id"] for row in undone_mute["findings"]} == {
+        "main-skip",
+        "inside-mute",
+        "inside-kept",
+        "inside-skip",
+        "inside-prof-disabled",
+        "partial-overlap",
+    }
+
+    # Expanding main-skip over [1000, 3000] swallows mute, kept, and skip inside it,
+    # while leaving partial-overlap (ends at 3400) and disabled profanity untouched.
+    swallowed = family_router.revise_session(
+        session_id,
+        family_router.ReviseSessionRequest(
+            op="override",
+            finding_id="main-skip",
+            decision="skip",
+            start_ms=1000,
+            end_ms=3000,
+        ),
+        store,
+    )
+    assert swallowed["swallowed_count"] == 3
+    assert swallowed["swallowed_ids"] == [
+        "inside-kept",
+        "inside-mute",
+        "inside-skip",
+    ]
+    assert {row["finding_id"] for row in swallowed["findings"]} == {
+        "main-skip",
+        "inside-prof-disabled",
+        "partial-overlap",
+    }
+
+    # Undo restores everything back to pre-swallow state.
+    undone_skip = family_router.revise_session(
+        session_id, family_router.ReviseSessionRequest(op="undo"), store
+    )
+    assert {row["finding_id"] for row in undone_skip["findings"]} == {
+        "main-skip",
+        "inside-mute",
+        "inside-kept",
+        "inside-skip",
+        "inside-prof-disabled",
+        "partial-overlap",
+    }
+
+    # add_manual with action="skip" also swallows encompassed findings.
+    manual = family_router.revise_session(
+        session_id,
+        family_router.ReviseSessionRequest(
+            op="add_manual",
+            category="sexual_scene",
+            action="skip",
+            start_ms=900,
+            end_ms=2700,
+        ),
+        store,
+    )
+    assert manual["swallowed_count"] == 4
+    assert manual["swallowed_ids"] == [
+        "inside-kept",
+        "inside-mute",
+        "inside-skip",
+        "main-skip",
+    ]
+    undone_manual = family_router.revise_session(
+        session_id, family_router.ReviseSessionRequest(op="undo"), store
+    )
+    assert len(undone_manual["findings"]) == 6
