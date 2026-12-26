@@ -1810,8 +1810,11 @@ class FamilyReviewStore:
         end_ms: int,
         padding_ms: int = 60_000,
         ffmpeg: Path,
-        timing_python: Path,
-        snapshot: Path | None,
+        timing_python: Path | None = None,
+        snapshot: Path | None = None,
+        remote_asr_url: str | None = None,
+        remote_align_enabled: bool = True,
+        fallback_local: bool = True,
     ) -> dict:
         entry = self._entry(session_id)
         source_raw = entry.get("source_path")
@@ -1843,6 +1846,9 @@ class FamilyReviewStore:
             snapshot=snapshot,
             environment=tool_environment(),
             stop=threading.Event(),
+            remote_asr_url=remote_asr_url,
+            remote_align_enabled=remote_align_enabled,
+            fallback_local=fallback_local,
         )
         revisions_dir = Path(entry["revisions_dir"])
         revisions_dir.mkdir(parents=True, exist_ok=True)

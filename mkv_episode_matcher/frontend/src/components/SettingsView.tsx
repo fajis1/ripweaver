@@ -37,6 +37,15 @@ interface Config {
     family_analyzer_path?: string;
     family_timing_python?: string;
     family_crisper_snapshot?: string;
+    external_ai_enabled?: boolean;
+    external_ai_fallback_local?: boolean;
+    external_asr_url?: string;
+    external_asr_matching_model?: string;
+    external_asr_family_model?: string;
+    external_asr_align_enabled?: boolean;
+    external_ollama_url?: string;
+    external_llm_url?: string;
+    external_llm_model?: string;
     automatic_gemini_ambiguity_fallback: boolean;
     automatic_organization_enabled: boolean;
     thediscdb_lookup_enabled: boolean;
@@ -201,6 +210,38 @@ const SettingsView: React.FC = () => {
     } | null>(null);
     const [familySetupNotice, setFamilySetupNotice] = useState('');
     const [checkingFamilySetup, setCheckingFamilySetup] = useState(false);
+    const [checkingExternalAI, setCheckingExternalAI] = useState(false);
+    const [externalAIStatus, setExternalAIStatus] = useState<{
+        asr?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
+        ollama?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
+        llm?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
+    } | null>(null);
+    const [externalAIError, setExternalAIError] = useState('');
+
+    const checkExternalAI = async () => {
+        if (!config) return;
+        setCheckingExternalAI(true);
+        setExternalAIError('');
+        setExternalAIStatus(null);
+        try {
+            const response = await fetch('/system/external-ai/check', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    external_asr_url: config.external_asr_url || null,
+                    external_ollama_url: config.external_ollama_url || null,
+                    external_llm_url: config.external_llm_url || null,
+                }),
+            });
+            const payload = await response.json();
+            if (!response.ok) throw new Error(payload.detail || 'Could not test external AI servers.');
+            setExternalAIStatus(payload);
+        } catch (error) {
+            setExternalAIError(error instanceof Error ? error.message : 'Could not test external AI servers.');
+        } finally {
+            setCheckingExternalAI(false);
+        }
+    };
 
     const openFamilySetup = async () => {
         setShowFamilySetup(true);
@@ -814,6 +855,133 @@ const SettingsView: React.FC = () => {
                                     </label>
                                 </details>
                                 {familySetupNotice && <p role="status" className="text-xs">{familySetupNotice}</p>}
+                            </div>
+                        )}
+                    </div>
+                    <div className="space-y-3 rounded-xl border border-cyan-500/30 bg-cyan-500/5 p-4 text-sm text-white">
+                        <div>
+                            <h4 className="font-semibold text-cyan-100">External GPU / AI Server (Optional)</h4>
+                            <p className="text-xs text-[var(--text-muted)]">
+                                Point Episode Matching, Family Review verbatim transcription, Nyra alignment, and AI review at a trusted localhost/SSH-tunnel or private LAN GPU server. Only bounded audio clips are sent with redacted filenames.
+                            </p>
+                        </div>
+                        <label className="block">
+                            <input
+                                type="checkbox"
+                                className="mr-3"
+                                checked={Boolean(config.external_ai_enabled)}
+                                onChange={(event) => handleChange('external_ai_enabled', event.target.checked)}
+                            />
+                            Enable trusted external GPU / AI server (LAN or SSH tunnel)
+                        </label>
+                        <label className="block">
+                            <input
+                                type="checkbox"
+                                className="mr-3"
+                                checked={config.external_ai_fallback_local !== false}
+                                onChange={(event) => handleChange('external_ai_fallback_local', event.target.checked)}
+                            />
+                            Automatically fall back to local CPU processing if the external server fails
+                        </label>
+                        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                            <label className="block md:col-span-2">
+                                <span className="text-xs text-[var(--text-muted)]">External ASR Server URL (OpenAI /v1/audio/transcriptions)</span>
+                                <input
+                                    type="url"
+                                    placeholder="http://127.0.0.1:11438"
+                                    value={config.external_asr_url || ''}
+                                    onChange={(event) => handleChange('external_asr_url', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                />
+                            </label>
+                            <label className="block">
+                                <span className="text-xs text-[var(--text-muted)]">Episode Matching ASR Model</span>
+                                <select
+                                    value={config.external_asr_matching_model || 'whisper-small'}
+                                    onChange={(event) => handleChange('external_asr_matching_model', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                >
+                                    <option value="whisper-small">whisper-small (Recommended · 1.2 GB VRAM, safe beside 27B)</option>
+                                    <option value="whisper-large-v3-turbo">whisper-large-v3-turbo (3.4 GB VRAM)</option>
+                                </select>
+                            </label>
+                            <label className="block">
+                                <span className="text-xs text-[var(--text-muted)]">Family Review Verbatim ASR Model</span>
+                                <input
+                                    type="text"
+                                    placeholder="crisperwhisper-2-small"
+                                    value={config.external_asr_family_model || 'crisperwhisper-2-small'}
+                                    onChange={(event) => handleChange('external_asr_family_model', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                />
+                            </label>
+                            <label className="block md:col-span-2">
+                                <input
+                                    type="checkbox"
+                                    className="mr-3"
+                                    checked={config.external_asr_align_enabled !== false}
+                                    onChange={(event) => handleChange('external_asr_align_enabled', event.target.checked)}
+                                />
+                                Use external server for Nyra word-boundary alignment (/v1/audio/align)
+                            </label>
+                            <label className="block">
+                                <span className="text-xs text-[var(--text-muted)]">Ollama Server URL (optional)</span>
+                                <input
+                                    type="url"
+                                    placeholder="http://127.0.0.1:11434"
+                                    value={config.external_ollama_url || ''}
+                                    onChange={(event) => handleChange('external_ollama_url', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                />
+                            </label>
+                            <label className="block">
+                                <span className="text-xs text-[var(--text-muted)]">OpenAI-Compatible LLM URL (optional)</span>
+                                <input
+                                    type="url"
+                                    placeholder="http://127.0.0.1:11437"
+                                    value={config.external_llm_url || ''}
+                                    onChange={(event) => handleChange('external_llm_url', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                />
+                            </label>
+                            <label className="block md:col-span-2">
+                                <span className="text-xs text-[var(--text-muted)]">External LLM Model ID (optional)</span>
+                                <input
+                                    type="text"
+                                    placeholder="/models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf"
+                                    value={config.external_llm_model || ''}
+                                    onChange={(event) => handleChange('external_llm_model', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                />
+                            </label>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                            <button
+                                type="button"
+                                className="btn btn-secondary text-xs"
+                                disabled={checkingExternalAI}
+                                onClick={() => void checkExternalAI()}
+                            >
+                                {checkingExternalAI ? 'Testing…' : 'Test Connection'}
+                            </button>
+                            <span className="text-xs text-[var(--text-muted)]">Uses non-waking /health, /v1/models, and /api/tags checks.</span>
+                        </div>
+                        {externalAIError && <p className="text-xs text-red-300">{externalAIError}</p>}
+                        {externalAIStatus && (
+                            <div className="space-y-1 rounded-lg border border-[var(--border-color)] bg-black/20 p-2.5 text-xs">
+                                {(['asr', 'ollama', 'llm'] as const).map((key) => {
+                                    const entry = externalAIStatus[key];
+                                    if (!entry) return null;
+                                    const label = key === 'asr' ? 'ASR' : key === 'ollama' ? 'Ollama' : 'LLM';
+                                    return (
+                                        <div key={key} className={entry.reachable ? 'text-emerald-200' : 'text-amber-200'}>
+                                            <strong>{label}:</strong>{' '}
+                                            {entry.reachable
+                                                ? `Connected${entry.sleeping === true ? ' (sleeping — auto-wakes on job)' : entry.sleeping === false ? ' (awake)' : ''}${entry.models.length ? ` · Models: ${entry.models.join(', ')}` : ''}`
+                                                : `Unavailable (${entry.error || 'unreachable'})`}
+                                        </div>
+                                    );
+                                })}
                             </div>
                         )}
                     </div>

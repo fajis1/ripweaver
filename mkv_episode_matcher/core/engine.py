@@ -235,6 +235,13 @@ class MatchEngineV2:
         self.asr = get_asr_provider(
             model_type=config.asr_provider,
             model_name=config.asr_model_name,
+            remote_url=(
+                config.external_asr_url
+                if config.external_ai_enabled and config.external_asr_url
+                else None
+            ),
+            remote_model=config.external_asr_matching_model,
+            fallback_local=config.external_ai_fallback_local,
         )
         # Pre-load the model to avoid repeated loading delays
         self.asr.load()

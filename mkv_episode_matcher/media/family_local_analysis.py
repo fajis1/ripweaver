@@ -18,6 +18,11 @@ from typing import Annotated
 
 from pydantic import Field, TypeAdapter, ValidationError
 
+from mkv_episode_matcher.core.external_ai import (
+    ExternalAIError,
+    align_remote_audio,
+    transcribe_remote_audio,
+)
 from mkv_episode_matcher.media.family_filter import (
     FamilyFilterError,
     FamilyRecord,
@@ -345,48 +350,87 @@ def _window_findings(
     return findings
 
 
+class _LazyTimingSession:
+    """Spawn the local timing worker only when remote inference is unavailable."""
+
+    def __init__(self, owner: LocalMovieAnalysis, attempt: Path) -> None:
+        self._owner = owner
+        self._attempt = attempt
+        self._proc: subprocess.Popen | None = None
+
+    def get_process(self) -> subprocess.Popen:
+        if self._proc is None:
+            if self._owner.command is None:
+                raise FamilyFilterError(
+                    "Local timing runtime is not configured for fallback"
+                )
+            self._proc = subprocess.Popen(
+                self._owner.command,
+                # On Windows a child can keep its working directory locked until
+                # every launcher process has exited. Use the stable parent so the
+                # per-run directory can always be cleaned independently.
+                cwd=self._attempt.parent,
+                env=self._owner.environment,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        return self._proc
+
+    def close(self) -> None:
+        timing = self._proc
+        self._proc = None
+        if timing is not None and timing.poll() is None:
+            try:
+                if timing.stdin is not None:
+                    timing.stdin.close()
+                timing.wait(timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                if timing.poll() is None:
+                    timing.kill()
+
+
 class LocalMovieAnalysis:
     def __init__(
         self,
         *,
         ffmpeg: Path,
-        timing_python: Path,
-        snapshot: Path | None,
-        environment: dict[str, str],
+        timing_python: Path | None = None,
+        snapshot: Path | None = None,
+        environment: dict[str, str] | None = None,
         stop: threading.Event,
+        remote_asr_url: str | None = None,
+        remote_asr_model: str = "crisperwhisper-2-small",
+        remote_align_enabled: bool = True,
+        fallback_local: bool = True,
     ):
+        if timing_python is None and not remote_asr_url:
+            raise FamilyFilterError(
+                "Configure a local timing runtime or an external ASR server first"
+            )
         self.ffmpeg = ffmpeg
-        self.command = timing_command(timing_python, snapshot)
-        self.environment = environment
+        self.command = (
+            timing_command(timing_python, snapshot)
+            if timing_python is not None
+            else None
+        )
+        self.environment = dict(environment) if environment is not None else {}
         self.stop = stop
+        self.remote_asr_url = remote_asr_url
+        self.remote_asr_model = remote_asr_model
+        self.remote_align_enabled = remote_align_enabled
+        self.fallback_local = fallback_local
 
     @contextmanager
-    def _timing_process(self, attempt: Path) -> Iterator:
-        with subprocess.Popen(
-            self.command,
-            # On Windows a child can keep its working directory locked until
-            # every launcher process has exited. Use the stable parent so the
-            # per-run directory can always be cleaned independently.
-            cwd=attempt.parent,
-            env=self.environment,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        ) as timing:
-            try:
-                yield timing
-            finally:
-                if timing.poll() is None:
-                    try:
-                        if timing.stdin is not None:
-                            timing.stdin.close()
-                        timing.wait(timeout=10)
-                    except (OSError, subprocess.TimeoutExpired):
-                        if timing.poll() is None:
-                            timing.kill()
+    def _timing_process(self, attempt: Path) -> Iterator[_LazyTimingSession]:
+        session = _LazyTimingSession(self, attempt)
+        try:
+            yield session
+        finally:
+            session.close()
 
     def transcribe(
         self,
@@ -477,24 +521,53 @@ class LocalMovieAnalysis:
             if checkpoint.is_symlink():
                 raise FamilyFilterError("Invalid Family audio checkpoint")
             return _read_words(checkpoint, left, right)
-        self._require_running(timing, start)
         with TemporaryDirectory(prefix="audio-", dir=attempt) as working:
             wav, timed = Path(working) / "input.wav", Path(working) / "words.json"
             self._extract_audio(source, left, right, audio_index, wav)
-            words = self._run_worker_request(
-                timing,
-                start=start,
-                left=left,
-                right=right,
-                payload={
-                    "mode": "transcribe",
-                    "align": align,
-                    "wav": str(wav.resolve()),
-                    "out": str(timed.resolve()),
-                },
-                timed=timed,
-                deadline=deadline,
-            )
+            words: list[TimedWord] | None = None
+            if self.remote_asr_url:
+                try:
+                    remote = transcribe_remote_audio(
+                        self.remote_asr_url,
+                        wav,
+                        model=self.remote_asr_model,
+                        language="en",
+                        verbose_words=True,
+                        project_id="ripweaver",
+                        timeout=300.0,
+                    )
+                    serialized = [
+                        {
+                            "text": row["text"],
+                            "start": row["start"],
+                            "end": row["end"],
+                            "aligned": False,
+                        }
+                        for row in remote["words"]
+                    ]
+                    timed.write_text(json.dumps(serialized), encoding="utf-8")
+                    words = _read_words(timed, left, right)
+                except (ExternalAIError, FamilyFilterError, OSError):
+                    if not (self.fallback_local and self.command is not None):
+                        raise FamilyFilterError(
+                            "External ASR transcription failed and local fallback is unavailable"
+                        ) from None
+            if words is None:
+                proc = self._ensure_process(timing, start)
+                words = self._run_worker_request(
+                    proc,
+                    start=start,
+                    left=left,
+                    right=right,
+                    payload={
+                        "mode": "transcribe",
+                        "align": align,
+                        "wav": str(wav.resolve()),
+                        "out": str(timed.resolve()),
+                    },
+                    timed=timed,
+                    deadline=deadline,
+                )
             if checkpoint is not None:
                 # Publish only a complete and parsed chunk, refusing collisions.
                 with NamedTemporaryFile(
@@ -653,6 +726,13 @@ class LocalMovieAnalysis:
         )
         return apply_aligned_clip(words, indices, aligned)
 
+    def _ensure_process(self, timing, start: int):
+        proc = (
+            timing.get_process() if isinstance(timing, _LazyTimingSession) else timing
+        )
+        self._require_running(proc, start)
+        return proc
+
     def _require_running(self, timing, start: int) -> None:
         if timing.poll() is not None:
             detail = _format_worker_detail(start=start, returncode=timing.returncode)
@@ -734,7 +814,6 @@ class LocalMovieAnalysis:
         deadline: float,
     ) -> list[TimedWord]:
         self._check_stop(deadline)
-        self._require_running(timing, left)
         relative = [
             {
                 "text": word.text,
@@ -747,8 +826,25 @@ class LocalMovieAnalysis:
         with TemporaryDirectory(prefix="align-", dir=attempt) as working:
             wav, timed = Path(working) / "input.wav", Path(working) / "words.json"
             self._extract_audio(source, left, right, audio_index, wav)
+            if self.remote_asr_url and self.remote_align_enabled:
+                try:
+                    aligned_rows = align_remote_audio(
+                        self.remote_asr_url,
+                        wav,
+                        relative,
+                        project_id="ripweaver",
+                        timeout=300.0,
+                    )
+                    timed.write_text(json.dumps(aligned_rows), encoding="utf-8")
+                    return _read_words(timed, left, right)
+                except (ExternalAIError, FamilyFilterError, OSError):
+                    if not (self.fallback_local and self.command is not None):
+                        raise FamilyFilterError(
+                            "External alignment failed and local fallback is unavailable"
+                        ) from None
+            proc = self._ensure_process(timing, left)
             return self._run_worker_request(
-                timing,
+                proc,
                 start=left,
                 left=left,
                 right=right,

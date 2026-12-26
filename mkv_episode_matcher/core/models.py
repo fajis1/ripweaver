@@ -149,6 +149,17 @@ class Config(BaseModel):
     asr_model_name: str = "small"
     sub_provider: Literal["opensubtitles", "local"] = "opensubtitles"
 
+    # Optional trusted external GPU / AI server settings (non-secret URLs/IDs only)
+    external_ai_enabled: bool = False
+    external_ai_fallback_local: bool = True
+    external_asr_url: str | None = None
+    external_asr_matching_model: str = "whisper-small"
+    external_asr_family_model: str = "crisperwhisper-2-small"
+    external_asr_align_enabled: bool = True
+    external_ollama_url: str | None = None
+    external_llm_url: str | None = None
+    external_llm_model: str | None = None
+
     @model_validator(mode="before")
     @classmethod
     def migrate_asr_provider(cls, data: dict) -> dict:
@@ -251,6 +262,29 @@ class Config(BaseModel):
         ):
             raise ValueError("Gemini model ID is invalid")
         return cleaned
+
+    @field_validator("external_asr_url", "external_ollama_url", "external_llm_url")
+    @classmethod
+    def validate_external_urls(cls, value: str | None) -> str | None:
+        from mkv_episode_matcher.core.external_ai import validate_trusted_ai_url
+
+        return validate_trusted_ai_url(value)
+
+    @field_validator("external_asr_matching_model", "external_asr_family_model")
+    @classmethod
+    def validate_external_asr_models(cls, value: str) -> str:
+        from mkv_episode_matcher.core.external_ai import validate_external_model_id
+
+        validated = validate_external_model_id(value, allow_none=False)
+        assert validated is not None
+        return validated
+
+    @field_validator("external_llm_model")
+    @classmethod
+    def validate_external_llm_model_field(cls, value: str | None) -> str | None:
+        from mkv_episode_matcher.core.external_ai import validate_external_model_id
+
+        return validate_external_model_id(value, allow_none=True)
 
     @field_validator("gemini_fallback_models")
     @classmethod

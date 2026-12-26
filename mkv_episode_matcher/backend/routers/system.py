@@ -229,10 +229,13 @@ def _validate_executable_paths(config) -> dict[str, str]:
     errors = {}
     analyzer = config.family_analyzer_path
     if analyzer is not None and (
-        not analyzer.is_absolute() or not analyzer.is_file()
+        not analyzer.is_absolute()
+        or not analyzer.is_file()
         or (sys.platform == "win32" and analyzer.suffix.lower() != ".exe")
     ):
-        errors["family_analyzer_path"] = "Select an existing local analyzer executable by absolute path."
+        errors["family_analyzer_path"] = (
+            "Select an existing local analyzer executable by absolute path."
+        )
     if config.family_timing_python is not None:
         from mkv_episode_matcher.media.family_filter import FamilyFilterError
         from mkv_episode_matcher.media.family_local_analysis import timing_command
@@ -240,7 +243,9 @@ def _validate_executable_paths(config) -> dict[str, str]:
         try:
             timing_command(config.family_timing_python, config.family_crisper_snapshot)
         except FamilyFilterError:
-            errors["family_timing_python"] = "Select the Python executable in the timing runtime."
+            errors["family_timing_python"] = (
+                "Select the Python executable in the timing runtime."
+            )
     for field, names in expected_names.items():
         path = getattr(config, field)
         if path is None:
@@ -281,14 +286,19 @@ def get_config():
 @router.post("/gemini/models/refresh", dependencies=[Depends(require_local_control)])
 def refresh_gemini_models():
     from mkv_episode_matcher.core.environment import load_environment_settings
-    from mkv_episode_matcher.media.gemini_catalog import GeminiCatalogError, list_gemini_models
+    from mkv_episode_matcher.media.gemini_catalog import (
+        GeminiCatalogError,
+        list_gemini_models,
+    )
 
     settings = load_environment_settings()
     api_key = settings.gemini_primary_api_key or settings.gemini_paid_api_key
     try:
         return {"models": list_gemini_models(api_key)}
     except GeminiCatalogError as exc:
-        raise HTTPException(status_code=502 if api_key else 409, detail=str(exc)) from None
+        raise HTTPException(
+            status_code=502 if api_key else 409, detail=str(exc)
+        ) from None
 
 
 @router.get("/family/setup", dependencies=[Depends(require_local_control)])
@@ -299,7 +309,8 @@ def get_family_setup():
     if getattr(sys, "frozen", False):
         launcher = (
             "& '" + sys.executable.replace("'", "''") + "'"
-            if sys.platform == "win32" else shlex.quote(sys.executable)
+            if sys.platform == "win32"
+            else shlex.quote(sys.executable)
         )
     else:
         launcher = "uv run --no-sync mkv-match"
@@ -318,7 +329,10 @@ class FamilySetupCheck(BaseModel):
 @router.post("/family/setup/check", dependencies=[Depends(require_local_control)])
 def check_family_setup(request: FamilySetupCheck):
     from mkv_episode_matcher.media.family_filter import FamilyFilterError
-    from mkv_episode_matcher.media.family_setup import check_timing_runtime, check_vision_runtime
+    from mkv_episode_matcher.media.family_setup import (
+        check_timing_runtime,
+        check_vision_runtime,
+    )
 
     status = {"timing": "Choose an isolated timing runtime.", "vision": ""}
     if request.timing_python:
@@ -326,13 +340,53 @@ def check_family_setup(request: FamilySetupCheck):
             check_timing_runtime(request.timing_python, request.crisper_snapshot)
             status["timing"] = "CrisperWhisper and Nyra are available offline."
         except FamilyFilterError:
-            status["timing"] = "Timing packages or model weights are missing. Complete timing setup first."
+            status["timing"] = (
+                "Timing packages or model weights are missing. Complete timing setup first."
+            )
     try:
         check_vision_runtime()
         status["vision"] = "The local Qwen vision model is ready."
     except FamilyFilterError as exc:
         status["vision"] = str(exc)
     return status
+
+
+class ExternalAICheckRequest(BaseModel):
+    external_asr_url: str | None = None
+    external_ollama_url: str | None = None
+    external_llm_url: str | None = None
+
+
+@router.post("/external-ai/check", dependencies=[Depends(require_local_control)])
+def check_external_ai_servers(request: ExternalAICheckRequest):
+    """Run non-waking health and model-list probes against trusted external AI URLs."""
+    from mkv_episode_matcher.core.external_ai import (
+        probe_external_asr_server,
+        probe_external_ollama,
+        probe_external_openai_llm,
+        validate_trusted_ai_url,
+    )
+
+    result: dict[str, dict | None] = {"asr": None, "ollama": None, "llm": None}
+    for key, raw, prober in (
+        ("asr", request.external_asr_url, probe_external_asr_server),
+        ("ollama", request.external_ollama_url, probe_external_ollama),
+        ("llm", request.external_llm_url, probe_external_openai_llm),
+    ):
+        if raw is None or not raw.strip():
+            continue
+        try:
+            url = validate_trusted_ai_url(raw)
+        except ValueError as exc:
+            result[key] = {
+                "reachable": False,
+                "models": [],
+                "error": str(exc),
+            }
+            continue
+        if url:
+            result[key] = prober(url)
+    return result
 
 
 @router.post("/config", dependencies=[Depends(require_local_control)])
@@ -379,6 +433,9 @@ def update_config(config_data: dict):
         for credential, value in credential_updates.items():
             store_credential(credential, value)
         manager.save(new_config)
+        from mkv_episode_matcher.core.providers.asr import clear_asr_provider_cache
+
+        clear_asr_provider_cache()
         return {
             "status": "success",
             "config": _public_config(manager.load()),

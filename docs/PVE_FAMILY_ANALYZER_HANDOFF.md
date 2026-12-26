@@ -84,6 +84,24 @@ for Bonsai; its legacy F16 Ollama entry is unusable for PrismML's ternary GGUF.
   its 5-minute idle tail, large Ollama requests queue until `bonsaiSleeping`
   returns to `true`.
 
+## Guarded ASR & Forced-Alignment endpoint (CT 101, `:11438`)
+
+Verified live behind `gpu-arbiter` on private LAN port **`:11438`** (forwarding
+to loopback `127.0.0.1:11439`). Add `-L 127.0.0.1:11438:192.168.90.246:11438`
+alongside the existing tunnel forwards so Windows connects to
+`http://127.0.0.1:11438`.
+
+- **Exact model IDs (`GET /v1/models`, non-waking):**
+  - `"whisper-small"` (`faster-whisper` / CTranslate2 CUDA `float32`, 1,228 MiB; safe beside awake Bonsai 27B)
+  - `"whisper-large-v3-turbo"` (`faster-whisper` / CTranslate2 CUDA `float32`, 3,404 MiB; use when Bonsai is sleeping)
+  - `"crisperwhisper-2-small"` (`crisperwhisper` CUDA `float16`, 1,526 MiB; pinned revision `bcaecf0a584a1f600d8897fe6032b9e2e56429a7`)
+  - `"nyra-align-en"` (`nyra-forced-aligner` CUDA, +60 MiB co-resident with CrisperWhisper)
+- **Non-waking status:** `GET /health` (`loaded_models`, `sleeping`, `in_flight`, `idle_timeout_seconds: 180`), `GET /asr/status`.
+- **Endpoints & limits:**
+  - `POST /v1/audio/transcriptions` (`multipart/form-data`, up to 120 MiB / ~60 min PCM16 16 kHz mono WAV; supports `response_format=verbose_json` + `timestamp_granularities[]=word`).
+  - `POST /v1/audio/align` (`application/json` with `audio_base64` + `text` or multipart; up to 120 MiB / 135 s).
+- **Required header & timeout:** Send `X-Project-Id: ripweaver` (or `rescript`). Recommended client read timeout: `300s` for bounded clips, `1800s` for hour-long recordings. Idle worker auto-unloads after `180s` back to `0 MiB` VRAM.
+
 ## Find the right guest
 
 1. Identify the existing P100 owner. Prefer a Linux guest that already has

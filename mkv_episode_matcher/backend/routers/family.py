@@ -205,20 +205,45 @@ def align_window(session_id: str, body: AlignWindowRequest, store: StoreDep) -> 
     try:
         ffmpeg = resolve_ffmpeg_path(None)
         cfg = get_config_manager().load()
+        remote_asr_url = (
+            cfg.external_asr_url
+            if cfg.external_ai_enabled
+            and cfg.external_asr_url
+            and cfg.external_asr_align_enabled
+            else None
+        )
         python_raw = getattr(cfg, "family_timing_python", None)
         snap_raw = getattr(cfg, "family_crisper_snapshot", None)
+        timing_python: Path | None = None
+        snapshot: Path | None = None
         if python_raw:
-            timing_python = Path(python_raw)
-            snapshot = Path(snap_raw) if snap_raw else None
+            candidate_py = Path(python_raw)
+            candidate_snap = Path(snap_raw) if snap_raw else None
+            try:
+                check_timing_runtime(candidate_py, candidate_snap)
+                timing_python = candidate_py
+                snapshot = candidate_snap
+            except FamilyFilterError:
+                if not remote_asr_url:
+                    raise
         else:
             tools = detected_timing_tools()
-            if not tools:
-                raise FamilyFilterError(
-                    "Set up the isolated Family timing runtime first"
+            if tools:
+                candidate_py = Path(tools[0]["python"])
+                candidate_snap = (
+                    Path(tools[0]["snapshot"]) if tools[0].get("snapshot") else None
                 )
-            timing_python = Path(tools[0]["python"])
-            snapshot = Path(tools[0]["snapshot"]) if tools[0].get("snapshot") else None
-        check_timing_runtime(timing_python, snapshot)
+                try:
+                    check_timing_runtime(candidate_py, candidate_snap)
+                    timing_python = candidate_py
+                    snapshot = candidate_snap
+                except FamilyFilterError:
+                    if not remote_asr_url:
+                        raise
+            elif not remote_asr_url:
+                raise FamilyFilterError(
+                    "Set up the isolated Family timing runtime or enable an external ASR server first"
+                )
         return store.align_window(
             session_id,
             start_ms=body.start_ms,
@@ -227,6 +252,9 @@ def align_window(session_id: str, body: AlignWindowRequest, store: StoreDep) -> 
             ffmpeg=ffmpeg,
             timing_python=timing_python,
             snapshot=snapshot,
+            remote_asr_url=remote_asr_url,
+            remote_align_enabled=cfg.external_asr_align_enabled,
+            fallback_local=cfg.external_ai_fallback_local,
         )
     except KeyError:
         raise HTTPException(status_code=404, detail="Session not found") from None
