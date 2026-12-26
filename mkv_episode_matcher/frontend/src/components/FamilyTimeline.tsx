@@ -1,0 +1,343 @@
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+
+export interface TimelineWord {
+  index: number;
+  text: string;
+  start_ms: number;
+  end_ms: number;
+  aligned: boolean;
+}
+
+export interface TimelineEdit {
+  start_ms: number;
+  end_ms: number;
+  action: 'mute' | 'skip';
+}
+
+interface FamilyTimelineProps {
+  durationMs: number;
+  viewStartMs: number;
+  viewEndMs: number;
+  words: TimelineWord[];
+  effectiveEdits: TimelineEdit[];
+  draftStartMs: number;
+  draftEndMs: number;
+  draftLabel: string;
+  playheadMs: number | null;
+  peaks: number[];
+  onChangeDraft: (startMs: number, endMs: number) => void;
+  onSeek: (movieMs: number) => void;
+  onZoom: (factor: number) => void;
+  onPan: (deltaMs: number) => void;
+  onFitSelection: () => void;
+  onSelectWord: (wordIndex: number, shiftKey: boolean) => void;
+}
+
+type DragState =
+  | { type: 'start'; originX: number; initStart: number; initEnd: number }
+  | { type: 'end'; originX: number; initStart: number; initEnd: number }
+  | { type: 'move'; originX: number; initStart: number; initEnd: number }
+  | { type: 'seek' };
+
+const RULER_H = 20;
+const WORD_H = 30;
+const WAVE_H = 74;
+const TOTAL_H = RULER_H + WORD_H + WAVE_H;
+const TICK_STEPS_MS = [100, 250, 500, 1000, 2000, 5000, 10000, 15000, 30000];
+const MIN_DRAFT_MS = 20;
+
+function formatTick(ms: number): string {
+  const clamped = Math.max(0, Math.round(ms));
+  const hours = Math.floor(clamped / 3_600_000);
+  const mins = Math.floor((clamped % 3_600_000) / 60_000);
+  const secs = Math.floor((clamped % 60_000) / 1000);
+  const tenths = Math.floor((clamped % 1000) / 100);
+  if (hours > 0) {
+    return `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${tenths}`;
+}
+
+function FamilyTimeline({
+  durationMs,
+  viewStartMs,
+  viewEndMs,
+  words,
+  effectiveEdits,
+  draftStartMs,
+  draftEndMs,
+  draftLabel,
+  playheadMs,
+  peaks,
+  onChangeDraft,
+  onSeek,
+  onZoom,
+  onPan,
+  onFitSelection,
+  onSelectWord,
+}: FamilyTimelineProps) {
+  const trackRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const dragRef = useRef<DragState | null>(null);
+  const [width, setWidth] = useState(0);
+  const [dragMode, setDragMode] = useState<DragState['type'] | null>(null);
+
+  const spanMs = Math.max(100, viewEndMs - viewStartMs);
+  const toX = (ms: number) => ((ms - viewStartMs) / spanMs) * width;
+  const toMs = (x: number) => Math.round(viewStartMs + (Math.max(0, Math.min(width, x)) / Math.max(1, width)) * spanMs);
+
+  useEffect(() => {
+    const el = trackRef.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() => setWidth(el.clientWidth));
+    observer.observe(el);
+    setWidth(el.clientWidth);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || width <= 0) return;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(WAVE_H * dpr);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, width, WAVE_H);
+
+    // Subtle baseline
+    const midY = WAVE_H / 2;
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+    ctx.fillRect(0, 0, width, WAVE_H);
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
+    ctx.beginPath();
+    ctx.moveTo(0, midY);
+    ctx.lineTo(width, midY);
+    ctx.stroke();
+
+    // Waveform amplitude bars
+    if (peaks.length > 0) {
+      const barW = Math.max(1, width / peaks.length);
+      ctx.fillStyle = 'rgba(96, 165, 250, 0.58)';
+      for (let i = 0; i < peaks.length; i += 1) {
+        const amp = Math.max(1, peaks[i] * (WAVE_H * 0.44));
+        const x = (i / peaks.length) * width;
+        ctx.fillRect(x, midY - amp, Math.max(1, barW - 0.5), amp * 2);
+      }
+    }
+
+    // Existing committed edits behind the active draft box
+    for (const edit of effectiveEdits) {
+      if (edit.end_ms <= viewStartMs || edit.start_ms >= viewEndMs) continue;
+      const x0 = Math.max(0, toX(edit.start_ms));
+      const x1 = Math.min(width, toX(edit.end_ms));
+      ctx.fillStyle =
+        edit.action === 'skip'
+          ? 'rgba(244, 63, 94, 0.34)'
+          : 'rgba(251, 191, 36, 0.30)';
+      ctx.fillRect(x0, 0, Math.max(2, x1 - x0), WAVE_H);
+      ctx.fillStyle =
+        edit.action === 'skip'
+          ? 'rgba(244, 63, 94, 0.9)'
+          : 'rgba(251, 191, 36, 0.9)';
+      ctx.fillRect(x0, 0, Math.max(2, x1 - x0), 3);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [width, viewStartMs, viewEndMs, peaks, effectiveEdits]);
+
+  const tickStep = TICK_STEPS_MS.find((step) => (step / spanMs) * width >= 68) ?? 30000;
+  const firstTick = Math.ceil(viewStartMs / tickStep) * tickStep;
+  const ticks: number[] = [];
+  for (let t = firstTick; t <= viewEndMs; t += tickStep) {
+    ticks.push(t);
+  }
+
+  const visibleWords =
+    spanMs <= 35_000
+      ? words.filter((word) => word.end_ms > viewStartMs && word.start_ms < viewEndMs)
+      : [];
+
+  const handleTrackPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || !trackRef.current) return;
+    const rect = trackRef.current.getBoundingClientRect();
+    const movieMs = toMs(event.clientX - rect.left);
+    dragRef.current = { type: 'seek' };
+    setDragMode('seek');
+    trackRef.current.setPointerCapture(event.pointerId);
+    onSeek(movieMs);
+  };
+
+  const startHandleDrag = (
+    event: ReactPointerEvent<HTMLDivElement>,
+    type: 'start' | 'end' | 'move',
+  ) => {
+    event.stopPropagation();
+    if (event.button !== 0 || !trackRef.current) return;
+    dragRef.current = {
+      type,
+      originX: event.clientX,
+      initStart: draftStartMs,
+      initEnd: draftEndMs,
+    };
+    setDragMode(type);
+    trackRef.current.setPointerCapture(event.pointerId);
+  };
+
+  const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || !trackRef.current || width <= 0) return;
+    const rect = trackRef.current.getBoundingClientRect();
+    if (drag.type === 'seek') {
+      onSeek(toMs(event.clientX - rect.left));
+      return;
+    }
+    const deltaMs = Math.round(((event.clientX - drag.originX) / width) * spanMs);
+    if (drag.type === 'start') {
+      const next = Math.max(0, Math.min(drag.initEnd - MIN_DRAFT_MS, drag.initStart + deltaMs));
+      onChangeDraft(next, drag.initEnd);
+    } else if (drag.type === 'end') {
+      const next = Math.min(durationMs, Math.max(drag.initStart + MIN_DRAFT_MS, drag.initEnd + deltaMs));
+      onChangeDraft(drag.initStart, next);
+    } else {
+      const length = drag.initEnd - drag.initStart;
+      const nextStart = Math.max(0, Math.min(durationMs - length, drag.initStart + deltaMs));
+      onChangeDraft(nextStart, nextStart + length);
+    }
+  };
+
+  const endDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!dragRef.current) return;
+    dragRef.current = null;
+    setDragMode(null);
+    if (trackRef.current?.hasPointerCapture(event.pointerId)) {
+      trackRef.current.releasePointerCapture(event.pointerId);
+    }
+  };
+
+  const draftX0 = Math.max(-2, toX(draftStartMs));
+  const draftX1 = Math.min(width + 2, toX(draftEndMs));
+  const draftW = Math.max(12, draftX1 - draftX0);
+  const draftVisible = draftEndMs >= viewStartMs && draftStartMs <= viewEndMs;
+  const playheadX = playheadMs !== null ? toX(playheadMs) : null;
+
+  return (
+    <div className="flex flex-col gap-1.5 select-none">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
+        <div className="flex items-center gap-2">
+          <span className="font-medium text-cyan-200">{draftLabel}</span>
+          <span>Drag cyan edges to trim, drag box to slide, click ruler/waveform to seek</span>
+        </div>
+        <div className="flex items-center gap-1">
+          <button type="button" className="px-2 py-0.5 rounded bg-[var(--bg-tertiary)] hover:bg-slate-600 text-white" onClick={() => onPan(-Math.round(spanMs * 0.4))}>← Pan</button>
+          <button type="button" className="px-2 py-0.5 rounded bg-[var(--bg-tertiary)] hover:bg-slate-600 text-white" onClick={() => onPan(Math.round(spanMs * 0.4))}>Pan →</button>
+          <button type="button" className="px-2 py-0.5 rounded bg-[var(--bg-tertiary)] hover:bg-slate-600 text-white" onClick={() => onZoom(0.6)}>Zoom +</button>
+          <button type="button" className="px-2 py-0.5 rounded bg-[var(--bg-tertiary)] hover:bg-slate-600 text-white" onClick={() => onZoom(1.6)}>Zoom −</button>
+          <button type="button" className="px-2 py-0.5 rounded bg-[var(--bg-tertiary)] hover:bg-slate-600 text-white" onClick={onFitSelection}>Fit</button>
+        </div>
+      </div>
+
+      <div
+        ref={trackRef}
+        style={{ height: `${TOTAL_H}px` }}
+        onPointerDown={handleTrackPointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+        onWheel={(event) => {
+          event.preventDefault();
+          onZoom(event.deltaY < 0 ? 0.78 : 1.28);
+        }}
+        className="relative w-full rounded-lg border border-[var(--border-color)] bg-slate-950/90 overflow-hidden cursor-crosshair touch-none"
+      >
+        {/* Time ruler */}
+        <div style={{ height: `${RULER_H}px` }} className="relative border-b border-slate-800 bg-slate-900/90">
+          {ticks.map((tick) => (
+            <div key={tick} style={{ left: `${toX(tick)}px` }} className="absolute top-0 bottom-0 flex items-end">
+              <div className="w-px h-2 bg-slate-600" />
+              <span className="ml-1 mb-0.5 font-mono text-[10px] text-slate-400 whitespace-nowrap">
+                {formatTick(tick)}
+              </span>
+            </div>
+          ))}
+        </div>
+
+        {/* Word chips lane */}
+        <div style={{ height: `${WORD_H}px` }} className="relative border-b border-slate-800 bg-slate-900/60 overflow-hidden">
+          {visibleWords.map((word) => {
+            const x0 = Math.max(0, toX(word.start_ms));
+            const x1 = Math.min(width, toX(word.end_ms));
+            const w = Math.max(8, x1 - x0);
+            const inDraft = word.end_ms > draftStartMs && word.start_ms < draftEndMs;
+            return (
+              <button
+                key={word.index}
+                type="button"
+                title={`${word.text} (${formatTick(word.start_ms)}–${formatTick(word.end_ms)})`}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelectWord(word.index, e.shiftKey);
+                }}
+                style={{ left: `${x0}px`, width: `${w}px` }}
+                className={`absolute top-1 bottom-1 px-1 rounded text-[10px] leading-none truncate text-left border transition ${
+                  inDraft
+                    ? 'bg-cyan-500/35 border-cyan-300 text-white'
+                    : 'bg-slate-800/90 border-slate-700 text-slate-200 hover:bg-slate-700'
+                } ${!word.aligned ? 'border-dashed' : ''}`}
+              >
+                {word.text}
+              </button>
+            );
+          })}
+          {visibleWords.length === 0 && (
+            <div className="h-full flex items-center px-2 text-[10px] text-slate-500">
+              {spanMs > 35_000 ? 'Zoom in to see word chips' : 'No recognized words in this window'}
+            </div>
+          )}
+        </div>
+
+        {/* Waveform lane */}
+        <div style={{ height: `${WAVE_H}px` }} className="relative">
+          <canvas ref={canvasRef} style={{ width: '100%', height: `${WAVE_H}px` }} className="block" />
+
+          {/* Active draggable selection overlay */}
+          {draftVisible && (
+            <div
+              style={{ left: `${draftX0}px`, width: `${draftW}px` }}
+              onPointerDown={(e) => startHandleDrag(e, 'move')}
+              className={`absolute top-0 bottom-0 border-2 border-cyan-300 bg-cyan-400/15 ${
+                dragMode === 'move' ? 'cursor-grabbing' : 'cursor-grab'
+              }`}
+            >
+              <div
+                onPointerDown={(e) => startHandleDrag(e, 'start')}
+                title="Drag left edge to trim start"
+                className="absolute -left-1.5 top-0 bottom-0 w-3 bg-cyan-300/90 hover:bg-white rounded-l cursor-ew-resize flex items-center justify-center"
+              >
+                <div className="w-0.5 h-6 bg-slate-900/70 rounded" />
+              </div>
+              <div
+                onPointerDown={(e) => startHandleDrag(e, 'end')}
+                title="Drag right edge to trim end"
+                className="absolute -right-1.5 top-0 bottom-0 w-3 bg-cyan-300/90 hover:bg-white rounded-r cursor-ew-resize flex items-center justify-center"
+              >
+                <div className="w-0.5 h-6 bg-slate-900/70 rounded" />
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Playhead needle */}
+        {playheadX !== null && playheadX >= 0 && playheadX <= width && (
+          <div
+            style={{ left: `${playheadX}px` }}
+            className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white shadow-[0_0_6px_rgba(34,211,238,0.9)]"
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default FamilyTimeline;

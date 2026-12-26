@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import FamilyTimeline, { type TimelineEdit, type TimelineWord } from './FamilyTimeline';
 
 interface FamilySessionSummary {
   session_id: string;
@@ -23,14 +24,6 @@ interface FamilySessionSummary {
   available_tiers?: string[];
 }
 
-interface WordItem {
-  index: number;
-  text: string;
-  start_ms: number;
-  end_ms: number;
-  aligned: boolean;
-}
-
 interface FindingItem {
   finding_id: string;
   category: 'sexual_dialogue' | 'profanity' | 'sexual_scene';
@@ -47,20 +40,16 @@ interface FindingItem {
   manual: boolean;
 }
 
-interface EffectiveEdit {
-  start_ms: number;
-  end_ms: number;
-  action: 'mute' | 'skip';
-}
-
 interface SessionDetail {
   session: FamilySessionSummary;
-  words: WordItem[];
+  words: TimelineWord[];
   findings: FindingItem[];
-  effective_edits: EffectiveEdit[];
+  effective_edits: TimelineEdit[];
 }
 
-const WINDOW_SIZE = 200;
+const WINDOW_WORDS = 200;
+const MAX_VIEW_MS = 45_000;
+const MIN_VIEW_MS = 1_500;
 
 function formatMs(ms: number): string {
   const clamped = Math.max(0, Math.round(ms));
@@ -73,6 +62,7 @@ function formatMs(ms: number): string {
 
 function parseTimeInput(value: string): number | null {
   const clean = value.trim();
+  if (!clean) return null;
   const parts = clean.split(':').map((p) => Number(p));
   if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
   if (parts.length === 1) return Math.round(parts[0] * 1000);
@@ -81,12 +71,39 @@ function parseTimeInput(value: string): number | null {
   return null;
 }
 
+function keptSegments(startMs: number, endMs: number, edits: TimelineEdit[]): Array<[number, number]> {
+  const cuts = edits
+    .filter((e) => e.action === 'skip' && e.end_ms > startMs && e.start_ms < endMs)
+    .map((e): [number, number] => [Math.max(startMs, e.start_ms), Math.min(endMs, e.end_ms)])
+    .sort((a, b) => a[0] - b[0]);
+  const kept: Array<[number, number]> = [];
+  let cursor = startMs;
+  for (const [cs, ce] of cuts) {
+    if (cs > cursor) kept.push([cursor, cs]);
+    cursor = Math.max(cursor, ce);
+  }
+  if (cursor < endMs) kept.push([cursor, endMs]);
+  return kept;
+}
+
+function clampWindow(start: number, end: number, duration: number): { start_ms: number; end_ms: number } {
+  const span = Math.max(MIN_VIEW_MS, Math.min(MAX_VIEW_MS, duration, end - start));
+  const clampedStart = Math.max(0, Math.min(duration - span, Math.round(start)));
+  return { start_ms: clampedStart, end_ms: Math.min(duration, Math.round(clampedStart + span)) };
+}
+
+function windowAround(startMs: number, endMs: number, durationMs: number): { start_ms: number; end_ms: number } {
+  const pad = Math.max(4000, Math.round((endMs - startMs) * 1.2));
+  return clampWindow(startMs - pad, endMs + pad, durationMs);
+}
+
 function FamilyEditorView() {
   const [sessions, setSessions] = useState<FamilySessionSummary[]>([]);
-  const [activeId, setActiveId] = useState<string>('');
+  const [activeId, setActiveId] = useState('');
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [statusNote, setStatusNote] = useState<string | null>(null);
   const [showOpen, setShowOpen] = useState(false);
 
   const [openLabel, setOpenLabel] = useState('');
@@ -97,21 +114,22 @@ function FamilyEditorView() {
 
   const [sortMode, setSortMode] = useState<'uncertain' | 'timeline'>('uncertain');
   const [filterMode, setFilterMode] = useState<'all' | 'uncertain' | 'sexual' | 'profanity' | 'restored'>('all');
-  const [activeFindingId, setActiveFindingId] = useState<string | null>(null);
 
-  const [previewRange, setPreviewRange] = useState<{ start: number; end: number } | null>(null);
+  const [activeFindingId, setActiveFindingId] = useState<string | null>(null);
+  const [draftRange, setDraftRange] = useState<{ start_ms: number; end_ms: number } | null>(null);
+  const [draftCategory, setDraftCategory] = useState<'sexual_dialogue' | 'profanity' | 'sexual_scene'>('sexual_dialogue');
+  const [viewWindow, setViewWindow] = useState<{ start_ms: number; end_ms: number } | null>(null);
   const [previewMode, setPreviewMode] = useState<'original' | 'edited'>('edited');
+  const [previewWindow, setPreviewWindow] = useState<{ start_ms: number; end_ms: number } | null>(null);
+  const [peaks, setPeaks] = useState<number[]>([]);
+  const [playheadMs, setPlayheadMs] = useState<number | null>(null);
 
   const [wordOffset, setWordOffset] = useState(0);
   const [wordSearch, setWordSearch] = useState('');
   const [jumpInput, setJumpInput] = useState('');
   const [selAnchor, setSelAnchor] = useState<number | null>(null);
-  const [selEnd, setSelEnd] = useState<number | null>(null);
 
-  const [manualStart, setManualStart] = useState('');
-  const [manualEnd, setManualEnd] = useState('');
-  const [manualCategory, setManualCategory] = useState<'sexual_dialogue' | 'profanity' | 'sexual_scene'>('sexual_dialogue');
-  const [manualAction, setManualAction] = useState<'mute' | 'skip'>('mute');
+  const videoRef = useRef<HTMLVideoElement>(null);
 
   const loadSessions = async (selectId?: string) => {
     try {
@@ -141,6 +159,22 @@ function FamilyEditorView() {
       if (!res.ok) throw new Error('Could not load review details.');
       const data: SessionDetail = await res.json();
       setDetail(data);
+      const first = data.findings.find((f) => f.uncertain) ?? data.findings[0];
+      if (first) {
+        const win = windowAround(first.effective_start_ms, first.effective_end_ms, data.session.duration_ms);
+        setActiveFindingId(first.finding_id);
+        setDraftRange({ start_ms: first.effective_start_ms, end_ms: first.effective_end_ms });
+        setViewWindow(win);
+        setPreviewWindow(win);
+        setPlayheadMs(first.effective_start_ms);
+      } else {
+        const win = clampWindow(0, Math.min(12_000, data.session.duration_ms), data.session.duration_ms);
+        setActiveFindingId(null);
+        setDraftRange({ start_ms: 0, end_ms: Math.min(2000, data.session.duration_ms) });
+        setViewWindow(win);
+        setPreviewWindow(win);
+        setPlayheadMs(0);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not load review details.');
     } finally {
@@ -157,10 +191,42 @@ function FamilyEditorView() {
     if (activeId) void loadDetail(activeId);
   }, [activeId]);
 
-  const applyRevision = async (body: Record<string, unknown>) => {
+  // Fetch waveform peaks whenever the visible timeline window changes.
+  useEffect(() => {
+    if (!detail || !viewWindow || !detail.session.has_source_preview) {
+      setPeaks([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const url = `/family/sessions/${encodeURIComponent(detail.session.session_id)}/waveform?start_ms=${viewWindow.start_ms}&end_ms=${viewWindow.end_ms}&bins=400`;
+        const res = await fetch(url);
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        if (!cancelled) setPeaks(Array.isArray(data.peaks) ? data.peaks : []);
+      } catch {
+        if (!cancelled) setPeaks([]);
+      }
+    }, 150);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [detail?.session.session_id, detail?.session.has_source_preview, viewWindow?.start_ms, viewWindow?.end_ms]);
+
+  // Debounce video preview reload so dragging handles stays silky-smooth.
+  useEffect(() => {
+    if (!viewWindow) return;
+    const timer = window.setTimeout(() => setPreviewWindow(viewWindow), 320);
+    return () => window.clearTimeout(timer);
+  }, [viewWindow]);
+
+  const applyRevision = useCallback(async (body: Record<string, unknown>, note?: string) => {
     if (!activeId) return;
     setBusy(true);
     setError(null);
+    setStatusNote(null);
     try {
       const res = await fetch(`/family/sessions/${encodeURIComponent(activeId)}/revise`, {
         method: 'POST',
@@ -171,12 +237,13 @@ function FamilyEditorView() {
       if (!res.ok) throw new Error(typeof payload.detail === 'string' ? payload.detail : 'Edit failed.');
       setDetail(payload);
       setSessions((prev) => prev.map((row) => (row.session_id === payload.session.session_id ? payload.session : row)));
+      if (note) setStatusNote(note);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Edit failed.');
     } finally {
       setBusy(false);
     }
-  };
+  }, [activeId]);
 
   const handleOpenSession = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -206,19 +273,174 @@ function FamilyEditorView() {
     }
   };
 
-  const focusMs = (startMs: number, endMs: number, fid?: string) => {
+  const focusRange = (startMs: number, endMs: number, fid: string | null) => {
     if (!detail) return;
-    if (fid) setActiveFindingId(fid);
-    const clipStart = Math.max(0, startMs - 4000);
-    const clipEnd = Math.min(detail.session.duration_ms, Math.max(endMs + 4000, clipStart + 4000));
-    setPreviewRange({ start: clipStart, end: clipEnd });
+    setActiveFindingId(fid);
+    setDraftRange({ start_ms: startMs, end_ms: Math.max(startMs + 20, endMs) });
+    const win = windowAround(startMs, endMs, detail.session.duration_ms);
+    setViewWindow(win);
+    setPreviewWindow(win);
+    setPlayheadMs(startMs);
     if (detail.words.length > 0) {
       const idx = detail.words.findIndex((w) => w.end_ms >= startMs);
-      if (idx >= 0) {
-        setWordOffset(Math.max(0, idx - 30));
-      }
+      if (idx >= 0) setWordOffset(Math.max(0, idx - 30));
     }
   };
+
+  const handleSelectWord = (wordIndex: number, shiftKey: boolean) => {
+    if (!detail) return;
+    const target = detail.words[wordIndex];
+    if (!target) return;
+    setActiveFindingId(null);
+    if (shiftKey && selAnchor !== null && detail.words[selAnchor]) {
+      const lo = Math.min(selAnchor, wordIndex);
+      const hi = Math.max(selAnchor, wordIndex);
+      const first = detail.words[lo];
+      const last = detail.words[hi];
+      const next = { start_ms: first.start_ms, end_ms: Math.max(first.start_ms + 20, last.end_ms) };
+      setDraftRange(next);
+      setPlayheadMs(next.start_ms);
+      if (!viewWindow || next.start_ms < viewWindow.start_ms || next.end_ms > viewWindow.end_ms) {
+        setViewWindow(windowAround(next.start_ms, next.end_ms, detail.session.duration_ms));
+      }
+      return;
+    }
+    setSelAnchor(wordIndex);
+    const next = { start_ms: target.start_ms, end_ms: Math.max(target.start_ms + 20, target.end_ms) };
+    setDraftRange(next);
+    setPlayheadMs(next.start_ms);
+    if (!viewWindow || target.start_ms < viewWindow.start_ms || target.end_ms > viewWindow.end_ms) {
+      setViewWindow(windowAround(next.start_ms, next.end_ms, detail.session.duration_ms));
+    }
+  };
+
+  const commitDraftAction = (action: 'mute' | 'skip' | 'restore') => {
+    if (!draftRange) return;
+    if (action === 'restore') {
+      if (activeFindingId) {
+        void applyRevision({ op: 'override', finding_id: activeFindingId, decision: 'restore' }, 'Restored finding.');
+      } else {
+        void applyRevision(
+          { op: 'restore_range', start_ms: draftRange.start_ms, end_ms: draftRange.end_ms },
+          `Restored ${formatMs(draftRange.start_ms)}–${formatMs(draftRange.end_ms)}.`,
+        );
+      }
+      return;
+    }
+    if (activeFindingId) {
+      void applyRevision(
+        {
+          op: 'override',
+          finding_id: activeFindingId,
+          decision: action,
+          start_ms: draftRange.start_ms,
+          end_ms: draftRange.end_ms,
+        },
+        `Updated to ${action.toUpperCase()} (${formatMs(draftRange.start_ms)}–${formatMs(draftRange.end_ms)}).`,
+      );
+      return;
+    }
+    void applyRevision(
+      {
+        op: 'add_manual',
+        category: draftCategory,
+        action,
+        start_ms: draftRange.start_ms,
+        end_ms: draftRange.end_ms,
+        uncertain: false,
+      },
+      `Added ${action.toUpperCase()} (${formatMs(draftRange.start_ms)}–${formatMs(draftRange.end_ms)}).`,
+    );
+  };
+
+  const handleSeek = (movieMs: number) => {
+    setPlayheadMs(movieMs);
+    const video = videoRef.current;
+    if (!video || !previewWindow || !detail) return;
+    if (movieMs < previewWindow.start_ms || movieMs > previewWindow.end_ms) return;
+    if (previewMode === 'original') {
+      video.currentTime = (movieMs - previewWindow.start_ms) / 1000;
+      return;
+    }
+    const segs = keptSegments(previewWindow.start_ms, previewWindow.end_ms, detail.effective_edits);
+    let elapsed = 0;
+    for (const [s, e] of segs) {
+      if (movieMs <= s) {
+        video.currentTime = elapsed / 1000;
+        return;
+      }
+      if (movieMs <= e) {
+        video.currentTime = (elapsed + (movieMs - s)) / 1000;
+        return;
+      }
+      elapsed += e - s;
+    }
+    video.currentTime = elapsed / 1000;
+  };
+
+  const handleVideoTimeUpdate = () => {
+    const video = videoRef.current;
+    if (!video || !previewWindow || !detail) return;
+    const clipMs = video.currentTime * 1000;
+    if (previewMode === 'original') {
+      setPlayheadMs(Math.round(previewWindow.start_ms + clipMs));
+      return;
+    }
+    const segs = keptSegments(previewWindow.start_ms, previewWindow.end_ms, detail.effective_edits);
+    let remaining = clipMs;
+    for (const [s, e] of segs) {
+      const len = e - s;
+      if (remaining <= len) {
+        setPlayheadMs(Math.round(s + remaining));
+        return;
+      }
+      remaining -= len;
+    }
+    setPlayheadMs(previewWindow.end_ms);
+  };
+
+  const handleZoom = (factor: number) => {
+    if (!detail || !viewWindow) return;
+    const center = draftRange
+      ? (draftRange.start_ms + draftRange.end_ms) / 2
+      : (viewWindow.start_ms + viewWindow.end_ms) / 2;
+    const half = Math.max(MIN_VIEW_MS / 2, Math.min(MAX_VIEW_MS / 2, ((viewWindow.end_ms - viewWindow.start_ms) * factor) / 2));
+    setViewWindow(clampWindow(center - half, center + half, detail.session.duration_ms));
+  };
+
+  const handlePan = (deltaMs: number) => {
+    if (!detail || !viewWindow) return;
+    setViewWindow(clampWindow(viewWindow.start_ms + deltaMs, viewWindow.end_ms + deltaMs, detail.session.duration_ms));
+  };
+
+  // Keyboard shortcuts: Space play/pause, [ / ] set edges at playhead, Ctrl+Z undo.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const tag = (event.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
+        event.preventDefault();
+        if (detail?.session.can_undo && !busy) void applyRevision({ op: 'undo' }, 'Undid last edit.');
+        return;
+      }
+      if (event.key === ' ' && videoRef.current) {
+        event.preventDefault();
+        if (videoRef.current.paused) void videoRef.current.play();
+        else videoRef.current.pause();
+        return;
+      }
+      if (event.key === '[' && playheadMs !== null && draftRange) {
+        event.preventDefault();
+        setDraftRange({ start_ms: Math.min(draftRange.end_ms - 20, playheadMs), end_ms: draftRange.end_ms });
+      }
+      if (event.key === ']' && playheadMs !== null && draftRange) {
+        event.preventDefault();
+        setDraftRange({ start_ms: draftRange.start_ms, end_ms: Math.max(draftRange.start_ms + 20, playheadMs) });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [applyRevision, busy, detail?.session.can_undo, draftRange, playheadMs]);
 
   const filteredFindings = useMemo(() => {
     if (!detail) return [];
@@ -230,9 +452,7 @@ function FamilyEditorView() {
       return true;
     });
     return [...rows].sort((a, b) => {
-      if (sortMode === 'uncertain' && a.uncertain !== b.uncertain) {
-        return a.uncertain ? -1 : 1;
-      }
+      if (sortMode === 'uncertain' && a.uncertain !== b.uncertain) return a.uncertain ? -1 : 1;
       return a.start_ms - b.start_ms;
     });
   }, [detail, filterMode, sortMode]);
@@ -242,11 +462,9 @@ function FamilyEditorView() {
     const currentIndex = filteredFindings.findIndex((f) => f.finding_id === activeFindingId);
     let target: FindingItem | undefined;
     if (direction === 'prev') {
-      const idx = currentIndex <= 0 ? filteredFindings.length - 1 : currentIndex - 1;
-      target = filteredFindings[idx];
+      target = filteredFindings[currentIndex <= 0 ? filteredFindings.length - 1 : currentIndex - 1];
     } else if (direction === 'next') {
-      const idx = currentIndex < 0 || currentIndex >= filteredFindings.length - 1 ? 0 : currentIndex + 1;
-      target = filteredFindings[idx];
+      target = filteredFindings[currentIndex < 0 || currentIndex >= filteredFindings.length - 1 ? 0 : currentIndex + 1];
     } else {
       const ordered = [
         ...filteredFindings.slice(Math.max(0, currentIndex + 1)),
@@ -254,19 +472,17 @@ function FamilyEditorView() {
       ];
       target = ordered.find((f) => f.uncertain);
     }
-    if (target) focusMs(target.effective_start_ms, target.effective_end_ms, target.finding_id);
+    if (target) focusRange(target.effective_start_ms, target.effective_end_ms, target.finding_id);
   };
 
   const visibleWords = useMemo(() => {
     if (!detail) return [];
     const query = wordSearch.trim().toLowerCase();
-    if (query) {
-      return detail.words.filter((w) => w.text.toLowerCase().includes(query)).slice(0, WINDOW_SIZE);
-    }
-    return detail.words.slice(wordOffset, wordOffset + WINDOW_SIZE);
+    if (query) return detail.words.filter((w) => w.text.toLowerCase().includes(query)).slice(0, WINDOW_WORDS);
+    return detail.words.slice(wordOffset, wordOffset + WINDOW_WORDS);
   }, [detail, wordOffset, wordSearch]);
 
-  const wordStatus = (word: WordItem): 'mute' | 'skip' | null => {
+  const wordStatus = (word: TimelineWord): 'mute' | 'skip' | null => {
     if (!detail) return null;
     let state: 'mute' | 'skip' | null = null;
     for (const edit of detail.effective_edits) {
@@ -278,24 +494,9 @@ function FamilyEditorView() {
     return state;
   };
 
-  const selectedRange = useMemo(() => {
-    if (!detail || selAnchor === null) return null;
-    const lo = Math.min(selAnchor, selEnd ?? selAnchor);
-    const hi = Math.max(selAnchor, selEnd ?? selAnchor);
-    const first = detail.words[lo];
-    const last = detail.words[hi];
-    if (!first || !last) return null;
-    return {
-      lo,
-      hi,
-      start_ms: first.start_ms,
-      end_ms: Math.max(first.start_ms + 1, last.end_ms),
-    };
-  }, [detail, selAnchor, selEnd]);
-
   const previewUrl =
-    detail && detail.session.has_source_preview && previewRange
-      ? `/family/sessions/${encodeURIComponent(detail.session.session_id)}/preview?start_ms=${previewRange.start}&end_ms=${previewRange.end}&mode=${previewMode}&rev=${detail.session.revision_sha256.slice(0, 8)}`
+    detail && detail.session.has_source_preview && previewWindow
+      ? `/family/sessions/${encodeURIComponent(detail.session.session_id)}/preview?start_ms=${previewWindow.start_ms}&end_ms=${previewWindow.end_ms}&mode=${previewMode}&rev=${detail.session.revision_sha256.slice(0, 8)}`
       : null;
 
   const handleJump = () => {
@@ -303,35 +504,18 @@ function FamilyEditorView() {
     const ms = parseTimeInput(jumpInput);
     if (ms === null) return;
     setWordSearch('');
-    focusMs(ms, Math.min(detail.session.duration_ms, ms + 2000));
+    focusRange(ms, Math.min(detail.session.duration_ms, ms + 2000), null);
   };
 
-  const handleManualAdd = () => {
-    const start = parseTimeInput(manualStart);
-    const end = parseTimeInput(manualEnd);
-    if (start === null || end === null || end <= start) {
-      setError('Enter valid start and end timestamps (MM:SS.mmm).');
-      return;
-    }
-    void applyRevision({
-      op: 'add_manual',
-      category: manualCategory,
-      action: manualAction,
-      start_ms: start,
-      end_ms: end,
-      uncertain: false,
-    });
-    setManualStart('');
-    setManualEnd('');
-  };
+  const activeFinding = detail?.findings.find((f) => f.finding_id === activeFindingId) ?? null;
 
   return (
-    <div className="h-full flex flex-col gap-4 overflow-hidden">
-      <div className="flex flex-wrap items-center justify-between gap-3 flex-shrink-0">
+    <div className="h-full flex flex-col gap-3 overflow-hidden">
+      <div className="flex flex-wrap items-center justify-between gap-2 flex-shrink-0">
         <div>
-          <h2 className="text-3xl font-bold heading-gradient">Family Review</h2>
+          <h2 className="text-2xl font-bold heading-gradient">Family Review</h2>
           <p className="text-xs text-[var(--text-muted)]">
-            Review AI findings, click words to mute or cut, and preview edits before rendering.
+            Drag timeline edges to trim, preview Original vs Edited, and click Mute or Skip.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -355,7 +539,7 @@ function FamilyEditorView() {
             <button
               className="btn btn-secondary text-sm"
               disabled={!detail.session.can_undo || busy}
-              onClick={() => void applyRevision({ op: 'undo' })}
+              onClick={() => void applyRevision({ op: 'undo' }, 'Undid last edit.')}
             >
               Undo
             </button>
@@ -364,7 +548,7 @@ function FamilyEditorView() {
       </div>
 
       {error && (
-        <div className="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-sm text-red-200 flex-shrink-0">
+        <div className="p-2.5 rounded-lg bg-red-500/10 border border-red-500/30 text-xs text-red-200 flex-shrink-0">
           {error}
         </div>
       )}
@@ -375,10 +559,10 @@ function FamilyEditorView() {
           className="p-4 rounded-xl bg-[var(--bg-secondary)]/70 border border-[var(--border-color)] grid grid-cols-1 md:grid-cols-2 gap-3 flex-shrink-0"
         >
           <input className="input text-sm" placeholder="Label (e.g. Transformers 2007 Pilot)" value={openLabel} onChange={(e) => setOpenLabel(e.target.value)} required />
-          <input className="input text-sm" placeholder="Word timeline JSON path (words.private.json)" value={openWords} onChange={(e) => setOpenWords(e.target.value)} required />
+          <input className="input text-sm" placeholder="Word timeline JSON path (words.refined.json)" value={openWords} onChange={(e) => setOpenWords(e.target.value)} required />
           <input className="input text-sm" placeholder="Evidence JSON path (bonsai27b-dialogue-refined.json)" value={openEvidence} onChange={(e) => setOpenEvidence(e.target.value)} required />
           <input className="input text-sm" placeholder="Optional tier metadata JSON path (bonsai27b-adjudication.safe.json)" value={openMetadata} onChange={(e) => setOpenMetadata(e.target.value)} />
-          <input className="input text-sm md:col-span-2" placeholder="Optional source MKV path for live before/after clip preview" value={openSource} onChange={(e) => setOpenSource(e.target.value)} />
+          <input className="input text-sm md:col-span-2" placeholder="Optional source MKV path for live waveform & clip preview" value={openSource} onChange={(e) => setOpenSource(e.target.value)} />
           <div className="md:col-span-2 flex justify-end gap-2">
             <button type="button" className="btn btn-secondary text-sm" onClick={() => setShowOpen(false)}>Cancel</button>
             <button type="submit" className="btn btn-primary text-sm" disabled={busy}>Open Session</button>
@@ -386,19 +570,18 @@ function FamilyEditorView() {
         </form>
       )}
 
-      {!detail ? (
+      {!detail || !viewWindow || !draftRange ? (
         <div className="flex-1 flex items-center justify-center rounded-xl border border-[var(--border-color)] bg-[var(--bg-secondary)]/40 text-sm text-[var(--text-muted)]">
-          Open a local Family scan above to review AI edits and adjust word boundaries.
+          Open a local Family scan above to review AI edits on the draggable timeline.
         </div>
       ) : (
         <>
-          <div className="flex flex-wrap items-center gap-3 p-3 rounded-xl bg-[var(--bg-secondary)]/60 border border-[var(--border-color)] text-xs flex-shrink-0">
-            <span className="font-semibold text-white">Rev v{detail.session.revision_version}</span>
-            <span className="font-mono text-[var(--text-muted)]">{detail.session.revision_sha256.slice(0, 10)}</span>
+          <div className="flex flex-wrap items-center gap-3 px-3 py-2 rounded-xl bg-[var(--bg-secondary)]/60 border border-[var(--border-color)] text-xs flex-shrink-0">
+            <span className="font-semibold text-white">v{detail.session.revision_version}</span>
             <span className="text-amber-300">{detail.session.mute_count} mutes ({(detail.session.total_muted_ms / 1000).toFixed(1)}s)</span>
             <span className="text-rose-300">{detail.session.skip_count} skips ({(detail.session.total_removed_ms / 1000).toFixed(1)}s)</span>
             <span className="text-sky-300">{detail.session.uncertain_count} uncertain</span>
-            <label className="flex items-center gap-1.5 ml-2 cursor-pointer">
+            <label className="flex items-center gap-1.5 cursor-pointer">
               <input
                 type="checkbox"
                 checked={detail.session.include_profanity}
@@ -414,69 +597,145 @@ function FamilyEditorView() {
                 <button className="text-zinc-400 hover:underline" disabled={busy} onClick={() => void applyRevision({ op: 'toggle_tier', tier, enabled: false })}>Off</button>
               </div>
             ))}
+            {statusNote && <span className="ml-auto text-emerald-300">{statusNote}</span>}
           </div>
 
           <div className="p-3 rounded-xl bg-[var(--bg-secondary)]/60 border border-[var(--border-color)] flex flex-col gap-2 flex-shrink-0">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
                 <button className="btn btn-secondary text-xs" onClick={() => navigateFinding('prev')}>Prev</button>
                 <button className="btn btn-secondary text-xs" onClick={() => navigateFinding('next')}>Next</button>
                 <button className="btn btn-secondary text-xs" onClick={() => navigateFinding('next-uncertain')}>Next Uncertain</button>
-                {previewRange && (
-                  <span className="font-mono text-xs text-[var(--text-muted)]">
-                    Clip {formatMs(previewRange.start)} – {formatMs(previewRange.end)}
-                  </span>
-                )}
+                <span className="ml-2 font-mono text-xs text-[var(--text-muted)]">
+                  Window {formatMs(viewWindow.start_ms)} – {formatMs(viewWindow.end_ms)}
+                </span>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
                 <button
                   className={`px-2.5 py-1 rounded text-xs font-medium ${previewMode === 'original' ? 'bg-blue-500/30 text-blue-200 border border-blue-400/50' : 'bg-[var(--bg-tertiary)] text-[var(--text-muted)]'}`}
                   onClick={() => setPreviewMode('original')}
                 >
-                  Original
+                  Original (Before)
                 </button>
                 <button
                   className={`px-2.5 py-1 rounded text-xs font-medium ${previewMode === 'edited' ? 'bg-emerald-500/30 text-emerald-200 border border-emerald-400/50' : 'bg-[var(--bg-tertiary)] text-[var(--text-muted)]'}`}
                   onClick={() => setPreviewMode('edited')}
                 >
-                  Edited
+                  Edited (After)
                 </button>
               </div>
             </div>
-            <div className="relative h-5 rounded bg-[var(--bg-tertiary)] overflow-hidden">
+
+            {previewUrl ? (
+              <video
+                ref={videoRef}
+                key={previewUrl}
+                controls
+                src={previewUrl}
+                onTimeUpdate={handleVideoTimeUpdate}
+                className="w-full max-h-48 rounded-lg bg-black"
+              />
+            ) : (
+              <div className="text-xs text-[var(--text-muted)] py-2">
+                Attach a source MKV path when opening the session for live video and audio waveform preview.
+              </div>
+            )}
+
+            <FamilyTimeline
+              durationMs={detail.session.duration_ms}
+              viewStartMs={viewWindow.start_ms}
+              viewEndMs={viewWindow.end_ms}
+              words={detail.words}
+              effectiveEdits={detail.effective_edits}
+              draftStartMs={draftRange.start_ms}
+              draftEndMs={draftRange.end_ms}
+              draftLabel={activeFinding ? `Editing ${activeFinding.tier ?? activeFinding.category}` : 'New selection'}
+              playheadMs={playheadMs}
+              peaks={peaks}
+              onChangeDraft={(s, e) => setDraftRange({ start_ms: s, end_ms: e })}
+              onSeek={handleSeek}
+              onZoom={handleZoom}
+              onPan={handlePan}
+              onFitSelection={() => setViewWindow(windowAround(draftRange.start_ms, draftRange.end_ms, detail.session.duration_ms))}
+              onSelectWord={handleSelectWord}
+            />
+
+            {/* Unified Action Bar */}
+            <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-[var(--border-color)] text-xs">
+              <span className="font-mono text-cyan-200">
+                {formatMs(draftRange.start_ms)} – {formatMs(draftRange.end_ms)} ({((draftRange.end_ms - draftRange.start_ms) / 1000).toFixed(2)}s)
+              </span>
+              <button
+                className="px-2 py-1 rounded bg-[var(--bg-tertiary)] hover:bg-slate-600 text-white"
+                disabled={playheadMs === null}
+                onClick={() => playheadMs !== null && setDraftRange({ start_ms: Math.min(draftRange.end_ms - 20, playheadMs), end_ms: draftRange.end_ms })}
+              >
+                Start @ Playhead [
+              </button>
+              <button
+                className="px-2 py-1 rounded bg-[var(--bg-tertiary)] hover:bg-slate-600 text-white"
+                disabled={playheadMs === null}
+                onClick={() => playheadMs !== null && setDraftRange({ start_ms: draftRange.start_ms, end_ms: Math.max(draftRange.start_ms + 20, playheadMs) })}
+              >
+                End @ Playhead ]
+              </button>
+              {!activeFinding && (
+                <select
+                  className="input text-xs py-1"
+                  value={draftCategory}
+                  onChange={(e) => setDraftCategory(e.target.value as 'sexual_dialogue' | 'profanity' | 'sexual_scene')}
+                >
+                  <option value="sexual_dialogue">Sexual dialogue</option>
+                  <option value="sexual_scene">Sexual scene</option>
+                  <option value="profanity">Profanity</option>
+                </select>
+              )}
+              <button className="px-3 py-1 rounded bg-amber-500/90 hover:bg-amber-400 text-slate-950 font-semibold" disabled={busy} onClick={() => commitDraftAction('mute')}>
+                Mute
+              </button>
+              <button className="px-3 py-1 rounded bg-rose-500/90 hover:bg-rose-400 text-white font-semibold" disabled={busy} onClick={() => commitDraftAction('skip')}>
+                Skip / Cut
+              </button>
+              <button className="px-3 py-1 rounded bg-zinc-700 hover:bg-zinc-600 text-white font-medium" disabled={busy} onClick={() => commitDraftAction('restore')}>
+                Restore
+              </button>
+              {activeFinding && (
+                <button className="ml-auto text-[var(--text-muted)] hover:text-white underline" onClick={() => setActiveFindingId(null)}>
+                  Save as new cut instead
+                </button>
+              )}
+            </div>
+
+            {/* Full-movie overview bar */}
+            <div className="relative h-2.5 rounded bg-[var(--bg-tertiary)] overflow-hidden">
               {detail.effective_edits.map((edit, idx) => {
                 const left = (edit.start_ms / detail.session.duration_ms) * 100;
-                const width = Math.max(0.4, ((edit.end_ms - edit.start_ms) / detail.session.duration_ms) * 100);
+                const width = Math.max(0.3, ((edit.end_ms - edit.start_ms) / detail.session.duration_ms) * 100);
                 return (
                   <button
                     key={`${edit.start_ms}-${idx}`}
                     type="button"
                     title={`${edit.action} ${formatMs(edit.start_ms)}–${formatMs(edit.end_ms)}`}
-                    onClick={() => focusMs(edit.start_ms, edit.end_ms)}
+                    onClick={() => focusRange(edit.start_ms, edit.end_ms, null)}
                     style={{ left: `${left}%`, width: `${width}%` }}
                     className={`absolute top-0 bottom-0 ${edit.action === 'skip' ? 'bg-rose-500/85' : 'bg-amber-400/85'}`}
                   />
                 );
               })}
+              <div
+                style={{
+                  left: `${(viewWindow.start_ms / detail.session.duration_ms) * 100}%`,
+                  width: `${Math.max(0.8, ((viewWindow.end_ms - viewWindow.start_ms) / detail.session.duration_ms) * 100)}%`,
+                }}
+                className="pointer-events-none absolute top-0 bottom-0 border border-cyan-300 bg-cyan-300/20"
+              />
             </div>
-            {previewUrl ? (
-              <video key={previewUrl} controls src={previewUrl} className="w-full max-h-56 rounded-lg bg-black" />
-            ) : (
-              <div className="text-xs text-[var(--text-muted)]">
-                {detail.session.has_source_preview
-                  ? 'Select a finding, timeline marker, or word range to load a native FFmpeg preview clip.'
-                  : 'Attach a source MKV path when opening the session to enable live before/after clip preview.'}
-              </div>
-            )}
           </div>
 
-          <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-2 gap-4 overflow-hidden">
+          <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-2 gap-3 overflow-hidden">
             <div className="flex flex-col min-h-0 rounded-xl border border-[var(--border-color)] bg-[var(--bg-secondary)]/40 overflow-hidden">
-              <div className="p-3 border-b border-[var(--border-color)] flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-1.5">
-                  <span className="font-semibold text-white">What was filtered?</span>
-                  <span className="text-[var(--text-muted)]">({filteredFindings.length})</span>
-                </div>
+              <div className="p-2.5 border-b border-[var(--border-color)] flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-white">What was filtered? ({filteredFindings.length})</span>
                 <div className="flex flex-wrap gap-1">
                   {(['all', 'uncertain', 'sexual', 'profanity', 'restored'] as const).map((mode) => (
                     <button
@@ -491,89 +750,61 @@ function FamilyEditorView() {
                     onClick={() => setSortMode((s) => (s === 'uncertain' ? 'timeline' : 'uncertain'))}
                     className="px-2 py-0.5 rounded bg-[var(--bg-tertiary)] text-blue-300"
                   >
-                    Sort: {sortMode}
+                    {sortMode}
                   </button>
                 </div>
               </div>
-              <div className="flex-1 overflow-y-auto p-3 space-y-2">
+              <div className="flex-1 overflow-y-auto p-2.5 space-y-1.5">
                 {filteredFindings.map((row) => (
-                  <div
+                  <button
                     key={row.finding_id}
-                    className={`p-3 rounded-lg border text-xs ${activeFindingId === row.finding_id ? 'border-indigo-400 bg-indigo-500/10' : 'border-[var(--border-color)] bg-[var(--bg-tertiary)]/30'}`}
+                    type="button"
+                    onClick={() => focusRange(row.effective_start_ms, row.effective_end_ms, row.finding_id)}
+                    className={`w-full text-left p-2.5 rounded-lg border text-xs transition ${
+                      activeFindingId === row.finding_id
+                        ? 'border-cyan-400 bg-cyan-500/10'
+                        : 'border-[var(--border-color)] bg-[var(--bg-tertiary)]/30 hover:bg-[var(--bg-tertiary)]/60'
+                    }`}
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        onClick={() => focusMs(row.effective_start_ms, row.effective_end_ms, row.finding_id)}
-                        className="font-mono text-white hover:underline"
-                      >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-white">
                         {formatMs(row.effective_start_ms)} – {formatMs(row.effective_end_ms)}
-                      </button>
+                      </span>
                       <span className="text-[var(--text-muted)]">{((row.effective_end_ms - row.effective_start_ms) / 1000).toFixed(2)}s</span>
                     </div>
-                    <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5 mt-1">
                       <span className="px-1.5 py-0.5 rounded bg-slate-700/70 text-slate-200">{row.tier ?? row.category}</span>
                       {row.uncertain && <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300">uncertain</span>}
                       <span className={`px-1.5 py-0.5 rounded font-semibold uppercase ${row.decision === 'skip' ? 'bg-rose-500/25 text-rose-200' : row.decision === 'mute' ? 'bg-amber-500/25 text-amber-200' : 'bg-zinc-600/30 text-zinc-300'}`}>
                         {row.decision}
                       </span>
                     </div>
-                    {row.decision !== 'disabled' && (
-                      <div className="flex flex-wrap items-center gap-1.5 mt-2">
-                        <button className="px-2 py-0.5 rounded bg-zinc-700 hover:bg-zinc-600 text-white" disabled={busy} onClick={() => void applyRevision({ op: 'override', finding_id: row.finding_id, decision: 'restore' })}>Restore</button>
-                        <button className="px-2 py-0.5 rounded bg-amber-600/70 hover:bg-amber-600 text-white" disabled={busy} onClick={() => void applyRevision({ op: 'override', finding_id: row.finding_id, decision: 'mute' })}>Mute</button>
-                        <button className="px-2 py-0.5 rounded bg-rose-600/70 hover:bg-rose-600 text-white" disabled={busy} onClick={() => void applyRevision({ op: 'override', finding_id: row.finding_id, decision: 'skip' })}>Skip</button>
-                        <span className="text-[var(--text-muted)] ml-1">Start:</span>
-                        <button className="px-1.5 py-0.5 rounded bg-[var(--bg-tertiary)]" disabled={busy} onClick={() => void applyRevision({ op: 'override', finding_id: row.finding_id, decision: row.decision === 'restore' ? row.recommended_action : row.decision, start_ms: Math.max(0, row.effective_start_ms - 100), end_ms: row.effective_end_ms })}>-100</button>
-                        <button className="px-1.5 py-0.5 rounded bg-[var(--bg-tertiary)]" disabled={busy} onClick={() => void applyRevision({ op: 'override', finding_id: row.finding_id, decision: row.decision === 'restore' ? row.recommended_action : row.decision, start_ms: Math.min(row.effective_end_ms - 10, row.effective_start_ms + 100), end_ms: row.effective_end_ms })}>+100</button>
-                        <span className="text-[var(--text-muted)] ml-1">End:</span>
-                        <button className="px-1.5 py-0.5 rounded bg-[var(--bg-tertiary)]" disabled={busy} onClick={() => void applyRevision({ op: 'override', finding_id: row.finding_id, decision: row.decision === 'restore' ? row.recommended_action : row.decision, start_ms: row.effective_start_ms, end_ms: Math.max(row.effective_start_ms + 10, row.effective_end_ms - 100) })}>-100</button>
-                        <button className="px-1.5 py-0.5 rounded bg-[var(--bg-tertiary)]" disabled={busy} onClick={() => void applyRevision({ op: 'override', finding_id: row.finding_id, decision: row.decision === 'restore' ? row.recommended_action : row.decision, start_ms: row.effective_start_ms, end_ms: Math.min(detail.session.duration_ms, row.effective_end_ms + 100) })}>+100</button>
-                      </div>
-                    )}
-                  </div>
+                  </button>
                 ))}
               </div>
             </div>
 
             <div className="flex flex-col min-h-0 rounded-xl border border-[var(--border-color)] bg-[var(--bg-secondary)]/40 overflow-hidden">
-              <div className="p-3 border-b border-[var(--border-color)] flex flex-wrap items-center gap-2 text-xs">
+              <div className="p-2.5 border-b border-[var(--border-color)] flex flex-wrap items-center gap-2 text-xs">
                 <input className="input text-xs flex-1 min-w-[120px]" placeholder="Search words…" value={wordSearch} onChange={(e) => setWordSearch(e.target.value)} />
-                <input className="input text-xs w-24 font-mono" placeholder="MM:SS" value={jumpInput} onChange={(e) => setJumpInput(e.target.value)} />
+                <input className="input text-xs w-24 font-mono" placeholder="MM:SS" value={jumpInput} onChange={(e) => setJumpInput(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') handleJump(); }} />
                 <button className="btn btn-secondary text-xs" onClick={handleJump}>Jump</button>
-                <button className="btn btn-secondary text-xs" onClick={() => setWordOffset((o) => Math.max(0, o - WINDOW_SIZE))}>←</button>
-                <button className="btn btn-secondary text-xs" onClick={() => setWordOffset((o) => Math.min(Math.max(0, detail.words.length - WINDOW_SIZE), o + WINDOW_SIZE))}>→</button>
+                <button className="btn btn-secondary text-xs" onClick={() => setWordOffset((o) => Math.max(0, o - WINDOW_WORDS))}>←</button>
+                <button className="btn btn-secondary text-xs" onClick={() => setWordOffset((o) => Math.min(Math.max(0, detail.words.length - WINDOW_WORDS), o + WINDOW_WORDS))}>→</button>
               </div>
-              {selectedRange && (
-                <div className="px-3 py-2 bg-indigo-500/15 border-b border-indigo-400/30 flex flex-wrap items-center gap-2 text-xs">
-                  <span className="font-mono text-indigo-200">{formatMs(selectedRange.start_ms)} – {formatMs(selectedRange.end_ms)}</span>
-                  <button className="px-2 py-0.5 rounded bg-amber-600/80 text-white" disabled={busy} onClick={() => void applyRevision({ op: 'add_manual', category: 'sexual_dialogue', action: 'mute', start_ms: selectedRange.start_ms, end_ms: selectedRange.end_ms })}>Mute Selection</button>
-                  <button className="px-2 py-0.5 rounded bg-rose-600/80 text-white" disabled={busy} onClick={() => void applyRevision({ op: 'add_manual', category: 'sexual_dialogue', action: 'skip', start_ms: selectedRange.start_ms, end_ms: selectedRange.end_ms })}>Skip Selection</button>
-                  <button className="px-2 py-0.5 rounded bg-zinc-700 text-white" disabled={busy} onClick={() => void applyRevision({ op: 'restore_range', start_ms: selectedRange.start_ms, end_ms: selectedRange.end_ms })}>Restore Range</button>
-                  <button className="px-2 py-0.5 rounded bg-blue-600/70 text-white" onClick={() => focusMs(selectedRange.start_ms, selectedRange.end_ms)}>Preview</button>
-                </div>
-              )}
               <div className="flex-1 overflow-y-auto p-3 leading-relaxed text-sm flex flex-wrap content-start gap-1">
                 {visibleWords.map((word) => {
                   const state = wordStatus(word);
-                  const selected = selectedRange && word.index >= selectedRange.lo && word.index <= selectedRange.hi;
+                  const inDraft = word.end_ms > draftRange.start_ms && word.start_ms < draftRange.end_ms;
                   return (
                     <button
                       key={word.index}
                       type="button"
                       title={`${formatMs(word.start_ms)}–${formatMs(word.end_ms)}${word.aligned ? ' (Nyra)' : ' (approx)'}`}
-                      onClick={(e) => {
-                        if (e.shiftKey && selAnchor !== null) {
-                          setSelEnd(word.index);
-                        } else {
-                          setSelAnchor(word.index);
-                          setSelEnd(word.index);
-                        }
-                        if (!wordSearch) focusMs(word.start_ms, word.end_ms);
-                      }}
+                      onClick={(e) => handleSelectWord(word.index, e.shiftKey)}
                       className={`px-1 rounded transition ${
-                        selected
-                          ? 'ring-2 ring-indigo-400 bg-indigo-500/30 text-white'
+                        inDraft
+                          ? 'ring-1 ring-cyan-300 bg-cyan-500/30 text-white'
                           : state === 'skip'
                             ? 'bg-rose-500/30 text-rose-100 line-through'
                             : state === 'mute'
@@ -585,20 +816,6 @@ function FamilyEditorView() {
                     </button>
                   );
                 })}
-              </div>
-              <div className="p-2.5 border-t border-[var(--border-color)] flex flex-wrap items-center gap-1.5 text-xs">
-                <input className="input text-xs w-24 font-mono" placeholder="Start" value={manualStart} onChange={(e) => setManualStart(e.target.value)} />
-                <input className="input text-xs w-24 font-mono" placeholder="End" value={manualEnd} onChange={(e) => setManualEnd(e.target.value)} />
-                <select className="input text-xs" value={manualCategory} onChange={(e) => setManualCategory(e.target.value as 'sexual_dialogue' | 'profanity' | 'sexual_scene')}>
-                  <option value="sexual_dialogue">Sexual dialogue</option>
-                  <option value="sexual_scene">Sexual scene</option>
-                  <option value="profanity">Profanity</option>
-                </select>
-                <select className="input text-xs" value={manualAction} onChange={(e) => setManualAction(e.target.value as 'mute' | 'skip')}>
-                  <option value="mute">Mute</option>
-                  <option value="skip">Skip</option>
-                </select>
-                <button className="btn btn-primary text-xs" disabled={busy} onClick={handleManualAdd}>Add Cut</button>
               </div>
             </div>
           </div>

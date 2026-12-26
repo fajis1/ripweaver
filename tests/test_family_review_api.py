@@ -273,3 +273,11 @@ def test_family_preview_renders_original_and_edited_clips(tmp_path):
     # Edited clip removes 1.0s (2.5s..3.5s) from the 5.5s preview window.
     assert durations[0] == pytest.approx(4.5, abs=0.25)
     assert durations[1] == pytest.approx(5.5, abs=0.25)
+
+    wave = family_router.waveform_peaks(
+        session_id, store, start_ms=0, end_ms=5500, bins=120
+    )
+    assert len(wave["peaks"]) == 120
+    assert max(wave["peaks"]) > 0
+    assert all(0.0 <= p <= 1.0 for p in wave["peaks"])
+    assert len(list(store.preview_cache.glob("wave-*.json"))) == 1

@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import subprocess
+from array import array
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -71,6 +72,32 @@ def _load_metadata_map(path: Path | None) -> dict[str, dict]:
                 else None,
             }
     return mapping
+
+
+def _compute_peaks(raw: bytes, bins: int) -> list[float]:
+    samples = array("h")
+    samples.frombytes(raw[: len(raw) - (len(raw) % 2)])
+    total = len(samples)
+    if total == 0:
+        return []
+    return [
+        round(
+            min(
+                1.0,
+                max(
+                    abs(value)
+                    for value in samples[
+                        (index * total) // bins : max(
+                            (index * total) // bins + 1, ((index + 1) * total) // bins
+                        )
+                    ]
+                )
+                / 32768.0,
+            ),
+            3,
+        )
+        for index in range(bins)
+    ]
 
 
 def _subtract_ranges(
@@ -731,3 +758,85 @@ class FamilyReviewStore:
             raise FamilyFilterError("FFmpeg failed to render the clip preview")
         partial.replace(cached)
         return cached
+
+    def render_waveform(
+        self,
+        session_id: str,
+        *,
+        start_ms: int,
+        end_ms: int,
+        bins: int,
+        ffmpeg: Path,
+    ) -> dict:
+        entry = self._entry(session_id)
+        revision, _ = self._load_revision(entry)
+        duration = revision.evidence.duration_ms
+        if not 0 <= start_ms < end_ms <= duration or end_ms - start_ms > 60_000:
+            raise FamilyFilterError(
+                "Waveform window must be between 1ms and 60 seconds"
+            )
+        if not 40 <= bins <= 800:
+            raise FamilyFilterError("Waveform bins must be between 40 and 800")
+        source_raw = entry.get("source_path")
+        if not source_raw:
+            return {"start_ms": start_ms, "end_ms": end_ms, "peaks": []}
+        source = Path(source_raw)
+        if not source.is_file():
+            return {"start_ms": start_ms, "end_ms": end_ms, "peaks": []}
+        cache_key = hashlib.sha256(
+            f"{session_id}:{start_ms}:{end_ms}:{bins}".encode()
+        ).hexdigest()[:24]
+        self.preview_cache.mkdir(parents=True, exist_ok=True)
+        cached = self.preview_cache / f"wave-{cache_key}.json"
+        if cached.is_file() and cached.stat().st_size > 0:
+            try:
+                return json.loads(cached.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
+        command = [
+            str(ffmpeg),
+            "-v",
+            "error",
+            "-nostdin",
+            "-ss",
+            _fmt_sec(start_ms),
+            "-t",
+            _fmt_sec(end_ms - start_ms),
+            "-i",
+            str(source),
+            "-map",
+            f"0:{revision.evidence.audio_stream_index}",
+            "-vn",
+            "-sn",
+            "-dn",
+            "-ac",
+            "1",
+            "-ar",
+            "8000",
+            "-f",
+            "s16le",
+            "pipe:1",
+        ]
+        try:
+            result = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise FamilyFilterError("Could not compute audio waveform") from exc
+        if result.returncode != 0 or not result.stdout:
+            raise FamilyFilterError("FFmpeg failed to compute audio waveform")
+        payload = {
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            "peaks": _compute_peaks(result.stdout, bins),
+        }
+        temp = self.preview_cache / f"wave-{cache_key}-{uuid4().hex[:6]}.partial.json"
+        temp.write_text(json.dumps(payload), encoding="utf-8")
+        temp.replace(cached)
+        return payload

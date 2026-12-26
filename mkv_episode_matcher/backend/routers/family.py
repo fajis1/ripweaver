@@ -137,3 +137,29 @@ def preview_clip(
         )
         raise HTTPException(status_code=400, detail=detail) from None
     return FileResponse(clip, media_type="video/mp4")
+
+
+@router.get("/sessions/{session_id}/waveform")
+def waveform_peaks(
+    session_id: str,
+    store: StoreDep,
+    start_ms: Annotated[int, Query(ge=0, le=43_200_000)],
+    end_ms: Annotated[int, Query(ge=1, le=43_200_000)],
+    bins: Annotated[int, Query(ge=40, le=800)] = 400,
+) -> dict:
+    try:
+        ffmpeg = resolve_ffmpeg_path(None)
+        return store.render_waveform(
+            session_id,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            bins=bins,
+            ffmpeg=ffmpeg,
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Session not found") from None
+    except (FamilyFilterError, TranscriptBatchError) as exc:
+        detail = (
+            str(exc) if isinstance(exc, FamilyFilterError) else "FFmpeg unavailable"
+        )
+        raise HTTPException(status_code=400, detail=detail) from None
