@@ -11,12 +11,22 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, ValidationError
 
 from mkv_episode_matcher.backend.control_access import require_local_control
-from mkv_episode_matcher.backend.dependencies import get_handbrake_profile_store
+from mkv_episode_matcher.backend.dependencies import (
+    get_catalogue_contribution_store,
+    get_family_plan_store,
+    get_handbrake_profile_store,
+)
 from mkv_episode_matcher.backend.family_review_store import (
     FamilyReviewStore,
     _resolve_jellyfin_destination,
 )
 from mkv_episode_matcher.core.config_manager import get_config_manager
+from mkv_episode_matcher.core.environment import load_environment_settings
+from mkv_episode_matcher.disc.family_plan_catalogue import FamilyPlanError
+from mkv_episode_matcher.disc.ripweaver_catalogue import (
+    RipWeaverCatalogueClient,
+    RipWeaverCatalogueError,
+)
 from mkv_episode_matcher.media.family_filter import Category, FamilyFilterError
 from mkv_episode_matcher.media.ffprobe_runner import resolve_ffprobe_path
 from mkv_episode_matcher.media.handbrake import (
@@ -412,6 +422,35 @@ def render_status(session_id: str, store: StoreDep) -> dict:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
+def _record_plan_after_render(
+    store: FamilyReviewStore,
+    session_id: str,
+    body: RenderRequest,
+    cfg,
+) -> None:
+    try:
+        year_int = (
+            int(body.library_year)
+            if body.library_year and body.library_year.strip().isdigit()
+            else None
+        )
+        plan_payload = store.build_family_plan(
+            session_id,
+            media_title=body.library_title,
+            media_year=year_int,
+            catalogue_store=get_catalogue_contribution_store(),
+        )
+        get_family_plan_store().record_plan(
+            plan_payload,
+            queue_for_upload=bool(
+                cfg.ripweaver_catalogue_enabled
+                and cfg.ripweaver_family_plan_sharing_enabled
+            ),
+        )
+    except (FamilyPlanError, FamilyFilterError, KeyError, OSError, ValueError):
+        pass
+
+
 @router.post("/sessions/{session_id}/render")
 def start_render(session_id: str, body: RenderRequest, store: StoreDep) -> dict:
     try:
@@ -452,7 +491,7 @@ def start_render(session_id: str, body: RenderRequest, store: StoreDep) -> dict:
             if not body.destination_path or not body.destination_path.strip():
                 raise FamilyFilterError("Enter a destination MKV path")
             custom_dest = Path(body.destination_path)
-        return store.start_render(
+        result = store.start_render(
             session_id,
             revision_sha256=body.revision_sha256,
             destination_path=custom_dest,
@@ -468,6 +507,8 @@ def start_render(session_id: str, body: RenderRequest, store: StoreDep) -> dict:
             jellyfin_root=jf_root,
             destination_relative=dest_rel,
         )
+        _record_plan_after_render(store, session_id, body, cfg)
+        return result
     except KeyError:
         raise HTTPException(status_code=404, detail="Session not found") from None
     except (
@@ -486,6 +527,219 @@ def start_render(session_id: str, body: RenderRequest, store: StoreDep) -> dict:
                 | HandBrakeProfileStoreError
                 | TranscriptBatchError,
             )
+            else type(exc).__name__
+        )
+        raise HTTPException(status_code=400, detail=detail) from None
+
+
+class RecordPlanRequest(BaseModel):
+    disc_fingerprint: str | None = Field(default=None, max_length=32)
+    content_hash: str | None = Field(default=None, max_length=64)
+    title_index: int | None = Field(default=None, ge=0, le=9999)
+    media_title: str | None = Field(default=None, max_length=300)
+    media_year: int | None = Field(default=None, ge=1880, le=2100)
+    queue_for_server: bool = False
+
+
+class ApplyPlanRequest(BaseModel):
+    plan: dict[str, object] | None = None
+    payload_sha256: str | None = Field(default=None, min_length=64, max_length=64)
+
+
+class ApplyPlanToSourceRequest(BaseModel):
+    label: str = Field(min_length=1, max_length=120)
+    source_path: str = Field(min_length=1, max_length=1024)
+    plan: dict[str, object] | None = None
+    payload_sha256: str | None = Field(default=None, min_length=64, max_length=64)
+    disc_fingerprint: str | None = Field(default=None, max_length=32)
+    content_hash: str | None = Field(default=None, max_length=64)
+    title_index: int | None = Field(default=None, ge=0, le=9999)
+
+
+def _resolve_plan_payload(
+    *, plan: dict[str, object] | None, payload_sha256: str | None
+) -> dict[str, object]:
+    if plan is not None:
+        return plan
+    if payload_sha256:
+        stored = get_family_plan_store().get_payload(payload_sha256)
+        if stored is None:
+            raise FamilyPlanError("Saved local family plan was not found")
+        return stored
+    raise FamilyPlanError("Provide a family plan payload or local payload_sha256")
+
+
+@router.get("/plans/local")
+def list_local_family_plans(
+    disc_fingerprint: Annotated[str | None, Query(max_length=32)] = None,
+) -> dict[str, object]:
+    plan_store = get_family_plan_store()
+    try:
+        plans = plan_store.list_records(disc_fingerprint=disc_fingerprint)
+    except FamilyPlanError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return {"status": plan_store.status(), "plans": plans}
+
+
+@router.post("/sessions/{session_id}/record-plan")
+def record_session_family_plan(
+    session_id: str, body: RecordPlanRequest, store: StoreDep
+) -> dict[str, object]:
+    cfg = get_config_manager().load()
+    if body.queue_for_server and not (
+        cfg.ripweaver_catalogue_enabled and cfg.ripweaver_family_plan_sharing_enabled
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Enable RipWeaver Catalogue and Family Plan sharing in Settings "
+                "before queueing plans for upload"
+            ),
+        )
+    try:
+        payload = store.build_family_plan(
+            session_id,
+            disc_fingerprint=body.disc_fingerprint,
+            content_hash=body.content_hash,
+            title_index=body.title_index,
+            media_title=body.media_title,
+            media_year=body.media_year,
+            catalogue_store=get_catalogue_contribution_store(),
+        )
+        plan_store = get_family_plan_store()
+        record = plan_store.record_plan(payload, queue_for_upload=body.queue_for_server)
+        return {"plan": record, "outbox": plan_store.status()}
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Session not found") from None
+    except (FamilyPlanError, FamilyFilterError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
+@router.get("/plans/server")
+def lookup_server_family_plans(
+    disc_fingerprint: Annotated[str, Query(min_length=16, max_length=16)],
+    content_hash: Annotated[str | None, Query(max_length=32)] = None,
+    title_index: Annotated[int | None, Query(ge=0, le=9999)] = None,
+    duration_ms: Annotated[int | None, Query(ge=1, le=43_200_000)] = None,
+) -> dict[str, object]:
+    cfg = get_config_manager().load()
+    if not cfg.ripweaver_catalogue_enabled:
+        return {
+            "supported": False,
+            "plans": [],
+            "reason": "RipWeaver Catalogue is disabled in Settings",
+        }
+    try:
+        client = RipWeaverCatalogueClient(base_url=cfg.ripweaver_catalogue_url)
+        capabilities = client.capabilities()
+        if not capabilities.compatible:
+            return {
+                "supported": False,
+                "plans": [],
+                "reason": "RipWeaver Catalogue server protocol is incompatible",
+            }
+        if not capabilities.family_plans_supported:
+            return {
+                "supported": False,
+                "plans": [],
+                "reason": "RipWeaver server does not advertise Family Plan support yet",
+            }
+        token = load_environment_settings().ripweaver_catalogue_token
+        if not token:
+            return {
+                "supported": False,
+                "plans": [],
+                "reason": "Connect this installation in Settings first",
+            }
+        found = client.lookup_family_plans(
+            disc_fingerprint,
+            token=token,
+            content_hash=content_hash,
+            title_index=title_index,
+            duration_ms=duration_ms,
+        )
+        return {
+            "supported": True,
+            "plans": [
+                {
+                    "plan_id": item.plan_id,
+                    "disc_fingerprint": item.disc_fingerprint,
+                    "content_hash": item.content_hash,
+                    "title_index": item.title_index,
+                    "state": item.state,
+                    "independent_support": item.independent_support,
+                    "duration_ms": item.duration_ms,
+                    "effective_edit_count": len(
+                        item.payload.get("effective_edits", [])
+                        if isinstance(item.payload.get("effective_edits"), list)
+                        else []
+                    ),
+                    "decision_count": len(
+                        item.payload.get("decisions", [])
+                        if isinstance(item.payload.get("decisions"), list)
+                        else []
+                    ),
+                    "include_profanity": bool(
+                        item.payload.get("include_profanity", False)
+                    ),
+                    "plan": item.payload,
+                }
+                for item in found
+            ],
+            "reason": None,
+        }
+    except RipWeaverCatalogueError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+
+
+@router.post("/sessions/{session_id}/apply-plan")
+def apply_family_plan(session_id: str, body: ApplyPlanRequest, store: StoreDep) -> dict:
+    try:
+        plan_payload = _resolve_plan_payload(
+            plan=body.plan, payload_sha256=body.payload_sha256
+        )
+        return store.apply_family_plan_to_session(session_id, plan_payload)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Session not found") from None
+    except (FamilyPlanError, FamilyFilterError, ValidationError, ValueError) as exc:
+        detail = (
+            str(exc)
+            if isinstance(exc, FamilyPlanError | FamilyFilterError)
+            else "Invalid family plan"
+        )
+        raise HTTPException(status_code=400, detail=detail) from None
+
+
+@router.post("/plans/apply-to-source")
+def apply_family_plan_to_source(
+    body: ApplyPlanToSourceRequest, store: StoreDep
+) -> dict:
+    try:
+        ffprobe = resolve_ffprobe_path(None)
+        plan_payload = _resolve_plan_payload(
+            plan=body.plan, payload_sha256=body.payload_sha256
+        )
+        return store.open_session_from_family_plan(
+            label=body.label,
+            source_path=Path(body.source_path),
+            plan=plan_payload,
+            ffprobe=ffprobe,
+            disc_fingerprint=body.disc_fingerprint,
+            content_hash=body.content_hash,
+            title_index=body.title_index,
+            catalogue_store=get_catalogue_contribution_store(),
+        )
+    except (
+        FamilyPlanError,
+        FamilyFilterError,
+        FileNotFoundError,
+        OSError,
+        ValidationError,
+        ValueError,
+    ) as exc:
+        detail = (
+            str(exc)
+            if isinstance(exc, FamilyPlanError | FamilyFilterError)
             else type(exc).__name__
         )
         raise HTTPException(status_code=400, detail=detail) from None

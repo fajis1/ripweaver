@@ -22,6 +22,23 @@ interface FamilySessionSummary {
   can_undo: boolean;
   has_source_preview: boolean;
   available_tiers?: string[];
+  disc_fingerprint?: string | null;
+  content_hash?: string | null;
+  title_index?: number | null;
+}
+
+interface ServerFamilyPlanItem {
+  plan_id: string;
+  disc_fingerprint: string;
+  content_hash: string | null;
+  title_index: number | null;
+  state: string;
+  independent_support: number;
+  duration_ms: number;
+  effective_edit_count: number;
+  decision_count: number;
+  include_profanity: boolean;
+  plan: Record<string, unknown>;
 }
 
 interface FindingItem {
@@ -194,6 +211,12 @@ function FamilyEditorView() {
   const [showMerge, setShowMerge] = useState(false);
   const [mergePath, setMergePath] = useState('');
   const [showRender, setShowRender] = useState(false);
+  const [showPlans, setShowPlans] = useState(false);
+  const [planFingerprint, setPlanFingerprint] = useState('');
+  const [planBusy, setPlanBusy] = useState(false);
+  const [planMessage, setPlanMessage] = useState<string | null>(null);
+  const [serverPlans, setServerPlans] = useState<ServerFamilyPlanItem[]>([]);
+  const [serverPlansReason, setServerPlansReason] = useState<string | null>(null);
   const [renderDest, setRenderDest] = useState('');
   const [destinationMode, setDestinationMode] = useState<'jellyfin' | 'custom'>('jellyfin');
   const [mediaKind, setMediaKind] = useState<'movie' | 'tv'>('movie');
@@ -279,6 +302,10 @@ function FamilyEditorView() {
       if (!res.ok) throw new Error('Could not load review details.');
       const data: SessionDetail = await res.json();
       setDetail(data);
+      setPlanFingerprint(data.session.disc_fingerprint ?? '');
+      setServerPlans([]);
+      setServerPlansReason(null);
+      setPlanMessage(null);
       const first = data.findings.find((f) => f.uncertain) ?? data.findings[0];
       if (first) {
         const win = windowAround(first.effective_start_ms, first.effective_end_ms, data.session.duration_ms);
@@ -990,6 +1017,102 @@ function FamilyEditorView() {
     focusRange(ms, Math.min(detail.session.duration_ms, ms + 2000), null);
   };
 
+  const handleSavePlan = async (queueForServer: boolean) => {
+    if (!detail) return;
+    setPlanBusy(true);
+    setPlanMessage(null);
+    setError(null);
+    try {
+      const fp = planFingerprint.trim().toLowerCase();
+      const res = await fetch(`/family/sessions/${encodeURIComponent(detail.session.session_id)}/record-plan`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          disc_fingerprint: fp || null,
+          content_hash: detail.session.content_hash ?? null,
+          title_index: detail.session.title_index ?? null,
+          queue_for_server: queueForServer,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Could not save Family Plan.');
+      const saved = data.plan;
+      setPlanMessage(
+        saved.state === 'pending'
+          ? `Queued for RipWeaver server (${String(saved.payload_sha256).slice(0, 12)} · ${saved.effective_edit_count} edits).`
+          : saved.state === 'sent'
+            ? `Already uploaded to RipWeaver server (${String(saved.payload_sha256).slice(0, 12)}).`
+            : `Saved locally (${String(saved.payload_sha256).slice(0, 12)} · ${saved.effective_edit_count} edits).`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not save Family Plan.');
+    } finally {
+      setPlanBusy(false);
+    }
+  };
+
+  const handleCheckServerPlans = async () => {
+    if (!detail) return;
+    const fp = planFingerprint.trim().toLowerCase();
+    if (!/^[0-9a-f]{16}$/.test(fp)) {
+      setError('Enter a 16-character lowercase hex disc fingerprint first.');
+      return;
+    }
+    setPlanBusy(true);
+    setPlanMessage(null);
+    setServerPlans([]);
+    setServerPlansReason(null);
+    setError(null);
+    try {
+      const qs = new URLSearchParams({
+        disc_fingerprint: fp,
+        duration_ms: String(detail.session.duration_ms),
+      });
+      if (detail.session.content_hash) qs.set('content_hash', detail.session.content_hash);
+      if (typeof detail.session.title_index === 'number') qs.set('title_index', String(detail.session.title_index));
+      const res = await fetch(`/family/plans/server?${qs.toString()}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Could not check RipWeaver server.');
+      if (!data.supported) {
+        setServerPlansReason(data.reason || 'Server Family Plan lookup is unavailable.');
+        return;
+      }
+      const rows: ServerFamilyPlanItem[] = Array.isArray(data.plans) ? data.plans : [];
+      setServerPlans(rows);
+      if (rows.length === 0) {
+        setServerPlansReason('No Family Plans found on the server for this disc fingerprint yet.');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not check RipWeaver server.');
+    } finally {
+      setPlanBusy(false);
+    }
+  };
+
+  const handleApplyServerPlan = async (item: ServerFamilyPlanItem) => {
+    if (!detail) return;
+    setPlanBusy(true);
+    setError(null);
+    setStatusNote(null);
+    try {
+      const res = await fetch(`/family/sessions/${encodeURIComponent(detail.session.session_id)}/apply-plan`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ plan: item.plan }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Could not apply Family Plan.');
+      setDetail(data);
+      setStatusNote(`Applied server Family Plan ${item.plan_id} (${item.effective_edit_count} edits). Use Undo to revert.`);
+      setPlanMessage(`Applied plan ${item.plan_id} as revision v${data.session.revision_version}.`);
+      void loadSessions(detail.session.session_id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not apply Family Plan.');
+    } finally {
+      setPlanBusy(false);
+    }
+  };
+
   const activeFinding = detail?.findings.find((f) => f.finding_id === activeFindingId) ?? null;
 
   return (
@@ -1031,15 +1154,27 @@ function FamilyEditorView() {
                 onClick={() => {
                   setShowMerge((v) => !v);
                   setShowRender(false);
+                  setShowPlans(false);
                 }}
               >
                 Merge Scan…
+              </button>
+              <button
+                className="btn btn-secondary text-sm"
+                onClick={() => {
+                  setShowPlans((v) => !v);
+                  setShowRender(false);
+                  setShowMerge(false);
+                }}
+              >
+                Server Plans…
               </button>
               <button
                 className="btn btn-primary text-sm"
                 onClick={() => {
                   setShowRender((v) => !v);
                   setShowMerge(false);
+                  setShowPlans(false);
                 }}
               >
                 Approve &amp; Render…
@@ -1059,6 +1194,98 @@ function FamilyEditorView() {
       {error && (
         <div className="p-2.5 rounded-lg bg-red-500/10 border border-red-500/30 text-xs text-red-200 flex-shrink-0">
           {error}
+        </div>
+      )}
+
+      {showPlans && detail && (
+        <div className="p-4 rounded-xl bg-[var(--bg-secondary)]/70 border border-violet-500/30 flex flex-col gap-3 flex-shrink-0 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <span className="font-semibold text-white text-sm">RipWeaver Server Family Plans</span>
+              <p className="text-[var(--text-muted)]">
+                Save or share your path-free edit choices (timecodes, categories, mute/skip/restore only) or apply a matching plan for the same disc fingerprint.
+              </p>
+            </div>
+            <button type="button" className="btn btn-secondary text-xs" onClick={() => setShowPlans(false)}>Close</button>
+          </div>
+          <div className="flex flex-wrap items-end gap-2">
+            <label className="flex flex-col gap-1">
+              <span className="text-[var(--text-muted)]">Disc Fingerprint (16 hex chars)</span>
+              <input
+                type="text"
+                className="input text-xs font-mono w-56"
+                placeholder="0ad273bc15c36946"
+                value={planFingerprint}
+                onChange={(e) => setPlanFingerprint(e.target.value)}
+              />
+            </label>
+            <button
+              type="button"
+              className="btn btn-secondary text-xs"
+              disabled={planBusy}
+              onClick={() => void handleSavePlan(false)}
+            >
+              Save Locally
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary text-xs"
+              disabled={planBusy}
+              onClick={() => void handleSavePlan(true)}
+            >
+              Save &amp; Queue for Server
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary text-xs"
+              disabled={planBusy}
+              onClick={() => void handleCheckServerPlans()}
+            >
+              {planBusy ? 'Checking…' : 'Check RipWeaver Server'}
+            </button>
+          </div>
+          {planMessage && (
+            <div className="p-2 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-200">
+              {planMessage}
+            </div>
+          )}
+          {serverPlansReason && (
+            <div className="p-2 rounded bg-amber-500/10 border border-amber-500/30 text-amber-100">
+              {serverPlansReason}
+            </div>
+          )}
+          {serverPlans.length > 0 && (
+            <div className="space-y-2">
+              {serverPlans.map((item) => {
+                const deltaMs = Math.abs(item.duration_ms - detail.session.duration_ms);
+                const compatible = deltaMs <= 2000;
+                return (
+                  <div
+                    key={item.plan_id}
+                    className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-lg border border-[var(--border-color)] bg-black/20"
+                  >
+                    <div className="space-y-0.5">
+                      <div className="font-semibold text-white">
+                        Plan <span className="font-mono">{item.plan_id}</span> · {item.state} ({item.independent_support} support)
+                      </div>
+                      <div className="text-[var(--text-muted)]">
+                        {item.effective_edit_count} edits ({item.decision_count} decisions) · Profanity: {item.include_profanity ? 'on' : 'off'} · Δ duration: {(deltaMs / 1000).toFixed(2)}s
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-primary text-xs"
+                      disabled={planBusy || !compatible}
+                      title={compatible ? 'Apply plan as a new reversible revision' : 'Duration differs by more than 2 seconds'}
+                      onClick={() => void handleApplyServerPlan(item)}
+                    >
+                      {compatible ? 'Apply Plan' : 'Duration Mismatch'}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 

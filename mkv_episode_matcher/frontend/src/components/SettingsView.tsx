@@ -51,6 +51,7 @@ interface Config {
     thediscdb_lookup_enabled: boolean;
     ripweaver_catalogue_enabled: boolean;
     ripweaver_catalogue_contributions_enabled: boolean;
+    ripweaver_family_plan_sharing_enabled?: boolean;
     ripweaver_catalogue_url: string;
     credential_status?: Record<string, {
         configured: boolean;
@@ -71,6 +72,14 @@ interface CatalogueStatus {
         sent: number;
         superseded: number;
     } | null;
+    family_plan_sharing_enabled?: boolean;
+    family_plan_outbox?: {
+        local_only: number;
+        pending: number;
+        sent: number;
+        superseded: number;
+        total: number;
+    } | null;
     capabilities: {
         schema_version: number;
         service_version: string;
@@ -81,6 +90,9 @@ interface CatalogueStatus {
         human_moderation_required: boolean;
         submissions_quarantined: boolean;
         quarantine_publication_enabled: boolean;
+        family_plans_supported?: boolean;
+        family_plan_schema_version?: number | null;
+        family_plan_submissions_quarantined?: boolean;
     } | null;
     usage: {
         monthly_limit: number;
@@ -998,6 +1010,15 @@ const SettingsView: React.FC = () => {
                             <input type="checkbox" className="mr-3" checked={config.ripweaver_catalogue_contributions_enabled} onChange={(event) => handleChange('ripweaver_catalogue_contributions_enabled', event.target.checked)} />
                             Automatically submit cumulative, durably matched title layouts from eligible discs to the server's strict pending quarantine. This is one-time consent for future eligible discs; unresolved titles are omitted until matched. Uploads contain only the disc identifier, playlist/segment structure, runtimes, sizes, match provenance, and canonical media names. No media, local paths, drive identity, media-library location, transcript, or credential is uploaded. Quarantined submissions cannot update the public catalogue, create consensus, or earn contribution credit.
                         </label>
+                        <label className="block rounded-lg border border-violet-300/20 bg-black/10 p-3">
+                            <input
+                                type="checkbox"
+                                className="mr-3"
+                                checked={Boolean(config.ripweaver_family_plan_sharing_enabled)}
+                                onChange={(event) => handleChange('ripweaver_family_plan_sharing_enabled', event.target.checked)}
+                            />
+                            Share approved Family Review planning choices with the RipWeaver server (opt-in). Only the disc fingerprint, optional title/content hash, duration, edit timecodes, categories, tiers, and mute/skip/restore actions are uploaded so others with the same disc fingerprint can apply them. Transcripts, dialogue quotes, audio, video, local paths, and credentials are never uploaded.
+                        </label>
                         <label className="block space-y-1">
                             <span className="text-xs font-semibold">Catalogue server</span>
                             <input type="url" value={config.ripweaver_catalogue_url} onChange={(event) => handleChange('ripweaver_catalogue_url', event.target.value)} className="w-full rounded-lg border border-violet-300/25 bg-[var(--bg-primary)] px-3 py-2 text-white" />
@@ -1040,6 +1061,14 @@ const SettingsView: React.FC = () => {
                                         <div className="rounded border border-violet-300/15 p-2">
                                             Submissions: <span className="font-semibold text-white">{catalogueStatus.contribution_outbox.sent} sent to quarantine</span>
                                             <span className="block text-violet-100/60">{catalogueStatus.contribution_outbox.pending} waiting · {catalogueStatus.contribution_outbox.snapshots} disc snapshots</span>
+                                        </div>
+                                    )}
+                                    {catalogueStatus.family_plan_outbox && (
+                                        <div className="rounded border border-violet-300/15 p-2 sm:col-span-2">
+                                            Family plans: <span className="font-semibold text-white">{catalogueStatus.family_plan_outbox.sent} sent</span>
+                                            <span className="block text-violet-100/60">
+                                                {catalogueStatus.family_plan_outbox.pending} queued · {catalogueStatus.family_plan_outbox.local_only} local-only · {catalogueStatus.capabilities?.family_plans_supported ? 'server endpoint active' : 'waiting for server endpoint'}
+                                            </span>
                                         </div>
                                     )}
                                 </div>

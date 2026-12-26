@@ -17,6 +17,12 @@ from typing import Literal
 from uuid import uuid4
 
 from mkv_episode_matcher.core.config_manager import get_config_manager
+from mkv_episode_matcher.disc.family_plan_catalogue import (
+    FamilyPlanError,
+    build_family_plan_payload,
+    extract_disc_binding_from_source_path,
+    revision_from_family_plan,
+)
 from mkv_episode_matcher.media.family_filter import (
     MAX_JSON_BYTES,
     Category,
@@ -869,6 +875,16 @@ class FamilyReviewStore:
             except FamilyFilterError:
                 word_count = 0
         source_path = Path(entry["source_path"]) if entry.get("source_path") else None
+        binding = extract_disc_binding_from_source_path(source_path)
+        disc_fp = entry.get("disc_fingerprint") or (
+            binding.disc_fingerprint if binding else None
+        )
+        content_hash = entry.get("content_hash") or (
+            binding.content_hash if binding else None
+        )
+        title_index = entry.get("title_index")
+        if title_index is None and binding is not None:
+            title_index = binding.title_index
         history = entry.get("history")
         can_undo = (
             len(history) > 1
@@ -899,6 +915,9 @@ class FamilyReviewStore:
             "revision_sha256": digest,
             "can_undo": can_undo,
             "has_source_preview": bool(source_path and source_path.is_file()),
+            "disc_fingerprint": disc_fp,
+            "content_hash": content_hash,
+            "title_index": title_index,
         }
 
     def list_sessions(self) -> list[dict]:
@@ -1930,6 +1949,203 @@ class FamilyReviewStore:
         detail = self._commit_revision(entry, updated)
         detail["added_findings"] = len(new_findings)
         return detail
+
+    def build_family_plan(
+        self,
+        session_id: str,
+        *,
+        disc_fingerprint: str | None = None,
+        content_hash: str | None = None,
+        title_index: int | None = None,
+        media_title: str | None = None,
+        media_year: int | None = None,
+        catalogue_store=None,
+    ) -> dict[str, object]:
+        entry = self._entry(session_id)
+        revision, digest = self._load_revision(entry)
+        source_path = Path(entry["source_path"]) if entry.get("source_path") else None
+        binding = extract_disc_binding_from_source_path(
+            source_path, catalogue_store=catalogue_store
+        )
+        resolved_fp = (
+            (disc_fingerprint or "").strip().lower()
+            or entry.get("disc_fingerprint")
+            or (binding.disc_fingerprint if binding else None)
+        )
+        if not resolved_fp:
+            raise FamilyPlanError(
+                "Enter a 16-hex disc fingerprint or attach a rip-staged MKV first"
+            )
+        resolved_hash = (
+            (content_hash or "").strip().upper()
+            or entry.get("content_hash")
+            or (binding.content_hash if binding else None)
+        )
+        resolved_title_idx = (
+            title_index
+            if isinstance(title_index, int)
+            else entry.get("title_index")
+            if isinstance(entry.get("title_index"), int)
+            else (binding.title_index if binding else None)
+        )
+        sug_title, sug_year, _ = _suggest_jellyfin_fields(entry["label"], "general")
+        resolved_title = (
+            (media_title or "").strip()
+            or (binding.release_name if binding and binding.release_name else None)
+            or sug_title
+        )
+        resolved_year = media_year
+        if resolved_year is None and sug_year.isdigit():
+            parsed_year = int(sug_year)
+            if 1880 <= parsed_year <= 2100:
+                resolved_year = parsed_year
+        metadata = _load_metadata_map(
+            Path(entry["metadata_path"]) if entry.get("metadata_path") else None
+        )
+        return build_family_plan_payload(
+            revision,
+            revision_sha256=digest,
+            disc_fingerprint=resolved_fp,
+            content_hash=resolved_hash,
+            title_index=resolved_title_idx,
+            source_file=binding.source_file if binding else None,
+            segment_map=binding.segment_map if binding else (),
+            media_type=binding.media_type if binding else None,
+            media_title=resolved_title,
+            media_year=resolved_year,
+            metadata_map=metadata,
+        )
+
+    def apply_family_plan_to_session(
+        self, session_id: str, plan: dict[str, object]
+    ) -> dict:
+        entry = self._entry(session_id)
+        revision, _ = self._load_revision(entry)
+        updated = revision_from_family_plan(
+            plan,
+            source_sha256=revision.evidence.source_sha256,
+            duration_ms=revision.evidence.duration_ms,
+            audio_stream_index=revision.evidence.audio_stream_index,
+        )
+        if not entry.get("disc_fingerprint") and isinstance(
+            plan.get("disc_fingerprint"), str
+        ):
+            entry["disc_fingerprint"] = plan["disc_fingerprint"].strip().lower()
+        if not entry.get("content_hash") and isinstance(plan.get("content_hash"), str):
+            entry["content_hash"] = plan["content_hash"].strip().upper()
+        if entry.get("title_index") is None and isinstance(
+            plan.get("title_index"), int
+        ):
+            entry["title_index"] = plan["title_index"]
+        return self._commit_revision(entry, updated)
+
+    def open_session_from_family_plan(
+        self,
+        *,
+        label: str,
+        source_path: Path,
+        plan: dict[str, object],
+        ffprobe: Path,
+        disc_fingerprint: str | None = None,
+        content_hash: str | None = None,
+        title_index: int | None = None,
+        catalogue_store=None,
+    ) -> dict:
+        clean_label = label.strip()[:120]
+        if not clean_label:
+            raise FamilyFilterError("Enter a label for the review session")
+        source_resolved = source_path.resolve(strict=True)
+        if not source_resolved.is_file() or source_resolved.suffix.lower() != ".mkv":
+            raise FamilyFilterError("Select an existing local MKV file")
+        probe_payload = _probe(ffprobe, source_resolved)
+        fmt_duration = probe_payload.get("format", {}).get("duration")
+        if fmt_duration is None:
+            raise FamilyFilterError("Could not read duration from the source MKV")
+        duration_ms = round(float(fmt_duration) * 1000)
+        audio_streams = [
+            row
+            for row in probe_payload.get("streams", [])
+            if row.get("codec_type") == "audio"
+        ]
+        non_commentary = [
+            row
+            for row in audio_streams
+            if not row.get("disposition", {}).get("comment")
+            and not re.search(
+                r"descript|visually impaired|commentary",
+                str(row.get("tags", {}).get("title", "")),
+                re.I,
+            )
+        ]
+        defaults = [
+            row
+            for row in (non_commentary or audio_streams)
+            if row.get("disposition", {}).get("default")
+        ]
+        chosen_streams = defaults or non_commentary or audio_streams
+        if not chosen_streams:
+            raise FamilyFilterError("Source MKV has no audio stream")
+        audio_index = int(chosen_streams[0]["index"])
+        hasher = hashlib.sha256()
+        with source_resolved.open("rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                hasher.update(block)
+        source_sha256 = hasher.hexdigest()
+        revision = revision_from_family_plan(
+            plan,
+            source_sha256=source_sha256,
+            duration_ms=duration_ms,
+            audio_stream_index=audio_index,
+        )
+        binding = extract_disc_binding_from_source_path(
+            source_resolved, catalogue_store=catalogue_store
+        )
+        session_id = f"fam-{uuid4().hex[:12]}"
+        revisions_dir = self.revisions_root / session_id
+        revisions_dir.mkdir(parents=True, exist_ok=False)
+        write_record(revisions_dir / "revision-v1.json", revision)
+        entry = {
+            "session_id": session_id,
+            "label": clean_label,
+            "words_path": None,
+            "evidence_path": None,
+            "metadata_path": None,
+            "source_path": str(source_resolved),
+            "revisions_dir": str(revisions_dir),
+            "current_version": 1,
+            "max_version": 1,
+            "history": [1],
+            "created_at": _utc_now(),
+            "disc_fingerprint": (
+                (disc_fingerprint or "").strip().lower()
+                or (
+                    str(plan["disc_fingerprint"]).strip().lower()
+                    if isinstance(plan.get("disc_fingerprint"), str)
+                    else None
+                )
+                or (binding.disc_fingerprint if binding else None)
+            ),
+            "content_hash": (
+                (content_hash or "").strip().upper()
+                or (
+                    str(plan["content_hash"]).strip().upper()
+                    if isinstance(plan.get("content_hash"), str)
+                    else None
+                )
+                or (binding.content_hash if binding else None)
+            ),
+            "title_index": (
+                title_index
+                if isinstance(title_index, int)
+                else plan.get("title_index")
+                if isinstance(plan.get("title_index"), int)
+                else (binding.title_index if binding else None)
+            ),
+        }
+        registry = self._load_registry()
+        registry[session_id] = entry
+        self._save_registry(registry)
+        return self.get_session_detail(session_id)
 
     def get_render_options(
         self,

@@ -14,6 +14,7 @@ from mkv_episode_matcher.backend.dependencies import (
     get_catalogue_contribution_store,
     get_drive_watcher,
     get_engine,
+    get_family_plan_store,
     get_orchestration_store,
     get_pipeline_contract_root,
     get_pipeline_queue_store,
@@ -101,7 +102,9 @@ def _start_catalogue_contribution_worker() -> None:
         logger.info("Automatic catalogue contribution worker remained held")
         return
     _catalogue_contribution_worker = CatalogueContributionWorker(
-        get_catalogue_contribution_store(), get_pipeline_queue_store()
+        get_catalogue_contribution_store(),
+        get_pipeline_queue_store(),
+        family_plan_store=get_family_plan_store(),
     )
     _catalogue_contribution_worker.start()
 
