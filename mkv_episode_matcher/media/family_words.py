@@ -21,6 +21,7 @@ from mkv_episode_matcher.media.family_filter import (
 Seconds = Annotated[float, Field(ge=0, le=43_200, allow_inf_nan=False)]
 WordCategory = Literal["sexual_dialogue", "profanity"]
 TOKEN = re.compile(r"[^\W_]+(?:['’][^\W_]+)*")
+_TERM_ID = re.compile(r"term-(\d+)-(\d+)-(sexual_dialogue|profanity)")
 
 
 class WordTiming(FamilyRecord):
@@ -114,14 +115,67 @@ def _word_finding(
     )
 
 
-def add_word_findings(
-    evidence: FamilyEvidence, timeline: WordTimeline, policy: WordPolicy
-) -> FamilyEvidence:
+def _check_binding(evidence: FamilyEvidence, *timelines: WordTimeline) -> None:
     binding = ("source_sha256", "duration_ms", "audio_stream_index")
-    if any(getattr(evidence, key) != getattr(timeline, key) for key in binding):
+    if any(
+        getattr(evidence, key) != getattr(timeline, key)
+        for timeline in timelines
+        for key in binding
+    ):
         raise FamilyFilterError(
             "Word analysis and scene findings must match the same source and track"
         )
+
+
+def _tightened(
+    finding: Finding, original: WordTimeline, refined: WordTimeline
+) -> Finding:
+    term = _TERM_ID.fullmatch(finding.finding_id)
+    if term is not None:
+        first, last = int(term[1]), int(term[2])
+        if term[3] == finding.category and 0 <= first <= last < len(refined.words):
+            return _word_finding(refined, first, last, finding.category)
+    if finding.category == "sexual_scene":
+        return finding
+    inside = [
+        index
+        for index, word in enumerate(original.words)
+        if word.start * 1000 >= finding.start_ms - 50
+        and word.end * 1000 <= finding.end_ms + 50
+    ]
+    if not inside or not all(refined.words[index].aligned for index in inside):
+        return finding
+    # Alignment tightens timing only. It never clears semantic uncertainty.
+    padding = 500 if finding.uncertain else 30
+    start = math.floor(min(refined.words[i].start for i in inside) * 1000) - padding
+    end = math.ceil(max(refined.words[i].end for i in inside) * 1000) + padding
+    return Finding(
+        finding_id=finding.finding_id,
+        category=finding.category,
+        start_ms=max(0, start),
+        end_ms=min(refined.duration_ms, end),
+        uncertain=finding.uncertain,
+    )
+
+
+def refine_evidence_findings(
+    evidence: FamilyEvidence, original: WordTimeline, refined: WordTimeline
+) -> FamilyEvidence:
+    """Tighten dialogue findings using Nyra timings added after analysis."""
+    _check_binding(evidence, original, refined)
+    if len(original.words) != len(refined.words):
+        raise FamilyFilterError("Refined words do not match the original timeline")
+    findings = tuple(_tightened(row, original, refined) for row in evidence.findings)
+    return FamilyEvidence.model_validate({
+        **evidence.model_dump(),
+        "findings": findings,
+    })
+
+
+def add_word_findings(
+    evidence: FamilyEvidence, timeline: WordTimeline, policy: WordPolicy
+) -> FamilyEvidence:
+    _check_binding(evidence, timeline)
     findings = tuple(
         _word_finding(timeline, first, last, category)
         for first, last, category in _match_windows(timeline, policy)

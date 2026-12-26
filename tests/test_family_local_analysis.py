@@ -1,7 +1,9 @@
 import json
 import shutil
 import subprocess
+import sys
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,9 +13,16 @@ from mkv_episode_matcher.media import family_local_analysis
 from mkv_episode_matcher.media.family_filter import FamilyFilterError
 from mkv_episode_matcher.media.family_local_analysis import (
     LocalMovieAnalysis,
+    TimedWord,
     _read_words,
+    apply_aligned_clip,
+    merge_alignment_clips,
 )
-from mkv_episode_matcher.media.family_timing_worker import _refine
+from mkv_episode_matcher.media.family_timing_worker import (
+    _align_words,
+    _refine,
+    _transcribe,
+)
 from mkv_episode_matcher.media.family_vision import (
     VISION_MODEL,
     Candidate,
@@ -220,3 +229,371 @@ def test_local_scan_samples_silent_final_window_and_keeps_tight_dialogue(
         == first_pass
     )
     assert not list(attempt.iterdir())
+
+
+def _chunk_analysis(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        family_local_analysis, "timing_command", lambda *_args: ["fixture"]
+    )
+    monkeypatch.setattr(family_local_analysis, "_extract", lambda *a, **k: None)
+    attempt = tmp_path / "attempt"
+    attempt.mkdir()
+    analysis = LocalMovieAnalysis(
+        ffmpeg=Path("fixture"),
+        timing_python=Path("fixture"),
+        snapshot=None,
+        environment={},
+        stop=threading.Event(),
+    )
+    return analysis, attempt
+
+
+class _FailingTiming:
+    def __init__(self, written: dict[str, str], returncode: int | None):
+        self.stdin = self
+        self.returncode = returncode
+        self._written = written
+
+    def poll(self):
+        return self.returncode
+
+    def write(self, data):
+        request = json.loads(data)
+        out = Path(request["out"])
+        for suffix, content in self._written.items():
+            out.with_suffix(suffix).write_text(content, encoding="utf-8")
+
+    def flush(self):
+        pass
+
+
+def test_worker_failure_reports_only_safe_diagnostics(tmp_path, monkeypatch):
+    analysis, attempt = _chunk_analysis(tmp_path, monkeypatch)
+    timing = _FailingTiming(
+        {
+            ".error.json": json.dumps({
+                "stage": "align",
+                "error": "RuntimeError",
+                "word_count": 17,
+            })
+        },
+        returncode=None,
+    )
+    # The process exits only after receiving the chunk.
+    original_write = timing.write
+
+    def write_then_exit(data):
+        original_write(data)
+        timing.returncode = 1
+
+    timing.write = write_then_exit
+    with pytest.raises(FamilyFilterError) as caught:
+        analysis._transcribe_chunk(
+            timing,
+            Path("source.mkv"),
+            attempt,
+            start=0,
+            duration=300_000,
+            audio_index=1,
+            deadline=time.monotonic() + 60,
+        )
+    message = str(caught.value)
+    for expected in (
+        "chunk 0ms",
+        "stage=align",
+        "error=RuntimeError",
+        "words=17",
+        "exit=1",
+    ):
+        assert expected in message
+
+
+def test_worker_diagnostics_reject_unsanitized_values(tmp_path):
+    timed = tmp_path / "words.json"
+    timed.with_suffix(".error.json").write_text(
+        json.dumps({
+            "stage": "C:/private/movie.mkv",
+            "error": "bad value with spaces",
+            "word_count": True,
+        }),
+        encoding="utf-8",
+    )
+    assert family_local_analysis._read_worker_diagnostic(timed) == {}
+    assert (
+        family_local_analysis._format_worker_detail(start=5, timed=timed, returncode=3)
+        == " (chunk 5ms, exit=3)"
+    )
+
+
+def test_worker_timeout_reports_last_stage(tmp_path, monkeypatch):
+    analysis, attempt = _chunk_analysis(tmp_path, monkeypatch)
+    timing = _FailingTiming({".stage": "transcribe"}, returncode=None)
+    with pytest.raises(FamilyFilterError) as caught:
+        analysis._transcribe_chunk(
+            timing,
+            Path("source.mkv"),
+            attempt,
+            start=0,
+            duration=300_000,
+            audio_index=1,
+            deadline=time.monotonic() + 0.05,
+        )
+    assert "chunk 0ms" in str(caught.value)
+    assert "stage=transcribe" in str(caught.value)
+
+
+def test_invalid_word_timing_report_omits_dialogue(tmp_path):
+    report = tmp_path / "words.json"
+    secret = "x" * 200
+    report.write_text(
+        json.dumps([{"text": secret, "start": 0.1, "end": 0.2, "aligned": True}]),
+        encoding="utf-8",
+    )
+    with pytest.raises(FamilyFilterError) as caught:
+        _read_words(report, 0, 5000)
+    assert "string_too_long" in str(caught.value)
+    assert "0..5000ms" in str(caught.value)
+    assert secret not in str(caught.value)
+
+
+def test_timing_worker_skips_untimed_words_and_nonlexical_alignment(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules,
+        "soundfile",
+        SimpleNamespace(
+            info=lambda _path: SimpleNamespace(
+                samplerate=16000, channels=1, duration=5.0
+            )
+        ),
+    )
+    calls = []
+    aligner = SimpleNamespace(
+        align=lambda *args: calls.append(args) or SimpleNamespace(words=[])
+    )
+
+    def model(words):
+        return SimpleNamespace(transcribe=lambda *a, **k: SimpleNamespace(words=words))
+
+    untimed = SimpleNamespace(word="lost", start=None, end=1.0)
+    music = SimpleNamespace(word="...", start=1.0, end=1.5)
+    state = {}
+    result = _transcribe(
+        Path("fixture.wav"), model([untimed, music]), aligner, state=state
+    )
+    assert [row["text"] for row in result] == ["..."]
+    assert calls == []
+    assert state == {"stage": "transcribe", "word_count": 1}
+
+    spoken = SimpleNamespace(word="hello", start=2.0, end=2.4)
+    result = _transcribe(Path("fixture.wav"), model([spoken]), aligner, state=state)
+    assert len(calls) == 1
+    assert state["stage"] == "refine"
+    assert result[0]["text"] == "hello"
+
+
+def test_first_pass_transcription_never_calls_nyra(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules,
+        "soundfile",
+        SimpleNamespace(
+            info=lambda _path: SimpleNamespace(
+                samplerate=16000, channels=1, duration=5.0
+            )
+        ),
+    )
+    spoken = SimpleNamespace(word="hello", start=1.0, end=1.4)
+    model = SimpleNamespace(transcribe=lambda *a, **k: SimpleNamespace(words=[spoken]))
+    result = _transcribe(Path("fixture.wav"), model)
+    assert result == [{"text": "hello", "start": 1.0, "end": 1.4, "aligned": False}]
+
+
+def test_align_only_mode_tightens_given_words(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules,
+        "soundfile",
+        SimpleNamespace(
+            info=lambda _path: SimpleNamespace(
+                samplerate=16000, channels=1, duration=5.0
+            )
+        ),
+    )
+    calls = []
+
+    def align(path, text):
+        calls.append(text)
+        return SimpleNamespace(
+            words=[SimpleNamespace(word="hello", start=1.05, end=1.3)]
+        )
+
+    result = _align_words(
+        Path("fixture.wav"),
+        [{"text": "hello", "start": 1.0, "end": 1.4, "aligned": False}],
+        SimpleNamespace(align=align),
+    )
+    assert calls == ["hello"]
+    assert result == [{"text": "hello", "start": 1.05, "end": 1.3, "aligned": True}]
+    with pytest.raises(ValueError, match="out of order"):
+        _align_words(
+            Path("fixture.wav"),
+            [
+                {"text": "b", "start": 2.0, "end": 2.1},
+                {"text": "a", "start": 1.0, "end": 1.1},
+            ],
+            SimpleNamespace(align=align),
+        )
+
+
+def test_alignment_clips_pad_merge_and_split():
+    assert merge_alignment_clips([(10_000, 11_000)], 60_000) == [(5_000, 16_000)]
+    assert merge_alignment_clips([(1_000, 2_000)], 60_000) == [(0, 7_000)]
+    assert merge_alignment_clips([(58_000, 59_500)], 60_000) == [(53_000, 60_000)]
+    assert merge_alignment_clips(
+        [(10_000, 11_000), (14_000, 15_000), (40_000, 41_000)], 60_000
+    ) == [(5_000, 20_000), (35_000, 46_000)]
+    assert merge_alignment_clips([(30_000, 20_000)], 60_000) == []
+    clips = merge_alignment_clips([(0, 250_000)], 300_000, max_clip_ms=120_000)
+    assert all(right - left <= 120_000 for left, right in clips)
+    assert clips[0][0] == 0
+    assert clips[-1][1] == 255_000
+
+
+def test_aligned_clip_keeps_timeline_ordered_and_rejects_mismatches():
+    words = [
+        TimedWord("alpha", 1000, 1300, False),
+        TimedWord("beta", 1400, 1700, False),
+        TimedWord("gamma", 1800, 2000, False),
+    ]
+    updated = apply_aligned_clip(
+        words,
+        [0, 1, 2],
+        [
+            TimedWord("alpha", 1050, 1250, True),
+            TimedWord("beta", 1900, 2100, True),
+            TimedWord("gamma", 1850, 1950, False),
+        ],
+    )
+    assert updated[0] == TimedWord("alpha", 1050, 1250, True)
+    assert updated[1] == words[1]
+    assert updated[2] == words[2]
+    with pytest.raises(FamilyFilterError, match="did not match"):
+        apply_aligned_clip(words, [0], [TimedWord("other", 1000, 1100, True)])
+
+
+def test_scan_aligns_only_windows_with_dialogue_hits(tmp_path, monkeypatch):
+    requests = []
+
+    class RecordingTiming(_FailingTiming):
+        def write(self, data):
+            request = json.loads(data)
+            requests.append(request)
+            if request["mode"] == "align":
+                rows = [
+                    {**row, "start": row["start"] + 0.01, "aligned": True}
+                    for row in request["words"]
+                ]
+            else:
+                rows = [
+                    {"text": "fixture", "start": 0.5, "end": 0.7, "aligned": False},
+                    {"text": "quiet", "start": 8.0, "end": 8.2, "aligned": False},
+                ]
+            Path(request["out"]).write_text(json.dumps(rows), encoding="utf-8")
+
+    analysis, attempt = _chunk_analysis(tmp_path, monkeypatch)
+    monkeypatch.setattr(family_local_analysis, "_window_findings", lambda *a: [])
+
+    class FakeVision:
+        def classify(self, frames, words):
+            hit = Candidate(first=0, last=0, uncertain=False)
+            return WindowFindings(
+                dialogue=(hit,) if "fixture" in words else (), scenes=()
+            )
+
+    def fake_extract(_ffmpeg, _source, _start, _duration, output):
+        if output[-1].endswith("frame-%02d.jpg"):
+            for number in range(1, 7):
+                Path(output[-1] % number).write_bytes(b"frame")
+
+    monkeypatch.setattr(family_local_analysis, "_extract", fake_extract)
+    analysis._scan_chunk(
+        RecordingTiming({}, None),
+        FakeVision(),
+        Path("source.mkv"),
+        attempt,
+        start=0,
+        duration=12_000,
+        audio_index=1,
+        video_index=0,
+        deadline=time.monotonic() + 60,
+    )
+    modes = [(row["mode"], row.get("align")) for row in requests]
+    assert modes == [("transcribe", False), ("align", None)]
+    assert [row["text"] for row in requests[1]["words"]] == ["fixture"]
+
+
+def test_transcribe_chunk_sends_absolute_paths_for_relative_attempt(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        family_local_analysis, "timing_command", lambda *_args: ["fixture"]
+    )
+    monkeypatch.setattr(family_local_analysis, "_extract", lambda *a, **k: None)
+    relative_attempt = Path("relative-attempt")
+    relative_attempt.mkdir()
+    captured = {}
+
+    class Recording(_FailingTiming):
+        def write(self, data):
+            request = json.loads(data)
+            captured.update(request)
+            Path(request["out"]).write_text("[]", encoding="utf-8")
+
+    analysis = LocalMovieAnalysis(
+        ffmpeg=Path("fixture"),
+        timing_python=Path("fixture"),
+        snapshot=None,
+        environment={},
+        stop=threading.Event(),
+    )
+    analysis._transcribe_chunk(
+        Recording({}, None),
+        Path("source.mkv"),
+        relative_attempt,
+        start=0,
+        duration=120_000,
+        audio_index=1,
+        deadline=time.monotonic() + 60,
+    )
+    assert Path(captured["wav"]).is_absolute()
+    assert Path(captured["out"]).is_absolute()
+
+
+def test_transcribe_retries_with_chunked_lcs_on_decoder_overflow(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules,
+        "soundfile",
+        SimpleNamespace(
+            info=lambda _path: SimpleNamespace(
+                samplerate=16000, channels=1, duration=120.0
+            )
+        ),
+    )
+    calls = []
+
+    def transcribe(_audio, **kwargs):
+        calls.append(kwargs.get("longform_strategy"))
+        if "longform_strategy" not in kwargs:
+            raise ValueError(
+                "decoder_input_ids plus max_new_tokens exceeds max_target_positions"
+            )
+        return SimpleNamespace(words=[SimpleNamespace(word="ok", start=1.0, end=1.2)])
+
+    result = _transcribe(Path("fixture.wav"), SimpleNamespace(transcribe=transcribe))
+    assert calls == [None, "chunked_lcs"]
+    assert result == [{"text": "ok", "start": 1.0, "end": 1.2, "aligned": False}]
+
+    def other_failure(_audio, **_kwargs):
+        raise ValueError("unrelated error")
+
+    with pytest.raises(ValueError, match="unrelated error"):
+        _transcribe(Path("fixture.wav"), SimpleNamespace(transcribe=other_failure))

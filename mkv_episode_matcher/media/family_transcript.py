@@ -10,14 +10,23 @@ from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from mkv_episode_matcher.media.family_filter import FamilyFilterError, write_record
+from mkv_episode_matcher.media.family_filter import (
+    FamilyEvidence,
+    FamilyFilterError,
+    load_record,
+    write_record,
+)
 from mkv_episode_matcher.media.family_local_analysis import (
     LocalMovieAnalysis,
     TimedWord,
+    merge_alignment_clips,
 )
 from mkv_episode_matcher.media.family_render import _probe
 from mkv_episode_matcher.media.family_setup import tool_environment
-from mkv_episode_matcher.media.family_words import WordTimeline
+from mkv_episode_matcher.media.family_words import (
+    WordTimeline,
+    refine_evidence_findings,
+)
 from mkv_episode_matcher.media.probe import ProbedMedia
 
 
@@ -97,6 +106,121 @@ def _checkpoint_dir(report_out: Path, identity: dict[str, object]) -> Path:
         with binding.open("xb") as output:
             output.write(encoded)
     return root
+
+
+def _file_sha256(source: Path) -> str:
+    digest = hashlib.sha256()
+    with source.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _verify_refine_source(ffprobe: Path, source: Path, timeline: WordTimeline) -> None:
+    try:
+        payload = _probe(ffprobe, source)
+        container = payload["format"]
+        duration = round(float(container["duration"]) * 1000)
+        stream = next(
+            row
+            for row in payload["streams"]
+            if row["index"] == timeline.audio_stream_index
+        )
+        start = (float(container["start_time"]), float(stream["start_time"]))
+    except (ArithmeticError, KeyError, StopIteration, TypeError, ValueError) as exc:
+        raise FamilyFilterError(
+            "The source is missing required dialogue timing data"
+        ) from exc
+    if (
+        duration != timeline.duration_ms
+        or stream.get("codec_type") != "audio"
+        or any(item != 0 for item in start)
+    ):
+        raise FamilyFilterError(
+            "Source audio or timeline differs from the saved word timeline"
+        )
+
+
+def refine_family_dialogue_timing(
+    *,
+    words_file: Path,
+    evidence_file: Path,
+    source: Path,
+    words_out: Path,
+    evidence_out: Path | None,
+    ffmpeg: Path,
+    ffprobe: Path,
+    timing_python: Path,
+    snapshot: Path | None,
+    progress: Callable[[int, int], None] | None = None,
+) -> dict[str, int]:
+    """Run Nyra only around flagged dialogue and tighten the saved findings."""
+    timeline, _ = load_record(words_file, WordTimeline)
+    evidence, _ = load_record(evidence_file, FamilyEvidence)
+    binding = ("source_sha256", "duration_ms", "audio_stream_index")
+    if any(getattr(timeline, key) != getattr(evidence, key) for key in binding):
+        raise FamilyFilterError(
+            "Word analysis and scene findings must match the same source and track"
+        )
+    source = source.resolve(strict=True)
+    if source.suffix.casefold() != ".mkv" or not source.is_file():
+        raise FamilyFilterError("Choose exactly one existing source MKV")
+    _verify_refine_source(ffprobe, source, timeline)
+    before = source.stat()
+    if _file_sha256(source) != timeline.source_sha256:
+        raise FamilyFilterError("The MKV differs from the saved word timeline")
+    spans = [
+        (row.start_ms, row.end_ms)
+        for row in evidence.findings
+        if row.category in ("sexual_dialogue", "profanity")
+    ]
+    words = [
+        TimedWord(row.text, round(row.start * 1000), round(row.end * 1000), row.aligned)
+        for row in timeline.words
+    ]
+    worker = LocalMovieAnalysis(
+        ffmpeg=ffmpeg,
+        timing_python=timing_python,
+        snapshot=snapshot,
+        environment=tool_environment(),
+        stop=threading.Event(),
+    )
+    with TemporaryDirectory(prefix="family-align-", dir=words_out.parent) as tmp:
+        refined_words = worker.align_spans(
+            source,
+            Path(tmp),
+            duration=timeline.duration_ms,
+            audio_index=timeline.audio_stream_index,
+            words=words,
+            spans=spans,
+            progress=progress,
+        )
+    after = source.stat()
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise FamilyFilterError("The source changed during alignment")
+    refined = WordTimeline.model_validate({
+        "mode": "family-filter-words",
+        "schema_version": 1,
+        "source_sha256": timeline.source_sha256,
+        "duration_ms": timeline.duration_ms,
+        "audio_stream_index": timeline.audio_stream_index,
+        "words": _timeline_words(refined_words),
+    })
+    tightened = 0
+    if evidence_out is not None:
+        updated = refine_evidence_findings(evidence, timeline, refined)
+        tightened = sum(
+            old != new
+            for old, new in zip(evidence.findings, updated.findings, strict=True)
+        )
+        write_record(evidence_out, updated)
+    write_record(words_out, refined, compact=True)
+    return {
+        "clips": len(merge_alignment_clips(spans, timeline.duration_ms)),
+        "words_aligned_before": sum(word.aligned for word in words),
+        "words_aligned_after": sum(word.aligned for word in refined_words),
+        "tightened_findings": tightened,
+    }
 
 
 def collect_full_family_transcript(

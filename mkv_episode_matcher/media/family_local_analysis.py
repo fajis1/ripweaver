@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import subprocess
 import threading
 import time
@@ -33,6 +34,11 @@ OVERLAP_MS = 3_000
 WINDOW_MS = 6_000
 _MAX_SCAN_SECONDS = 21_600
 _MAX_WORD_BYTES = 2 * 1024 * 1024
+ALIGN_PADDING_MS = 5_000
+MAX_ALIGN_CLIP_MS = 120_000
+_SPEECH = re.compile(r"\w")
+_WORKER_STAGES = frozenset({"audio", "transcribe", "align", "refine", "write"})
+_ERROR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 
 
 class LocalWord(FamilyRecord):
@@ -72,6 +78,57 @@ def merge_chunk_words(previous: list[TimedWord], current: list[TimedWord]) -> No
                 previous[-1] = first
             current = current[1:]
     previous.extend(current)
+
+
+def merge_alignment_clips(
+    spans: list[tuple[int, int]],
+    duration_ms: int,
+    *,
+    padding_ms: int = ALIGN_PADDING_MS,
+    max_clip_ms: int = MAX_ALIGN_CLIP_MS,
+) -> list[tuple[int, int]]:
+    """Pad flagged spans, split overlong ones and merge nearby ones into clips."""
+    pieces: list[tuple[int, int]] = []
+    for start, end in spans:
+        if not 0 <= start < end:
+            continue
+        left = max(0, start - padding_ms)
+        right = min(duration_ms, end + padding_ms)
+        while left < right:
+            pieces.append((left, min(right, left + max_clip_ms)))
+            left += max_clip_ms
+    merged: list[tuple[int, int]] = []
+    for left, right in sorted(pieces):
+        if merged and left <= merged[-1][1] and right - merged[-1][0] <= max_clip_ms:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], right))
+        else:
+            merged.append((left, right))
+    return merged
+
+
+def apply_aligned_clip(
+    timeline_words: list[TimedWord],
+    clip_indices: list[int],
+    aligned_words: list[TimedWord],
+) -> list[TimedWord]:
+    """Replace words only with Nyra timings that keep the timeline ordered."""
+    if len(aligned_words) != len(clip_indices) or any(
+        aligned.text != timeline_words[index].text
+        for aligned, index in zip(aligned_words, clip_indices, strict=True)
+    ):
+        raise FamilyFilterError("Aligned timing words did not match the requested clip")
+    updated = list(timeline_words)
+    for candidate, index in zip(aligned_words, clip_indices, strict=True):
+        before = updated[index - 1] if index else None
+        after = updated[index + 1] if index + 1 < len(updated) else None
+        if (
+            candidate.aligned
+            and candidate.start_ms < candidate.end_ms
+            and (before is None or before.start_ms <= candidate.start_ms)
+            and (after is None or candidate.start_ms <= after.start_ms)
+        ):
+            updated[index] = candidate
+    return updated
 
 
 def timing_command(python: Path, snapshot: Path | None) -> list[str]:
@@ -136,22 +193,104 @@ def _extract(
         raise FamilyFilterError("FFmpeg could not read the Family analysis window")
 
 
+def _read_error_report(path: Path) -> dict[str, object]:
+    found: dict[str, object] = {}
+    if not path.is_file() or path.is_symlink():
+        return found
+    with path.open("rb") as stream:
+        payload = json.loads(stream.read(1024).decode("utf-8"))
+    if not isinstance(payload, dict):
+        return found
+    stage = payload.get("stage")
+    if isinstance(stage, str) and stage in _WORKER_STAGES:
+        found["stage"] = stage
+    error = payload.get("error")
+    if isinstance(error, str) and _ERROR_NAME.fullmatch(error):
+        found["error"] = error
+    count = payload.get("word_count")
+    if type(count) is int and 0 <= count <= 1_000_000:
+        found["words"] = count
+    return found
+
+
+def _read_stage_marker(path: Path) -> str | None:
+    if not path.is_file() or path.is_symlink():
+        return None
+    with path.open("rb") as stream:
+        stage = stream.read(64).decode("utf-8").strip()
+    return stage if stage in _WORKER_STAGES else None
+
+
+def _read_worker_diagnostic(timed: Path) -> dict[str, object]:
+    """Read only allowlisted, dialogue-free worker failure fields."""
+    found: dict[str, object] = {}
+    try:
+        found = _read_error_report(timed.with_suffix(".error.json"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        pass
+    if "stage" not in found:
+        try:
+            stage = _read_stage_marker(timed.with_suffix(".stage"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            stage = None
+        if stage is not None:
+            found["stage"] = stage
+    return found
+
+
+def _format_worker_detail(
+    *,
+    start: int,
+    timed: Path | None = None,
+    returncode: int | None = None,
+    extra: str | None = None,
+) -> str:
+    parts = [f"chunk {start}ms"]
+    if timed is not None:
+        found = _read_worker_diagnostic(timed)
+        for key in ("stage", "error", "words"):
+            if key in found:
+                parts.append(f"{key}={found[key]}")
+    if returncode is not None:
+        parts.append(f"exit={returncode}")
+    if extra:
+        parts.append(extra)
+    return f" ({', '.join(parts)})"
+
+
 def _read_words(path: Path, left: int, right: int) -> list[TimedWord]:
+    where = f"{left}..{right}ms"
     try:
         with path.open("rb") as stream:
             data = stream.read(_MAX_WORD_BYTES + 1)
         if len(data) > _MAX_WORD_BYTES:
-            raise ValueError("Oversized timing result")
+            raise FamilyFilterError(
+                f"Invalid local timing results at {where} (exceeded byte limit)"
+            )
         words = _WORDS.validate_json(data)
-    except (OSError, ValidationError, ValueError) as exc:
-        raise FamilyFilterError("Invalid local timing results") from exc
+    except FamilyFilterError:
+        raise
+    except ValidationError as exc:
+        # Report only validator categories; messages and inputs may hold dialogue.
+        kinds = sorted({str(err.get("type", "invalid")) for err in exc.errors()})[:4]
+        raise FamilyFilterError(
+            f"Invalid local timing results at {where} ({', '.join(kinds)})"
+        ) from exc
+    except (OSError, ValueError) as exc:
+        raise FamilyFilterError(
+            f"Invalid local timing results at {where} ({type(exc).__name__})"
+        ) from exc
     result = []
     previous = 0.0
     for word in words:
         if not 0 <= word.start <= word.end <= (right - left) / 1000 + 0.025:
-            raise FamilyFilterError("Local timing fell outside the extracted audio")
+            raise FamilyFilterError(
+                f"Local timing fell outside the extracted audio at {where}"
+            )
         if word.start < previous:
-            raise FamilyFilterError("Local timing words arrived out of order")
+            raise FamilyFilterError(
+                f"Local timing words arrived out of order at {where}"
+            )
         start = min(right, left + math.floor(word.start * 1000))
         end = min(right, left + math.ceil(word.end * 1000))
         result.append(TimedWord(word.text, start, end, word.aligned and start < end))
@@ -248,6 +387,7 @@ class LocalMovieAnalysis:
         checkpoint_root: Path | None = None,
     ) -> list[TimedWord]:
         """Collect the full selected track without initializing a vision client."""
+        attempt = attempt.resolve()
         deadline = time.monotonic() + _MAX_SCAN_SECONDS
         transcript: list[TimedWord] = []
         with self._timing_process(attempt) as timing:
@@ -277,6 +417,7 @@ class LocalMovieAnalysis:
         audio_index: int,
         video_index: int,
     ) -> tuple[Finding, ...]:
+        attempt = attempt.resolve()
         deadline = time.monotonic() + _MAX_SCAN_SECONDS
         findings = []
         with LocalVision() as vision, self._timing_process(attempt) as timing:
@@ -312,6 +453,7 @@ class LocalMovieAnalysis:
         audio_index: int,
         deadline: float,
         checkpoint_root: Path | None = None,
+        align: bool = False,
     ) -> list[TimedWord]:
         self._check_stop(deadline)
         left = max(0, start - OVERLAP_MS)
@@ -323,48 +465,24 @@ class LocalMovieAnalysis:
             if checkpoint.is_symlink():
                 raise FamilyFilterError("Invalid Family audio checkpoint")
             return _read_words(checkpoint, left, right)
-        if timing.poll() is not None:
-            raise FamilyFilterError(
-                "The local timing runtime stopped before accepting audio"
-            )
+        self._require_running(timing, start)
         with TemporaryDirectory(prefix="audio-", dir=attempt) as working:
             wav, timed = Path(working) / "input.wav", Path(working) / "words.json"
-            _extract(
-                self.ffmpeg,
-                source,
-                left,
-                right - left,
-                [
-                    "-map",
-                    f"0:{audio_index}",
-                    "-vn",
-                    "-ac",
-                    "1",
-                    "-ar",
-                    "16000",
-                    "-c:a",
-                    "pcm_s16le",
-                    str(wav),
-                ],
+            self._extract_audio(source, left, right, audio_index, wav)
+            words = self._run_worker_request(
+                timing,
+                start=start,
+                left=left,
+                right=right,
+                payload={
+                    "mode": "transcribe",
+                    "align": align,
+                    "wav": str(wav.resolve()),
+                    "out": str(timed.resolve()),
+                },
+                timed=timed,
+                deadline=deadline,
             )
-            try:
-                timing.stdin.write(
-                    json.dumps({"wav": str(wav), "out": str(timed)}) + "\n"
-                )
-                timing.stdin.flush()
-            except OSError as exc:
-                raise FamilyFilterError(
-                    "The local timing runtime could not accept the audio chunk"
-                ) from exc
-            word_deadline = min(deadline, time.monotonic() + 1200)
-            while not timed.exists():
-                self._check_stop(word_deadline)
-                if timing.poll() is not None:
-                    raise FamilyFilterError(
-                        "The local timing runtime stopped before returning words"
-                    )
-                self.stop.wait(0.25)
-            words = _read_words(timed, left, right)
             if checkpoint is not None:
                 # Publish only a complete and parsed chunk, refusing collisions.
                 with NamedTemporaryFile(
@@ -402,11 +520,12 @@ class LocalMovieAnalysis:
         for window in range(start, min(start + CHUNK_MS, duration), WINDOW_MS):
             self._check_stop(deadline)
             end = min(window + WINDOW_MS, duration)
-            nearby = [
-                word
-                for word in words
+            nearby_indices = [
+                index
+                for index, word in enumerate(words)
                 if word.end_ms >= window - 1000 and word.start_ms < end + 1000
             ]
+            nearby = [words[index] for index in nearby_indices]
             with TemporaryDirectory(prefix="frames-", dir=attempt) as working:
                 count = math.ceil((end - window) / 1000)
                 directory = Path(working)
@@ -436,8 +555,234 @@ class LocalMovieAnalysis:
                 if len(frames) != count:
                     raise FamilyFilterError("A visual window is missing sampled frames")
                 result = vision.classify(frames, [word.text for word in nearby])
-                findings.extend(_window_findings(result, nearby, window, duration))
+            if result.dialogue:
+                # Nyra tightens only the words a dialogue hit actually names.
+                words = self._tighten_hits(
+                    timing,
+                    source,
+                    attempt,
+                    words=words,
+                    nearby_indices=nearby_indices,
+                    hits=result.dialogue,
+                    duration=duration,
+                    audio_index=audio_index,
+                    deadline=deadline,
+                )
+                nearby = [words[index] for index in nearby_indices]
+            findings.extend(_window_findings(result, nearby, window, duration))
         return findings
+
+    def _tighten_hits(
+        self,
+        timing,
+        source: Path,
+        attempt: Path,
+        *,
+        words: list[TimedWord],
+        nearby_indices: list[int],
+        hits,
+        duration: int,
+        audio_index: int,
+        deadline: float,
+    ) -> list[TimedWord]:
+        selected = sorted({
+            nearby_indices[position]
+            for hit in hits
+            for position in range(hit.first, hit.last + 1)
+            if 0 <= position < len(nearby_indices)
+        })
+        if not selected or all(words[index].aligned for index in selected):
+            return words
+        left = max(0, words[selected[0]].start_ms - ALIGN_PADDING_MS)
+        right = min(
+            duration,
+            words[selected[-1]].end_ms + ALIGN_PADDING_MS,
+            left + MAX_ALIGN_CLIP_MS,
+        )
+        return self._align_range(
+            timing,
+            source,
+            attempt,
+            words=words,
+            left=left,
+            right=right,
+            audio_index=audio_index,
+            deadline=deadline,
+        )
+
+    def _align_range(
+        self,
+        timing,
+        source: Path,
+        attempt: Path,
+        *,
+        words: list[TimedWord],
+        left: int,
+        right: int,
+        audio_index: int,
+        deadline: float,
+    ) -> list[TimedWord]:
+        indices = [
+            index
+            for index, word in enumerate(words)
+            if word.end_ms > left and word.start_ms < right
+        ]
+        if not any(_SPEECH.search(words[index].text) for index in indices):
+            return words
+        aligned = self._align_clip(
+            timing,
+            source,
+            attempt,
+            left=left,
+            right=right,
+            clip_words=[words[index] for index in indices],
+            audio_index=audio_index,
+            deadline=deadline,
+        )
+        return apply_aligned_clip(words, indices, aligned)
+
+    def _require_running(self, timing, start: int) -> None:
+        if timing.poll() is not None:
+            detail = _format_worker_detail(start=start, returncode=timing.returncode)
+            raise FamilyFilterError(
+                f"The local timing runtime stopped before accepting audio{detail}"
+            )
+
+    def _extract_audio(
+        self, source: Path, left: int, right: int, audio_index: int, wav: Path
+    ) -> None:
+        _extract(
+            self.ffmpeg,
+            source,
+            left,
+            right - left,
+            [
+                "-map",
+                f"0:{audio_index}",
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+                str(wav),
+            ],
+        )
+
+    def _run_worker_request(
+        self,
+        timing,
+        *,
+        start: int,
+        left: int,
+        right: int,
+        payload: dict[str, object],
+        timed: Path,
+        deadline: float,
+    ) -> list[TimedWord]:
+        try:
+            timing.stdin.write(json.dumps(payload) + "\n")
+            timing.stdin.flush()
+        except OSError as exc:
+            detail = _format_worker_detail(start=start, returncode=timing.poll())
+            raise FamilyFilterError(
+                f"The local timing runtime could not accept the audio chunk{detail}"
+            ) from exc
+        word_deadline = min(deadline, time.monotonic() + 1200)
+        while not timed.exists():
+            if self.stop.is_set():
+                raise FamilyFilterError("Local Family analysis stopped")
+            if time.monotonic() >= word_deadline:
+                extra = (
+                    "limit=1200s" if word_deadline < deadline else "overall scan limit"
+                )
+                detail = _format_worker_detail(start=start, timed=timed, extra=extra)
+                raise FamilyFilterError(f"Local Family analysis timed out{detail}")
+            if timing.poll() is not None:
+                detail = _format_worker_detail(
+                    start=start, timed=timed, returncode=timing.returncode
+                )
+                raise FamilyFilterError(
+                    f"The local timing runtime stopped before returning words{detail}"
+                )
+            self.stop.wait(0.25)
+        return _read_words(timed, left, right)
+
+    def _align_clip(
+        self,
+        timing,
+        source: Path,
+        attempt: Path,
+        *,
+        left: int,
+        right: int,
+        clip_words: list[TimedWord],
+        audio_index: int,
+        deadline: float,
+    ) -> list[TimedWord]:
+        self._check_stop(deadline)
+        self._require_running(timing, left)
+        relative = [
+            {
+                "text": word.text,
+                "start": max(0.0, (word.start_ms - left) / 1000),
+                "end": max(0.0, (word.end_ms - left) / 1000),
+                "aligned": word.aligned,
+            }
+            for word in clip_words
+        ]
+        with TemporaryDirectory(prefix="align-", dir=attempt) as working:
+            wav, timed = Path(working) / "input.wav", Path(working) / "words.json"
+            self._extract_audio(source, left, right, audio_index, wav)
+            return self._run_worker_request(
+                timing,
+                start=left,
+                left=left,
+                right=right,
+                payload={
+                    "mode": "align",
+                    "wav": str(wav.resolve()),
+                    "out": str(timed.resolve()),
+                    "words": relative,
+                },
+                timed=timed,
+                deadline=deadline,
+            )
+
+    def align_spans(
+        self,
+        source: Path,
+        attempt: Path,
+        *,
+        duration: int,
+        audio_index: int,
+        words: list[TimedWord],
+        spans: list[tuple[int, int]],
+        progress: Callable[[int, int], None] | None = None,
+    ) -> list[TimedWord]:
+        """Run Nyra only on short padded clips around the requested spans."""
+        attempt = attempt.resolve()
+        clips = merge_alignment_clips(spans, duration)
+        updated = list(words)
+        if not clips:
+            return updated
+        deadline = time.monotonic() + _MAX_SCAN_SECONDS
+        with self._timing_process(attempt) as timing:
+            for number, (left, right) in enumerate(clips, start=1):
+                updated = self._align_range(
+                    timing,
+                    source,
+                    attempt,
+                    words=updated,
+                    left=left,
+                    right=right,
+                    audio_index=audio_index,
+                    deadline=deadline,
+                )
+                if progress is not None:
+                    progress(number, len(clips))
+        return updated
 
     def _check_stop(self, deadline: float) -> None:
         if self.stop.is_set() or time.monotonic() >= deadline:

@@ -31,7 +31,7 @@ titles continue through the usual pipeline.
    setup**, then save Settings.
 
 The built-in analyzer uses CrisperWhisper for English verbatim transcription,
-Nyra to refine the timings, and local Qwen vision for sampled scene detection
+Nyra to refine the timings of flagged dialogue only, and local Qwen vision for sampled scene detection
 and contextual dialogue classification. It scans overlapping audio in
 two-minute chunks and visual windows throughout the movie, including silent
 stretches. Vision sampling is once per second and can miss brief content.
@@ -73,7 +73,7 @@ family-full` with that report, one media ID, the configured
 `--family-crisper-snapshot` if you reuse a ReScript model folder, or
 `--preferred-audio-stream` if you have reviewed an English dialogue track.
 
-This mode runs CrisperWhisper and Nyra over overlapping chunks of the
+This mode runs CrisperWhisper alone over overlapping chunks of the
 complete track. The report uses original movie offsets and records which
 words have aligned boundaries. Timing is offline. Keep the word timeline
 and its sibling `.chunks` directory out of Git. A retry with the same source,
@@ -88,6 +88,22 @@ These are vocabulary matches, with broader context and visual review still
 pending. The report does not authorize or qualify a complete Family render.
 For the active Transformers pilot and its authorization scope, see the
 [project status](PROJECT_STATUS.md#2026-12-25---transformers-2007-family-pilot-handoff).
+
+### Tighten flagged dialogue with Nyra
+
+After the transcript has been analyzed, run Nyra only on the flagged spans.
+Chunks saved by an earlier run may already contain Nyra timings and stay valid.
+
+```powershell
+uv run mkv-match family-filter refine-timing words.json dialogue-candidates.json original.mkv --words-out words-refined.json --evidence-out dialogue-refined.json --family-timing-python <python.exe> --confirm-read
+```
+
+The command verifies the exact MKV hash, extracts short padded clips around
+each dialogue or profanity finding, and merges neighbors. Nyra then tightens the
+words inside those clips. Unaligned vocabulary matches stay uncertain with a
+wide skip. Aligned ones become tight mutes. Contextual findings keep their
+uncertainty and only get tighter bounds. Scene findings are unchanged. Output
+paths must be new, and only counts are printed.
 
 The analysis contract uses the SHA-256 and millisecond duration of the exact
 original and the FFprobe container index of the dialogue track. An illustrative

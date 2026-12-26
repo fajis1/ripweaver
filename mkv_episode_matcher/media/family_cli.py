@@ -140,6 +140,78 @@ def find_dialogue(
     typer.echo(f"Saved {len(evidence.findings)} dialogue candidates for review.")
 
 
+@app.command("refine-timing")
+def refine_timing(
+    words_file: Path,
+    evidence_file: Path,
+    source: Path,
+    words_out: Annotated[
+        Path, typer.Option("--words-out", help="New private refined word JSON")
+    ],
+    timing_python: Annotated[
+        Path,
+        typer.Option(
+            "--family-timing-python", help="Isolated CrisperWhisper and Nyra Python"
+        ),
+    ],
+    evidence_out: Annotated[
+        Path | None,
+        typer.Option("--evidence-out", help="New evidence JSON with tightened bounds"),
+    ] = None,
+    crisper_snapshot: Annotated[
+        Path | None,
+        typer.Option("--family-crisper-snapshot", help="Optional cached snapshot"),
+    ] = None,
+    ffmpeg_path: Annotated[Path | None, typer.Option("--ffmpeg-path")] = None,
+    ffprobe_path: Annotated[Path | None, typer.Option("--ffprobe-path")] = None,
+    confirm_read: Annotated[
+        bool,
+        typer.Option("--confirm-read", help="Authorize reading the exact MKV"),
+    ] = False,
+) -> None:
+    """Run Nyra only around flagged dialogue to tighten its timing."""
+    try:
+        if not confirm_read:
+            raise FamilyFilterError(
+                "Review the exact inputs and repeat with --confirm-read"
+            )
+        from mkv_episode_matcher.media.family_setup import check_timing_runtime
+        from mkv_episode_matcher.media.family_transcript import (
+            refine_family_dialogue_timing,
+        )
+        from mkv_episode_matcher.media.ffprobe_runner import (
+            FFprobeError,
+            resolve_ffprobe_path,
+        )
+        from mkv_episode_matcher.media.transcript_batch import (
+            TranscriptBatchError,
+            resolve_ffmpeg_path,
+        )
+
+        try:
+            ffmpeg = resolve_ffmpeg_path(ffmpeg_path)
+            ffprobe = resolve_ffprobe_path(ffprobe_path)
+        except (FFprobeError, TranscriptBatchError) as exc:
+            raise FamilyFilterError(type(exc).__name__) from None
+        check_timing_runtime(timing_python, crisper_snapshot)
+        metrics = refine_family_dialogue_timing(
+            words_file=words_file,
+            evidence_file=evidence_file,
+            source=source,
+            words_out=words_out,
+            evidence_out=evidence_out,
+            ffmpeg=ffmpeg,
+            ffprobe=ffprobe,
+            timing_python=timing_python,
+            snapshot=crisper_snapshot,
+            progress=lambda done, total: typer.echo(f"Aligned clip {done} of {total}"),
+        )
+    except (FamilyFilterError, ValidationError, OSError) as exc:
+        _abort(exc)
+        return
+    typer.echo(json.dumps(metrics))
+
+
 @app.command("review")
 def review(revision_file: Path) -> None:
     """List the findings and effective edit intervals on the source timeline."""

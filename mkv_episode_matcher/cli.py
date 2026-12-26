@@ -1624,7 +1624,7 @@ def collect_transcripts(
         Panel(
             (
                 "EXPLICIT READ-ONLY MEDIA ACCESS\n"
-                "Times one complete dialogue track offline with CrisperWhisper and Nyra. "
+                "Times one complete dialogue track offline with CrisperWhisper; Nyra tightens flagged spans later (family-filter refine-timing). "
                 "Temporary WAVs are removed. No images or dialogue are sent to a provider."
             )
             if family_full

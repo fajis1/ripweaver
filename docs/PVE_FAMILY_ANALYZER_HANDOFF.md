@@ -33,7 +33,7 @@ dialogue. It passed with an explicit policy and stable utterance IDs after a
 less specific prompt missed the positive. These checks establish that the
 private service can accept the request and return structured results.
 
-Full-movie timing runs on Windows. The proposed next step, once the owner
+Full-movie timing runs on Windows with CrisperWhisper alone. Nyra later tightens only flagged spans. The proposed next step, once the owner
 approves specifically sending dialogue, is a text-only 8B review. Send bounded
 batches with overlapping context and stable utterance IDs. Request only the
 IDs, supported category and uncertainty. On Windows, validate the returned

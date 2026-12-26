@@ -76,8 +76,10 @@ hold that job for a policy check and display the affected span.
 - Feed CrisperWhisper 2 Small local 16 kHz mono audio in overlapping chunks
   below the worker's sample limit. The current implementation uses two-minute
   chunks with overlap, retains original presentation offsets and reconciles
-  words at chunk boundaries. Nyra refines word bounds and falls back to the
-  recognized time when a refinement conflicts with neighboring words. The
+  words at chunk boundaries. The first pass runs CrisperWhisper only. Nyra
+  later tightens word bounds only in short padded clips around flagged dialogue,
+  and falls back to the recognized time when a refinement conflicts with
+  neighboring words. The
   standalone full-track command saves validated chunks for resume.
 - Match explicit vocabulary locally against the saved timed words. For
   euphemisms and ambiguous exchanges, the proposed text-only pass gives
