@@ -1,0 +1,275 @@
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from fastapi import HTTPException
+from starlette.requests import Request
+
+from mkv_episode_matcher.backend.control_access import require_local_control
+from mkv_episode_matcher.backend.family_review_store import FamilyReviewStore
+from mkv_episode_matcher.backend.routers import family as family_router
+from mkv_episode_matcher.media.family_filter import (
+    FamilyEvidence,
+    Finding,
+    write_record,
+)
+from mkv_episode_matcher.media.family_render import _probe
+from mkv_episode_matcher.media.family_words import WordTimeline
+
+
+def _make_store(tmp_path: Path) -> FamilyReviewStore:
+    return FamilyReviewStore(root=tmp_path / "orchestration")
+
+
+def _write_fixtures(tmp_path: Path, *, with_source: bool = False):
+    words_path = tmp_path / "words.private.json"
+    evidence_path = tmp_path / "evidence.json"
+    meta_path = tmp_path / "meta.safe.json"
+    source_path: Path | None = None
+    if with_source:
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            pytest.skip("FFmpeg required for synthetic preview test")
+        source_path = tmp_path / "sample.mkv"
+        subprocess.run(
+            [
+                ffmpeg,
+                "-v",
+                "error",
+                "-nostdin",
+                "-n",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x90:rate=24:duration=6",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=6:sample_rate=48000",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-c:a",
+                "aac",
+                str(source_path),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+    digest = "a" * 64
+    timeline = WordTimeline.model_validate({
+        "mode": "family-filter-words",
+        "schema_version": 1,
+        "source_sha256": digest,
+        "duration_ms": 6000,
+        "audio_stream_index": 1,
+        "words": [
+            {"text": "alpha", "start": 0.5, "end": 0.9},
+            {"text": "beta", "start": 1.2, "end": 1.6},
+            {"text": "gamma", "start": 2.5, "end": 3.5},
+            {"text": "delta", "start": 4.5, "end": 5.0},
+        ],
+    })
+    evidence = FamilyEvidence(
+        mode="family-filter-evidence",
+        schema_version=1,
+        source_sha256=digest,
+        duration_ms=6000,
+        audio_stream_index=1,
+        completed_categories=("sexual_dialogue", "profanity"),
+        findings=(
+            Finding(
+                finding_id="f-prof",
+                category="profanity",
+                start_ms=1200,
+                end_ms=1600,
+                uncertain=False,
+            ),
+            Finding(
+                finding_id="f-sex",
+                category="sexual_dialogue",
+                start_ms=2500,
+                end_ms=3500,
+                uncertain=True,
+            ),
+        ),
+    )
+    write_record(words_path, timeline, compact=True)
+    write_record(evidence_path, evidence)
+    meta_path.write_text(
+        json.dumps({
+            "surviving_edits": [
+                {"finding_id": "f-prof", "tier": "profanity_strong", "action": "mute"},
+                {"finding_id": "f-sex", "tier": "ambiguous_innuendo", "action": "skip"},
+            ]
+        }),
+        encoding="utf-8",
+    )
+    return words_path, evidence_path, meta_path, source_path
+
+
+def test_family_router_requires_local_control():
+    assert any(
+        dep.dependency is require_local_control
+        for dep in family_router.router.dependencies
+    )
+    request = Request({
+        "type": "http",
+        "method": "GET",
+        "path": "/family/sessions",
+        "headers": [
+            (b"host", b"127.0.0.1:8000"),
+            (b"origin", b"https://evil.example"),
+        ],
+        "client": ("127.0.0.1", 50000),
+    })
+    with pytest.raises(HTTPException) as caught:
+        require_local_control(request)
+    assert caught.value.status_code == 403
+
+
+def test_family_review_lifecycle_and_immutable_revisions(tmp_path):
+    store = _make_store(tmp_path)
+    words_path, evidence_path, meta_path, _ = _write_fixtures(tmp_path)
+
+    summary = family_router.open_session(
+        family_router.OpenSessionRequest(
+            label="Fixture Movie",
+            words_path=str(words_path),
+            evidence_path=str(evidence_path),
+            metadata_path=str(meta_path),
+        ),
+        store,
+    )
+    session_id = summary["session_id"]
+    assert "words_path" not in summary
+    assert "alpha" not in json.dumps(summary)
+    assert summary["include_profanity"] is False
+    assert summary["skip_count"] == 1
+
+    listed = family_router.list_sessions(store)["sessions"]
+    assert len(listed) == 1
+    assert listed[0]["session_id"] == session_id
+
+    detail = family_router.get_session(session_id, store)
+    assert len(detail["words"]) == 4
+    assert detail["session"]["available_tiers"] == [
+        "ambiguous_innuendo",
+        "profanity_strong",
+    ]
+
+    # Enable profanity
+    detail = family_router.revise_session(
+        session_id,
+        family_router.ReviseSessionRequest(op="set_profanity", include_profanity=True),
+        store,
+    )
+    assert detail["session"]["include_profanity"] is True
+    assert detail["session"]["mute_count"] == 1
+
+    # Override sexual dialogue from skip to mute with tightened bounds
+    detail = family_router.revise_session(
+        session_id,
+        family_router.ReviseSessionRequest(
+            op="override",
+            finding_id="f-sex",
+            decision="mute",
+            start_ms=2600,
+            end_ms=3400,
+        ),
+        store,
+    )
+    assert detail["session"]["skip_count"] == 0
+    assert detail["session"]["mute_count"] == 2
+
+    # Add a manual skip
+    detail = family_router.revise_session(
+        session_id,
+        family_router.ReviseSessionRequest(
+            op="add_manual",
+            category="sexual_scene",
+            action="skip",
+            start_ms=4000,
+            end_ms=4500,
+        ),
+        store,
+    )
+    assert detail["session"]["skip_count"] == 1
+
+    # Toggle tier off
+    detail = family_router.revise_session(
+        session_id,
+        family_router.ReviseSessionRequest(
+            op="toggle_tier", tier="profanity_strong", enabled=False
+        ),
+        store,
+    )
+    assert detail["session"]["restored_count"] == 1
+
+    # Restore range lifts manual skip
+    detail = family_router.revise_session(
+        session_id,
+        family_router.ReviseSessionRequest(
+            op="restore_range", start_ms=4000, end_ms=4500
+        ),
+        store,
+    )
+    assert detail["session"]["skip_count"] == 0
+
+    # Earlier immutable revision files still exist and undo works
+    revs = sorted((store.revisions_root / session_id).glob("revision-v*.json"))
+    assert len(revs) == 6
+    undone = family_router.revise_session(
+        session_id, family_router.ReviseSessionRequest(op="undo"), store
+    )
+    assert undone["session"]["revision_version"] == 5
+    assert undone["session"]["skip_count"] == 1
+
+
+def test_family_preview_renders_original_and_edited_clips(tmp_path):
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        pytest.skip("FFprobe required for preview duration verification")
+    store = _make_store(tmp_path)
+    words_path, evidence_path, meta_path, source_path = _write_fixtures(
+        tmp_path, with_source=True
+    )
+    opened = family_router.open_session(
+        family_router.OpenSessionRequest(
+            label="Preview Movie",
+            words_path=str(words_path),
+            evidence_path=str(evidence_path),
+            metadata_path=str(meta_path),
+            source_path=str(source_path),
+        ),
+        store,
+    )
+    session_id = opened["session_id"]
+    family_router.revise_session(
+        session_id,
+        family_router.ReviseSessionRequest(op="set_profanity", include_profanity=True),
+        store,
+    )
+
+    orig = family_router.preview_clip(
+        session_id, store, start_ms=0, end_ms=5500, mode="original"
+    )
+    edited = family_router.preview_clip(
+        session_id, store, start_ms=0, end_ms=5500, mode="edited"
+    )
+    assert orig.media_type == "video/mp4"
+    assert edited.media_type == "video/mp4"
+    cached = sorted(store.preview_cache.glob("*.mp4"))
+    assert len(cached) == 2
+    durations = sorted(
+        float(_probe(Path(ffprobe), path)["format"]["duration"]) for path in cached
+    )
+    # Edited clip removes 1.0s (2.5s..3.5s) from the 5.5s preview window.
+    assert durations[0] == pytest.approx(4.5, abs=0.25)
+    assert durations[1] == pytest.approx(5.5, abs=0.25)

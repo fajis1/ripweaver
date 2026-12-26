@@ -1,0 +1,733 @@
+"""Private session registry, immutable revisions, and FFmpeg clip previews."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
+from uuid import uuid4
+
+from mkv_episode_matcher.core.config_manager import get_config_manager
+from mkv_episode_matcher.media.family_filter import (
+    Category,
+    Edit,
+    FamilyEvidence,
+    FamilyFilterError,
+    FamilyRevision,
+    Finding,
+    Override,
+    Span,
+    effective_edits,
+    finding_edits,
+    load_record,
+    write_record,
+)
+from mkv_episode_matcher.media.family_render import _probe
+from mkv_episode_matcher.media.family_words import WordTimeline
+
+MAX_PREVIEW_MS = 45_000
+_SESSION_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _default_root() -> Path:
+    return get_config_manager().config_path.parent / "orchestration"
+
+
+def _fmt_sec(ms: int) -> str:
+    return f"{ms / 1000:.3f}"
+
+
+def _load_metadata_map(path: Path | None) -> dict[str, dict]:
+    if path is None or not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    rows = payload.get("surviving_edits") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        return {}
+    mapping: dict[str, dict] = {}
+    for row in rows:
+        if isinstance(row, dict) and isinstance(row.get("finding_id"), str):
+            mapping[row["finding_id"]] = {
+                "tier": row.get("tier") if isinstance(row.get("tier"), str) else None,
+                "action": row.get("action")
+                if row.get("action") in ("mute", "skip")
+                else None,
+                "g_first": row.get("g_first")
+                if isinstance(row.get("g_first"), int)
+                else None,
+                "g_last": row.get("g_last")
+                if isinstance(row.get("g_last"), int)
+                else None,
+            }
+    return mapping
+
+
+def _subtract_ranges(
+    start_ms: int, end_ms: int, cuts: list[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    kept: list[tuple[int, int]] = []
+    cursor = start_ms
+    for cut_start, cut_end in sorted(cuts):
+        if cut_end <= cursor:
+            continue
+        if cut_start >= end_ms:
+            break
+        if cut_start > cursor:
+            kept.append((cursor, cut_start))
+        cursor = max(cursor, cut_end)
+    if cursor < end_ms:
+        kept.append((cursor, end_ms))
+    return kept
+
+
+def _preview_ffmpeg_args(
+    source: Path,
+    destination: Path,
+    *,
+    start_ms: int,
+    end_ms: int,
+    audio_index: int,
+    edits: tuple[Edit, ...],
+    mode: Literal["original", "edited"],
+) -> list[str]:
+    duration_ms = end_ms - start_ms
+    common = [
+        "-v",
+        "error",
+        "-nostdin",
+        "-y",
+        "-ss",
+        _fmt_sec(start_ms),
+        "-t",
+        _fmt_sec(duration_ms),
+        "-i",
+        str(source),
+        "-sn",
+        "-dn",
+    ]
+    if mode == "original":
+        return [
+            *common,
+            "-map",
+            "0:V:0",
+            "-map",
+            f"0:{audio_index}",
+            "-vf",
+            "scale='min(960,iw)':-2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "24",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-b:a",
+            "128k",
+            "-movflags",
+            "+faststart",
+            str(destination),
+        ]
+
+    mutes: list[tuple[int, int]] = []
+    skips: list[tuple[int, int]] = []
+    for edit in edits:
+        if edit.end_ms <= start_ms or edit.start_ms >= end_ms:
+            continue
+        rel_s = max(0, edit.start_ms - start_ms)
+        rel_e = min(duration_ms, edit.end_ms - start_ms)
+        if rel_e <= rel_s:
+            continue
+        if edit.action == "skip":
+            skips.append((rel_s, rel_e))
+        else:
+            mutes.append((rel_s, rel_e))
+
+    audio_filters = [
+        f"volume=0:enable='between(t,{s / 1000:.3f},{e / 1000:.3f})'" for s, e in mutes
+    ]
+    kept = _subtract_ranges(0, duration_ms, skips)
+    if not kept:
+        return [
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=640x360:d=0.5:r=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo:d=0.5",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            str(destination),
+        ]
+    if not skips:
+        af = ",".join(audio_filters) if audio_filters else "anull"
+        return [
+            *common,
+            "-map",
+            "0:V:0",
+            "-map",
+            f"0:{audio_index}",
+            "-vf",
+            "scale='min(960,iw)':-2",
+            "-af",
+            af,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "24",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-b:a",
+            "128k",
+            "-movflags",
+            "+faststart",
+            str(destination),
+        ]
+
+    # Mute on the full clip timeline first, then trim/concat kept intervals so
+    # both mutes and skips align with the clip-relative presentation clock.
+    af_base = ",".join(audio_filters) if audio_filters else "anull"
+    graph: list[str] = [
+        "[0:V:0]scale='min(960,iw)':-2[vbase]",
+        f"[0:{audio_index}]{af_base}[abase]",
+    ]
+    v_parts: list[str] = []
+    a_parts: list[str] = []
+    count = len(kept)
+    if count > 1:
+        v_labels = "".join(f"[vs{i}]" for i in range(count))
+        a_labels = "".join(f"[as{i}]" for i in range(count))
+        graph.append(f"[vbase]split={count}{v_labels}")
+        graph.append(f"[abase]asplit={count}{a_labels}")
+    for index, (seg_s, seg_e) in enumerate(kept):
+        vin = f"[vs{index}]" if count > 1 else "[vbase]"
+        ain = f"[as{index}]" if count > 1 else "[abase]"
+        vout = f"[vo{index}]"
+        aout = f"[ao{index}]"
+        graph.append(
+            f"{vin}trim=start={seg_s / 1000:.3f}:end={seg_e / 1000:.3f},"
+            f"setpts=PTS-STARTPTS{vout}"
+        )
+        graph.append(
+            f"{ain}atrim=start={seg_s / 1000:.3f}:end={seg_e / 1000:.3f},"
+            f"asetpts=PTS-STARTPTS{aout}"
+        )
+        v_parts.append(vout)
+        a_parts.append(aout)
+    concat_in = "".join(f"{v}{a}" for v, a in zip(v_parts, a_parts, strict=True))
+    graph.append(f"{concat_in}concat=n={count}:v=1:a=1[vout][aout]")
+    return [
+        *common,
+        "-filter_complex",
+        ";".join(graph),
+        "-map",
+        "[vout]",
+        "-map",
+        "[aout]",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "24",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-ac",
+        "2",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+        str(destination),
+    ]
+
+
+class FamilyReviewStore:
+    def __init__(self, root: Path | None = None) -> None:
+        self.root = root or _default_root()
+        self.registry_path = self.root / "family-review-sessions.json"
+        self.revisions_root = self.root / "family-review-revisions"
+        self.preview_cache = self.root / "family-preview-cache"
+
+    def _load_registry(self) -> dict[str, dict]:
+        if not self.registry_path.is_file():
+            return {}
+        try:
+            data = json.loads(self.registry_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _save_registry(self, registry: dict[str, dict]) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        temp = self.registry_path.with_suffix(".partial.json")
+        temp.write_text(json.dumps(registry, indent=2), encoding="utf-8")
+        temp.replace(self.registry_path)
+
+    def _entry(self, session_id: str) -> dict:
+        if not _SESSION_ID.fullmatch(session_id):
+            raise FamilyFilterError("Invalid Family review session ID")
+        registry = self._load_registry()
+        entry = registry.get(session_id)
+        if not isinstance(entry, dict):
+            raise KeyError(session_id)
+        return entry
+
+    def _revision_path(self, entry: dict, version: int | None = None) -> Path:
+        num = entry["current_version"] if version is None else version
+        return Path(entry["revisions_dir"]) / f"revision-v{num}.json"
+
+    def _load_revision(
+        self, entry: dict, version: int | None = None
+    ) -> tuple[FamilyRevision, str]:
+        return load_record(self._revision_path(entry, version), FamilyRevision)
+
+    def _summary(self, entry: dict) -> dict:
+        revision, digest = self._load_revision(entry)
+        edits = effective_edits(revision)
+        decisions = finding_edits(revision)
+        word_count = 0
+        words_path = Path(entry["words_path"]) if entry.get("words_path") else None
+        if words_path is not None and words_path.is_file():
+            try:
+                timeline, _ = load_record(words_path, WordTimeline)
+                word_count = len(timeline.words)
+            except FamilyFilterError:
+                word_count = 0
+        source_path = Path(entry["source_path"]) if entry.get("source_path") else None
+        return {
+            "session_id": entry["session_id"],
+            "label": entry["label"],
+            "duration_ms": revision.evidence.duration_ms,
+            "word_count": word_count,
+            "finding_count": len(revision.evidence.findings),
+            "uncertain_count": sum(f.uncertain for f in revision.evidence.findings),
+            "effective_edit_count": len(edits),
+            "mute_count": sum(e.action == "mute" for e in edits),
+            "skip_count": sum(e.action == "skip" for e in edits),
+            "restored_count": sum(v is None for v in decisions.values()),
+            "total_removed_ms": sum(
+                e.end_ms - e.start_ms for e in edits if e.action == "skip"
+            ),
+            "total_muted_ms": sum(
+                e.end_ms - e.start_ms for e in edits if e.action == "mute"
+            ),
+            "include_profanity": revision.include_profanity,
+            "incomplete_categories": list(revision.incomplete_categories),
+            "revision_version": entry["current_version"],
+            "max_version": entry.get("max_version", entry["current_version"]),
+            "revision_sha256": digest,
+            "can_undo": entry["current_version"] > 1,
+            "has_source_preview": bool(source_path and source_path.is_file()),
+        }
+
+    def list_sessions(self) -> list[dict]:
+        registry = self._load_registry()
+        results: list[dict] = []
+        for entry in registry.values():
+            try:
+                results.append(self._summary(entry))
+            except (FamilyFilterError, OSError, KeyError):
+                continue
+        results.sort(key=lambda row: row["label"].casefold())
+        return results
+
+    def open_local_session(
+        self,
+        *,
+        label: str,
+        words_path: Path,
+        evidence_path: Path,
+        metadata_path: Path | None = None,
+        source_path: Path | None = None,
+        ffprobe: Path | None = None,
+    ) -> dict:
+        clean_label = label.strip()[:120]
+        if not clean_label:
+            raise FamilyFilterError("Enter a label for the review session")
+        words_resolved = words_path.resolve(strict=True)
+        evidence_resolved = evidence_path.resolve(strict=True)
+        timeline, _ = load_record(words_resolved, WordTimeline)
+        evidence, _ = load_record(evidence_resolved, FamilyEvidence)
+        binding = ("source_sha256", "duration_ms", "audio_stream_index")
+        if any(getattr(timeline, key) != getattr(evidence, key) for key in binding):
+            raise FamilyFilterError(
+                "Word timeline and evidence must match the same source and track"
+            )
+        meta_resolved: Path | None = None
+        if metadata_path is not None:
+            candidate = metadata_path.resolve(strict=True)
+            if not candidate.is_file():
+                raise FamilyFilterError("Metadata file does not exist")
+            meta_resolved = candidate
+        source_resolved: Path | None = None
+        if source_path is not None:
+            candidate = source_path.resolve(strict=True)
+            if (
+                not candidate.is_file()
+                or candidate.suffix.casefold() != ".mkv"
+                or candidate.stat().st_size <= 0
+            ):
+                raise FamilyFilterError("Source preview must be an existing MKV file")
+            if ffprobe is not None:
+                payload = _probe(ffprobe, candidate)
+                duration = round(float(payload["format"]["duration"]) * 1000)
+                if abs(duration - evidence.duration_ms) > 500:
+                    raise FamilyFilterError(
+                        "Source MKV duration differs from the saved evidence"
+                    )
+            source_resolved = candidate
+
+        session_id = f"fam-{uuid4().hex[:12]}"
+        revisions_dir = self.revisions_root / session_id
+        revisions_dir.mkdir(parents=True, exist_ok=False)
+        initial = FamilyRevision(evidence=evidence, include_profanity=False)
+        write_record(revisions_dir / "revision-v1.json", initial)
+        entry = {
+            "session_id": session_id,
+            "label": clean_label,
+            "words_path": str(words_resolved),
+            "evidence_path": str(evidence_resolved),
+            "metadata_path": str(meta_resolved) if meta_resolved else None,
+            "source_path": str(source_resolved) if source_resolved else None,
+            "revisions_dir": str(revisions_dir),
+            "current_version": 1,
+            "max_version": 1,
+            "created_at": _utc_now(),
+        }
+        registry = self._load_registry()
+        registry[session_id] = entry
+        self._save_registry(registry)
+        return self._summary(entry)
+
+    def get_session_detail(self, session_id: str) -> dict:
+        entry = self._entry(session_id)
+        revision, _ = self._load_revision(entry)
+        decisions = finding_edits(revision)
+        override_map = {
+            row.finding_id: row for row in revision.overrides if row.finding_id
+        }
+        metadata = _load_metadata_map(
+            Path(entry["metadata_path"]) if entry.get("metadata_path") else None
+        )
+        words_out: list[dict] = []
+        words_path = Path(entry["words_path"]) if entry.get("words_path") else None
+        if words_path is not None and words_path.is_file():
+            timeline, _ = load_record(words_path, WordTimeline)
+            words_out = [
+                {
+                    "index": index,
+                    "text": word.text,
+                    "start_ms": round(word.start * 1000),
+                    "end_ms": round(word.end * 1000),
+                    "aligned": word.aligned,
+                }
+                for index, word in enumerate(timeline.words)
+            ]
+        findings_out: list[dict] = []
+        available_tiers: set[str] = set()
+        for row in revision.evidence.findings:
+            meta = metadata.get(row.finding_id, {})
+            tier = meta.get("tier")
+            if tier:
+                available_tiers.add(tier)
+            enabled = revision.category_enabled(row.category)
+            resolved = decisions.get(row.finding_id)
+            override = override_map.get(row.finding_id)
+            if not enabled:
+                decision = "disabled"
+                eff_start, eff_end, eff_action = row.start_ms, row.end_ms, None
+            elif resolved is None:
+                decision = "restore"
+                eff_start, eff_end, eff_action = row.start_ms, row.end_ms, None
+            else:
+                decision = resolved.action
+                eff_start, eff_end, eff_action = (
+                    resolved.start_ms,
+                    resolved.end_ms,
+                    resolved.action,
+                )
+            findings_out.append({
+                "finding_id": row.finding_id,
+                "category": row.category,
+                "tier": tier,
+                "recommended_action": meta.get("action")
+                or (
+                    "skip"
+                    if row.uncertain or row.category == "sexual_scene"
+                    else "mute"
+                ),
+                "start_ms": row.start_ms,
+                "end_ms": row.end_ms,
+                "uncertain": row.uncertain,
+                "decision": decision,
+                "effective_start_ms": eff_start,
+                "effective_end_ms": eff_end,
+                "effective_action": eff_action,
+                "overridden": override is not None,
+                "manual": row.finding_id.startswith("manual-"),
+            })
+        summary = self._summary(entry)
+        summary["available_tiers"] = sorted(available_tiers)
+        return {
+            "session": summary,
+            "words": words_out,
+            "findings": findings_out,
+            "effective_edits": [
+                {"start_ms": e.start_ms, "end_ms": e.end_ms, "action": e.action}
+                for e in effective_edits(revision)
+            ],
+        }
+
+    def _commit_revision(self, entry: dict, revision: FamilyRevision) -> dict:
+        next_version = entry["current_version"] + 1
+        revisions_dir = Path(entry["revisions_dir"])
+        target = revisions_dir / f"revision-v{next_version}.json"
+        while target.exists():
+            next_version += 1
+            target = revisions_dir / f"revision-v{next_version}.json"
+        write_record(target, revision)
+        entry["current_version"] = next_version
+        entry["max_version"] = max(entry.get("max_version", next_version), next_version)
+        registry = self._load_registry()
+        registry[entry["session_id"]] = entry
+        self._save_registry(registry)
+        return self.get_session_detail(entry["session_id"])
+
+    def _build_next_revision(
+        self, entry: dict, revision: FamilyRevision, action: dict
+    ) -> FamilyRevision | None:
+        op = action.get("op")
+        if op == "override":
+            span = (
+                Span(start_ms=action["start_ms"], end_ms=action["end_ms"])
+                if action.get("start_ms") is not None
+                or action.get("end_ms") is not None
+                else None
+            )
+            return revision.revise(
+                Override(
+                    decision=action.get("decision"),
+                    finding_id=action.get("finding_id"),
+                    span=span,
+                )
+            )
+        if op == "restore_range":
+            span = Span(start_ms=action["start_ms"], end_ms=action["end_ms"])
+            return revision.revise(
+                Override(decision="restore", finding_id=None, span=span)
+            )
+        if op == "add_manual":
+            return self._add_manual_finding(revision, action)
+        if op == "set_profanity":
+            return self._set_profanity(revision, bool(action["include_profanity"]))
+        if op == "toggle_tier":
+            return self._toggle_tier(
+                entry, revision, str(action["tier"]), bool(action["enabled"])
+            )
+        raise FamilyFilterError("Unsupported Family review operation")
+
+    def _add_manual_finding(
+        self, revision: FamilyRevision, action: dict
+    ) -> FamilyRevision:
+        category: Category = action["category"]
+        edit_action = action["action"]
+        start_ms = int(action["start_ms"])
+        end_ms = int(action["end_ms"])
+        uncertain = bool(action.get("uncertain", False))
+        finding_id = f"manual-{start_ms}-{uuid4().hex[:6]}"
+        new_finding = Finding(
+            finding_id=finding_id,
+            category=category,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            uncertain=uncertain,
+        )
+        evidence = FamilyEvidence(
+            mode=revision.evidence.mode,
+            schema_version=revision.evidence.schema_version,
+            source_sha256=revision.evidence.source_sha256,
+            duration_ms=revision.evidence.duration_ms,
+            audio_stream_index=revision.evidence.audio_stream_index,
+            completed_categories=revision.evidence.completed_categories,
+            findings=(*revision.evidence.findings, new_finding),
+        )
+        include_profanity = revision.include_profanity or category == "profanity"
+        overrides = list(revision.overrides)
+        default_action = "skip" if uncertain or category == "sexual_scene" else "mute"
+        if edit_action != default_action:
+            overrides.append(
+                Override(decision=edit_action, finding_id=finding_id, span=None)
+            )
+        return FamilyRevision(
+            evidence=evidence,
+            include_profanity=include_profanity,
+            overrides=tuple(overrides),
+        )
+
+    def _set_profanity(self, revision: FamilyRevision, include: bool) -> FamilyRevision:
+        enabled_ids = {
+            row.finding_id
+            for row in revision.evidence.findings
+            if row.category != "profanity" or include
+        }
+        kept_overrides = tuple(
+            ov
+            for ov in revision.overrides
+            if ov.finding_id is None or ov.finding_id in enabled_ids
+        )
+        return FamilyRevision(
+            evidence=revision.evidence,
+            include_profanity=include,
+            overrides=kept_overrides,
+        )
+
+    def _toggle_tier(
+        self,
+        entry: dict,
+        revision: FamilyRevision,
+        tier: str,
+        enabled: bool,
+    ) -> FamilyRevision | None:
+        metadata = _load_metadata_map(
+            Path(entry["metadata_path"]) if entry.get("metadata_path") else None
+        )
+        target_ids = {
+            row.finding_id
+            for row in revision.evidence.findings
+            if metadata.get(row.finding_id, {}).get("tier") == tier
+            and revision.category_enabled(row.category)
+        }
+        if not target_ids:
+            return None
+        overrides = list(revision.overrides)
+        for fid in sorted(target_ids):
+            overrides.append(
+                Override(
+                    decision="restore"
+                    if not enabled
+                    else metadata[fid]["action"] or "mute",
+                    finding_id=fid,
+                    span=None,
+                )
+            )
+        return FamilyRevision(
+            evidence=revision.evidence,
+            include_profanity=revision.include_profanity,
+            overrides=tuple(overrides),
+        )
+
+    def revise_session(self, session_id: str, action: dict) -> dict:
+        entry = self._entry(session_id)
+        if action.get("op") == "undo":
+            if entry["current_version"] > 1:
+                entry["current_version"] -= 1
+                registry = self._load_registry()
+                registry[session_id] = entry
+                self._save_registry(registry)
+            return self.get_session_detail(session_id)
+
+        revision, _ = self._load_revision(entry)
+        updated = self._build_next_revision(entry, revision, action)
+        if updated is None:
+            return self.get_session_detail(session_id)
+        return self._commit_revision(entry, updated)
+
+    def render_preview_clip(
+        self,
+        session_id: str,
+        *,
+        start_ms: int,
+        end_ms: int,
+        mode: Literal["original", "edited"],
+        ffmpeg: Path,
+    ) -> Path:
+        entry = self._entry(session_id)
+        source_raw = entry.get("source_path")
+        if not source_raw:
+            raise FamilyFilterError("Attach a source MKV path to enable clip previews")
+        source = Path(source_raw)
+        if not source.is_file():
+            raise FamilyFilterError("The attached source MKV is unavailable")
+        revision, digest = self._load_revision(entry)
+        duration = revision.evidence.duration_ms
+        if not 0 <= start_ms < end_ms <= duration or end_ms - start_ms > MAX_PREVIEW_MS:
+            raise FamilyFilterError("Preview clip must be between 1ms and 45 seconds")
+        cache_key = hashlib.sha256(
+            f"{session_id}:{digest}:{start_ms}:{end_ms}:{mode}".encode()
+        ).hexdigest()[:24]
+        self.preview_cache.mkdir(parents=True, exist_ok=True)
+        cached = self.preview_cache / f"{cache_key}.mp4"
+        if cached.is_file() and cached.stat().st_size > 0:
+            return cached
+        partial = self.preview_cache / f"{cache_key}-{uuid4().hex[:6]}.partial.mp4"
+        command = [
+            str(ffmpeg),
+            *_preview_ffmpeg_args(
+                source,
+                partial,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                audio_index=revision.evidence.audio_stream_index,
+                edits=effective_edits(revision),
+                mode=mode,
+            ),
+        ]
+        try:
+            result = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            partial.unlink(missing_ok=True)
+            raise FamilyFilterError("Could not render clip preview") from exc
+        if result.returncode != 0 or not partial.is_file():
+            partial.unlink(missing_ok=True)
+            raise FamilyFilterError("FFmpeg failed to render the clip preview")
+        partial.replace(cached)
+        return cached

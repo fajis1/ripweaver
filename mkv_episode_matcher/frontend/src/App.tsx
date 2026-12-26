@@ -5,6 +5,7 @@ import FileReviewGrid from './components/FileReviewGrid';
 import SettingsView from './components/SettingsView';
 import OnboardingModal from './components/OnboardingModal';
 import RipPipelineView from './components/RipPipelineView';
+import FamilyEditorView from './components/FamilyEditorView';
 import RecentActivityView from './components/RecentActivityView';
 import LogsView from './components/LogsView';
 import SystemCleanupView from './components/SystemCleanupView';
@@ -325,6 +326,10 @@ function App() {
   const renderContent = () => {
     if (currentView === 'rip-pipeline') {
       return <RipPipelineView onOpenSettings={() => setCurrentView('settings')} />;
+    }
+
+    if (currentView === 'family-editor') {
+      return <FamilyEditorView />;
     }
 
     if (currentView === 'pipeline-queue') {

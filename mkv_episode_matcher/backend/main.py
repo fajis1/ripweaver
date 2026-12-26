@@ -25,6 +25,7 @@ from mkv_episode_matcher.backend.family_scan import FamilyScanWorker
 from mkv_episode_matcher.backend.routers import (
     acquisition,
     catalogue,
+    family,
     match,
     rip,
     scan,
@@ -193,6 +194,7 @@ app.include_router(system.router)
 app.include_router(catalogue.router)
 app.include_router(rip.router)
 app.include_router(acquisition.router)
+app.include_router(family.router)
 
 
 # Fix MIME types on Windows - Validated Middleware Approach
