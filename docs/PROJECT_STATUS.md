@@ -21,7 +21,8 @@ Full-track timing now keeps a private checkpoint for each validated audio
 chunk. A retry can reuse completed chunks when the source, track, and timing
 setup match. The timing worker exits on stdin closure and uses a working
 directory outside the disposable audio directory so Windows can remove the
-temporary files.
+temporary files. Nyra refinements now use the retained neighboring word
+times to prevent rejected alignments from leaving the result out of order.
 
 ## 2026-12-25 - Family vision window compatibility
 

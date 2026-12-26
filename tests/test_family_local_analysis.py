@@ -39,6 +39,24 @@ def test_nyra_refinement_rejects_displaced_words():
     assert not words[1]["aligned"] and words[1]["end"] == 1.0
 
 
+def test_refinement_validates_against_kept_neighbor_times():
+    words = [
+        {"text": "alpha", "start": 0.5, "end": 0.8, "aligned": False},
+        {"text": "beta", "start": 1.0, "end": 1.1, "aligned": False},
+        {"text": "gamma", "start": 1.2, "end": 1.3, "aligned": False},
+    ]
+    _refine(
+        words,
+        [
+            SimpleNamespace(word="beta", start=0.7, end=0.75),
+            SimpleNamespace(word="gamma", start=0.8, end=0.9),
+        ],
+        3.0,
+    )
+    assert [word["start"] for word in words] == [0.5, 1.0, 1.2]
+    assert all(not word["aligned"] for word in words)
+
+
 def test_invalid_timing_does_not_claim_coverage(tmp_path):
     report = tmp_path / "words.json"
     report.write_text(

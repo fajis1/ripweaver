@@ -67,13 +67,11 @@ def _refine(words: list[dict], aligned: list, duration: float) -> None:
             ):
                 proposed[before + offset] = coordinates
     for index, (start, end) in proposed.items():
-        # Accept only when the match stays inside the recognized neighbors' bounds.
-        if index and proposed.get(index - 1, (0, words[index - 1]["end"]))[1] > start:
+        # Use the timestamps actually in the result. A neighboring proposal
+        # may be rejected, leaving a different interval in place.
+        if index and words[index - 1]["end"] > start:
             continue
-        if (
-            index + 1 < len(words)
-            and proposed.get(index + 1, (words[index + 1]["start"], 0))[0] < end
-        ):
+        if index + 1 < len(words) and words[index + 1]["start"] < end:
             continue
         words[index].update(start=start, end=end, aligned=True)
 

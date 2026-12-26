@@ -148,8 +148,10 @@ def _read_words(path: Path, left: int, right: int) -> list[TimedWord]:
     result = []
     previous = 0.0
     for word in words:
-        if not previous <= word.start <= word.end <= (right - left) / 1000 + 0.025:
+        if not 0 <= word.start <= word.end <= (right - left) / 1000 + 0.025:
             raise FamilyFilterError("Local timing fell outside the extracted audio")
+        if word.start < previous:
+            raise FamilyFilterError("Local timing words arrived out of order")
         start = min(right, left + math.floor(word.start * 1000))
         end = min(right, left + math.ceil(word.end * 1000))
         result.append(TimedWord(word.text, start, end, word.aligned and start < end))
