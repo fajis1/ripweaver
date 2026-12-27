@@ -32,6 +32,20 @@ Start with [the CLI workflow](FAMILY_FILTER_CLI.md). Rendering supports:
   library roots, then moves atomically into Jellyfin (Movie or TV Show layout),
   refusing overwrites and leaving the original MKV untouched. A `Custom Staging
   Path` toggle remains available.
+- **Live render progress tracking:** `FamilyEditorView.tsx` displays `0–100%`
+  progress, stage descriptions, and an elapsed timer across both 1-Pass Direct
+  FFmpeg and 2-Pass HandBrakeCLI pipelines.
+- **Optional External GPU / AI Server offloading:** Settings supports pointing
+  episode matching (`whisper-small` / `whisper-large-v3-turbo`), Family Review
+  verbatim transcription (`crisperwhisper-2-small`), and Nyra alignment
+  (`nyra-align-en`) at a trusted loopback/SSH-tunnel or private LAN server with
+  non-waking health checks and automatic local CPU fallback.
+- **Fingerprint-keyed Family Plans:** approved edit decisions are recorded
+  locally in a path-free, transcript-free SQLite ledger and can be shared
+  opt-in with the RipWeaver server
+  ([server contract](RIPWEAVER_FAMILY_PLAN_SERVER_CONTRACT.md)) and applied
+  reversibly to open sessions or directly to a matching ripped MKV without
+  rerunning AI analysis (guarded by a ±2000 ms duration check).
 
 Unattended post-rip 2-pass visual/Bonsai orchestration and optional AngelFin or
 EDL playback trials remain future steps.

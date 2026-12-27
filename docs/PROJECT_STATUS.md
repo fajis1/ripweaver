@@ -1,5 +1,43 @@
 # Project Status
 
+## 2026-12-27 - Render progress tracking, external GPU AI offloading, and server Family Plans
+
+- **Live Family MKV render percentage tracker:** Added streaming SHA-256
+  progress, FFmpeg `-progress pipe:1`, and HandBrakeCLI JSON progress callbacks
+  (`family_render.py`, `handbrake.py`, `family_review_store.py`), plus a
+  persistent progress bar, live elapsed timer, and `Dismiss` control in
+  `FamilyEditorView.tsx`. The Transformers (2007) Family 1080p render finished
+  (`3.66 GB`), moved atomically into Jellyfin, and kept the original staged
+  MKV untouched.
+- **Optional External GPU / AI Server offloading with local fallback:** Added a
+  pure-stdlib client (`external_ai.py`), `RemoteASRProvider` (`asr.py`,
+  `engine.py`), remote CrisperWhisper and Nyra alignment hooks
+  (`family_local_analysis.py`, `family_review_store.py`, `routers/family.py`),
+  and a Settings UI panel with non-waking `Test Connection`
+  (`/system/external-ai/check`). Live-verified over private VPN/LAN against
+  CT 101 (`:11438` ASR & forced alignment, `:11435` guarded Ollama, `:11437`
+  guarded Bonsai 2.5 27B) using synthetic speech audio plus closed-port
+  automatic local fallback verification.
+- **Fingerprint-keyed Family Plan tracking, opt-in server sharing & apply:**
+  Added `family_plan_catalogue.py` (strict path-free, transcript-free Pydantic
+  schemas, staging disc-binding extraction, ±2000 ms duration guard, durable
+  `FamilyPlanStore` SQLite outbox), backwards-compatible
+  `RipWeaverCatalogueClient` and `CatalogueContributionWorker` support,
+  `/family/plans/*` routes (`local`, `record-plan`, `server`, `apply-plan`,
+  `apply-to-source`), Settings opt-in toggle, Family Review `Server Plans…`
+  panel, and server contract documentation
+  (`docs/RIPWEAVER_FAMILY_PLAN_SERVER_CONTRACT.md`).
+- **Matching server implementation (`ripweaver-catalogue`, branch
+  `codex/family-plans`):** Added Alembic migration `0005`
+  (`family_plan_quarantine` with `pending`/`rejected` check constraint and
+  `family_plans`), strict bounded JSON ingest
+  (`POST /v1/family-plans/submissions`), authenticated lookup
+  (`GET /v1/family-plans/by-fingerprint/{disc_fingerprint}`),
+  backwards-compatible `GET /v1/schema` capability flags, admin quarantine
+  routes, and the server-side operator moderation CLI (`family_plan_cli.py`).
+  Verified with 35 passing pytest tests, clean Ruff check/format, offline
+  PostgreSQL SQL, and online SQLite migration round-trip (`0004` ↔ `0005`).
+
 ## 2026-12-26 - Family Review UI, two-stage analysis, and HandBrake/Jellyfin export
 
 - **Timing reliability and two-stage alignment:** Fixed the chunk-68
@@ -52,8 +90,9 @@
     a `Custom Staging Path` toggle.
 - **Verification:** Ruff lint and format checks pass across changed Python
   modules; 16 focused Family review/filter tests pass; frontend ESLint and
-  production build pass. Live Transformers render validation is in progress by
-  the owner. Latest WIP safety checkpoints are on `origin/wip/main`.
+  production build pass. Live Transformers (2007) Family 1080p render completed
+  and moved into Jellyfin (see `2026-12-27` above). Latest WIP safety
+  checkpoints are on `origin/wip/main`.
 
 ## 2026-12-25 - Transformers (2007) Family pilot handoff
 
