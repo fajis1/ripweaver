@@ -175,6 +175,58 @@ def register_scan_handoff(
     jobs.register_family_scan_inputs(job_id, tuple(inputs))
 
 
+def _resolve_organized_source(
+    pipeline: PipelineQueueStore,
+    item: QueuedPipelineItem,
+    fingerprint: str,
+    staging_root: Path,
+    deletion_staging_root: Path | None = None,
+) -> Path:
+    rip = _read_artifact(pipeline.rip_artifact(item.media_id), "rip")
+    if (
+        rip.get("mode") != "verified-rip-contract"
+        or rip.get("disc_fingerprint") != fingerprint
+        or rip.get("media_id") != item.media_id
+    ):
+        raise FamilyFilterError("The verified main feature binding changed")
+    # Check 1: untouched original MKV still sitting in rip staging root.
+    rip_raw = rip.get("source_path")
+    rip_size = rip.get("source_size_bytes")
+    if isinstance(rip_raw, str) and isinstance(rip_size, int):
+        try:
+            candidate = Path(rip_raw).resolve(strict=True)
+            if (
+                candidate.is_relative_to(staging_root.resolve(strict=True))
+                and candidate.suffix.lower() == ".mkv"
+                and candidate.is_file()
+                and candidate.stat().st_size == rip_size
+            ):
+                return candidate
+        except OSError:
+            pass
+    # Check 2: untouched original MKV archived into deletion staging root.
+    organized = _read_artifact(item.artifact, item.artifact.stage)
+    if organized.get("mode") != "organized-media-contract":
+        raise FamilyFilterError("The retained original movie is unavailable")
+    archived_raw = organized.get("archived_source_path")
+    archived_size = organized.get("archived_source_size_bytes")
+    if (
+        deletion_staging_root is None
+        or not isinstance(archived_raw, str)
+        or not isinstance(archived_size, int)
+    ):
+        raise FamilyFilterError("The retained original movie is unavailable")
+    source = Path(archived_raw).resolve(strict=True)
+    if (
+        not source.is_relative_to(deletion_staging_root.resolve(strict=True))
+        or source.suffix.lower() != ".mkv"
+        or not source.is_file()
+        or source.stat().st_size != archived_size
+    ):
+        raise FamilyFilterError("The retained original MKV is unavailable or changed")
+    return source
+
+
 def _verified_source(
     pipeline: PipelineQueueStore,
     item: QueuedPipelineItem,
@@ -183,28 +235,15 @@ def _verified_source(
     *,
     deletion_staging_root: Path | None = None,
 ) -> Path:
-    rip = _read_artifact(pipeline.rip_artifact(item.media_id), "rip")
     if item.stage == "organize" and item.state == "completed":
-        organized = _read_artifact(item.artifact, "organize")
-        archived_raw = organized.get("archived_source_path")
-        archived_size = organized.get("archived_source_size_bytes")
-        if (
-            deletion_staging_root is None
-            or not isinstance(archived_raw, str)
-            or not isinstance(archived_size, int)
-        ):
-            raise FamilyFilterError("The retained original movie is unavailable")
-        source = Path(archived_raw).resolve(strict=True)
-        if (
-            not source.is_relative_to(deletion_staging_root.resolve(strict=True))
-            or source.suffix.lower() != ".mkv"
-            or not source.is_file()
-            or source.stat().st_size != archived_size
-        ):
-            raise FamilyFilterError(
-                "The retained original MKV is unavailable or changed"
-            )
-        return source
+        return _resolve_organized_source(
+            pipeline,
+            item,
+            fingerprint,
+            staging_root,
+            deletion_staging_root,
+        )
+    rip = _read_artifact(pipeline.rip_artifact(item.media_id), "rip")
     identified = _read_artifact(item.artifact, "identify")
     if (
         rip.get("mode") != "verified-rip-contract"
@@ -495,17 +534,21 @@ class FamilyScanWorker:
         except PipelineQueueError:
             self.jobs.settle_family_scan(job_id, media_id, "skipped")
             return False
+        if item.state == "discarded":
+            self.jobs.settle_family_scan(job_id, media_id, "skipped")
+            return False
         is_retained_archive = False
         if item.stage == "organize" and item.state == "completed":
             try:
-                organized = _read_artifact(item.artifact, "organize")
-                archived_raw = organized.get("archived_source_path")
-                is_retained_archive = isinstance(archived_raw, str) and bool(
-                    archived_raw.strip()
+                _resolve_organized_source(
+                    self.pipeline,
+                    item,
+                    fingerprint,
+                    config.rip_output_root,
+                    getattr(config, "deletion_staging_root", None),
                 )
+                is_retained_archive = True
             except (OSError, FamilyFilterError, PipelineQueueError, ValueError):
-                is_retained_archive = False
-            if not is_retained_archive:
                 self.jobs.settle_family_scan(job_id, media_id, "skipped")
                 return False
         elif item.stage != "transcode" or item.state not in {

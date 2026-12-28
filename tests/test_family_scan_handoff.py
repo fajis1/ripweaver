@@ -336,3 +336,107 @@ def test_failed_family_scan_stays_held_until_explicit_skip_or_release(tmp_path):
     store.settle_family_scan(job.job_id, "movie-failed", "failed")
     assert store.release_waiting_family_scans() == ["movie-failed"]
     assert "movie-failed" not in store.pending_family_media_ids(default=True)
+
+
+@pytest.mark.parametrize("location", ["staging", "archive", "discarded"])
+def test_organized_and_discarded_family_scan_handoff(tmp_path, monkeypatch, location):
+    preview, _, staging = _preview(tmp_path)
+    archive_root = tmp_path / "delete-queue"
+    archive_root.mkdir()
+    store = OrchestrationStore(tmp_path / "jobs.sqlite3")
+    job = store.create_job(preview, idempotency_key=f"org-job-{location}")
+    fingerprint = re.search(
+        r"/([0-9a-f]{16})/", job.preview["jobs"][0]["staging_destination"]
+    )[1]
+    media_id = f"movie-{location}"
+    rip_source = staging / f"{media_id}.mkv"
+    archive_source = archive_root / f"{media_id}.mkv"
+    if location == "staging":
+        rip_source.write_bytes(b"staging original mkv")
+        rip_size = rip_source.stat().st_size
+        org_payload = {
+            "mode": "organized-media-contract",
+            "media_id": media_id,
+            "archived_source_path": None,
+            "archived_source_size_bytes": None,
+        }
+    elif location == "archive":
+        archive_source.write_bytes(b"archived original mkv")
+        rip_size = 123
+        org_payload = {
+            "mode": "organized-media-contract",
+            "media_id": media_id,
+            "archived_source_path": str(archive_source),
+            "archived_source_size_bytes": archive_source.stat().st_size,
+        }
+    else:
+        rip_source.write_bytes(b"discarded short clip")
+        rip_size = rip_source.stat().st_size
+        org_payload = {"mode": "verified-rip-contract", "media_id": media_id}
+
+    rip_path = tmp_path / f"{media_id}.rip.json"
+    rip_path.write_text(
+        json.dumps({
+            "mode": "verified-rip-contract",
+            "media_id": media_id,
+            "source_path": str(rip_source),
+            "source_size_bytes": rip_size,
+            "disc_fingerprint": fingerprint,
+        }),
+        encoding="utf-8",
+    )
+    art_path = tmp_path / f"{media_id}.art.json"
+    art_path.write_text(json.dumps(org_payload), encoding="utf-8")
+
+    # Note: real completed organize items carry artifact.stage == "transcode".
+    item = SimpleNamespace(
+        media_id=media_id,
+        stage="identify" if location == "discarded" else "organize",
+        state="discarded" if location == "discarded" else "completed",
+        artifact=build_artifact(
+            "rip" if location == "discarded" else "transcode", art_path
+        ),
+    )
+    pipeline = SimpleNamespace(
+        get=lambda _: item,
+        rip_artifact=lambda _: build_artifact("rip", rip_path),
+        is_paused=lambda: False,
+    )
+    store.authorize(
+        job.job_id,
+        expected_plan_sha256=job.plan_sha256,
+        idempotency_key=f"org-auth-{location}",
+    )
+    store.queue(job.job_id, idempotency_key=f"org-queue-{location}")
+    store.claim_for_dispatch(job.job_id, idempotency_key=f"org-run-{location}")
+    store.register_family_scan_inputs(job.job_id, ((fingerprint, media_id),))
+    store.complete(
+        job.job_id, idempotency_key=f"org-done-{location}", completed_count=1
+    )
+    monkeypatch.setattr(
+        "mkv_episode_matcher.backend.family_scan.resolve_ffprobe_path",
+        lambda path: path,
+    )
+    calls = []
+    worker = FamilyScanWorker(
+        store, pipeline, analyzer=lambda *args: calls.append(args)
+    )
+    config = SimpleNamespace(
+        automatic_processing_enabled=True,
+        automatic_family_scan=True,
+        family_analyzer_path=tmp_path / "analyzer.exe",
+        rip_output_root=staging,
+        deletion_staging_root=archive_root,
+        ffprobe_path=tmp_path / "ffprobe.exe",
+        cache_dir=tmp_path / "cache",
+    )
+    expected_scan = location in {"staging", "archive"}
+    assert worker.process_one(config) is expected_scan
+    if location == "discarded":
+        assert store.family_scan_status(job.job_id)[1] == {fingerprint: "skipped"}
+        assert not calls
+    else:
+        assert len(calls) == 1
+        expected_path = rip_source if location == "staging" else archive_source
+        assert calls[0][1] == expected_path
+        assert store.family_scan_status(job.job_id)[1] == {fingerprint: "ready"}
