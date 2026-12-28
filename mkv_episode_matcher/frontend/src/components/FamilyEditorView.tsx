@@ -46,10 +46,16 @@ interface FamilyQueueItem {
   started_at: string | null;
   updated_at: string | null;
   error: string | null;
+  scan_mode?: 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
+  scan_mode_source?: 'default' | 'disc' | 'video';
+  video_scan_mode?: 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only' | null;
+  disc_scan_mode?: 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only' | null;
+  disc_item_count?: number;
 }
 
 interface FamilyQueueWorkerStatus {
   automatic_family_scan: boolean;
+  default_scan_mode?: 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
   automatic_processing_enabled: boolean;
   queue_paused: boolean;
   blocker: string | null;
@@ -243,6 +249,7 @@ function FamilyEditorView() {
   const [showQueue, setShowQueue] = useState(false);
   const [queueHiddenByUser, setQueueHiddenByUser] = useState(false);
   const [queueBusyKey, setQueueBusyKey] = useState<string | null>(null);
+  const [queueScopeByItem, setQueueScopeByItem] = useState<Record<string, 'video' | 'disc'>>({});
   const [showMerge, setShowMerge] = useState(false);
   const [mergePath, setMergePath] = useState('');
   const [showRender, setShowRender] = useState(false);
@@ -356,6 +363,49 @@ function FamilyEditorView() {
       await loadQueue();
     } catch (err) {
       setError(err instanceof Error ? err.message : `Could not ${action} Family scan.`);
+    } finally {
+      setQueueBusyKey(null);
+    }
+  };
+
+  const handleQueueScanModeChange = async (
+    item: FamilyQueueItem,
+    nextMode: '' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only',
+    scope: 'video' | 'disc',
+  ) => {
+    const key = `${item.job_id}:${item.media_id}`;
+    setQueueBusyKey(key);
+    setError(null);
+    setStatusNote(null);
+    try {
+      const res = await fetch(
+        `/family/queue/${encodeURIComponent(item.job_id)}/${encodeURIComponent(item.media_id)}/scan-mode`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            scan_mode: nextMode || null,
+            scope,
+          }),
+        },
+      );
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(
+          typeof payload.detail === 'string'
+            ? payload.detail
+            : 'Could not update scan mode.',
+        );
+      }
+      const modeLabel = nextMode ? nextMode.replace('_', ' ') : 'default';
+      setStatusNote(
+        scope === 'disc'
+          ? `Updated entire disc scan mode to ${modeLabel}.`
+          : `Updated scan mode for ${item.display_title} to ${modeLabel}.`,
+      );
+      await loadQueue();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not update scan mode.');
     } finally {
       setQueueBusyKey(null);
     }
@@ -1039,6 +1089,70 @@ function FamilyEditorView() {
                       )}
                     </div>
                   </div>
+                  {(item.state === 'waiting' || item.state === 'scanning' || item.state === 'failed') && (() => {
+                    const selectedScope = queueScopeByItem[itemKey] ?? 'video';
+                    const effectiveSource = item.scan_mode_source ?? 'default';
+                    const sourceBadge =
+                      effectiveSource === 'video'
+                        ? 'This video'
+                        : effectiveSource === 'disc'
+                          ? 'Disc'
+                          : 'Default';
+                    const selectedValue =
+                      selectedScope === 'disc'
+                        ? (item.disc_scan_mode ?? '')
+                        : (item.video_scan_mode ?? '');
+                    const discCount = item.disc_item_count ?? 1;
+                    return (
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        <span className="text-[11px] text-[var(--text-muted)]">Scan mode:</span>
+                        <select
+                          disabled={isBusyItem}
+                          value={selectedValue}
+                          onChange={(event) => {
+                            const val = event.target.value as '' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
+                            void handleQueueScanModeChange(item, val, selectedScope);
+                          }}
+                          className="rounded bg-[var(--bg-primary)] border border-[var(--border-color)] px-2 py-0.5 text-[11px] text-white"
+                        >
+                          <option value="">
+                            {selectedScope === 'disc'
+                              ? `Use default (${queueWorker?.default_scan_mode ?? 'balanced'})`
+                              : `Inherit (${item.disc_scan_mode ?? queueWorker?.default_scan_mode ?? 'balanced'})`}
+                          </option>
+                          <option value="split_dialogue_vision">Split Dialogue + Vision (P100 8B best)</option>
+                          <option value="balanced">Balanced (1 frame / 2s + dedup)</option>
+                          <option value="fast_vision">Fast Vision (1 frame / 3s + dedup)</option>
+                          <option value="thorough">Thorough (1 frame / 1s)</option>
+                          <option value="audio_only">Audio &amp; Dialogue Only</option>
+                        </select>
+                        <div className="inline-flex rounded border border-[var(--border-color)] overflow-hidden text-[10px]">
+                          <button
+                            type="button"
+                            className={`px-2 py-0.5 ${selectedScope === 'video' ? 'bg-cyan-500/30 text-cyan-100 font-semibold' : 'text-[var(--text-muted)] hover:text-white'}`}
+                            onClick={() => setQueueScopeByItem((prev) => ({ ...prev, [itemKey]: 'video' }))}
+                          >
+                            This video
+                          </button>
+                          <button
+                            type="button"
+                            className={`px-2 py-0.5 border-l border-[var(--border-color)] ${selectedScope === 'disc' ? 'bg-cyan-500/30 text-cyan-100 font-semibold' : 'text-[var(--text-muted)] hover:text-white'}`}
+                            onClick={() => setQueueScopeByItem((prev) => ({ ...prev, [itemKey]: 'disc' }))}
+                          >
+                            Entire disc{discCount > 1 ? ` (${discCount})` : ''}
+                          </button>
+                        </div>
+                        <span className="px-1.5 py-0.5 rounded bg-slate-700/70 text-slate-200 text-[10px]">
+                          {sourceBadge}: {item.scan_mode ?? queueWorker?.default_scan_mode ?? 'balanced'}
+                        </span>
+                        {item.state === 'scanning' && (
+                          <span className="text-[10px] text-amber-200/80">
+                            Applies if retried/restarted; finished vision chunks stay cached.
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })()}
                   {(item.state === 'scanning' || (item.state === 'failed' && item.error)) && (
                     <div className="flex flex-col gap-1">
                       <span className={item.state === 'failed' ? 'text-red-200' : 'text-sky-200'}>

@@ -521,6 +521,7 @@ def run_builtin_analyzer(
     progress_callback: Callable[[str, float], None] | None = None,
     hash_cache_path: Path | None = None,
     active_hash_event: threading.Event | None = None,
+    scan_mode: str | None = None,
 ) -> ScanInput:
     from shutil import which
 
@@ -557,6 +558,19 @@ def run_builtin_analyzer(
         raise FamilyFilterError("Missing source timeline metadata") from exc
     external_enabled = bool(getattr(config, "external_ai_enabled", False))
     timing_python, snapshot = _resolve_fallback_timing_runtime(config)
+    effective_mode = (
+        str(scan_mode or getattr(config, "family_scan_mode", "balanced") or "balanced")
+        .strip()
+        .lower()
+    )
+    remote_ollama = (
+        getattr(config, "external_ollama_url", None) if external_enabled else None
+    )
+    vision_model = (
+        getattr(config, "external_ollama_vision_model", None) or "qwen3-vl:8b-instruct"
+        if remote_ollama
+        else getattr(config, "family_vision_model", None) or "qwen3-vl:4b-instruct"
+    )
     worker = LocalMovieAnalysis(
         ffmpeg=Path(ffmpeg).resolve(),
         timing_python=timing_python,
@@ -572,9 +586,9 @@ def run_builtin_analyzer(
         ),
         remote_align_enabled=bool(getattr(config, "external_asr_align_enabled", True)),
         fallback_local=bool(getattr(config, "external_ai_fallback_local", True)),
-        remote_ollama_url=(
-            getattr(config, "external_ollama_url", None) if external_enabled else None
-        ),
+        remote_ollama_url=remote_ollama,
+        vision_model=str(vision_model),
+        scan_mode=effective_mode,  # type: ignore[arg-type]
     )
     checkpoint_root = (
         output_root / f"checkpoints-{scan.source_sha256[:16]}-{scan.audio_index}"
@@ -597,6 +611,11 @@ def run_builtin_analyzer(
         _build_word_timeline(scan, collected_words),
         compact=True,
     )
+    completed_categories = (
+        ("sexual_dialogue",)
+        if effective_mode == "audio_only"
+        else ("sexual_dialogue", "sexual_scene")
+    )
     write_record(
         scan.evidence_path,
         FamilyEvidence(
@@ -605,7 +624,7 @@ def run_builtin_analyzer(
             source_sha256=scan.source_sha256,
             duration_ms=scan.duration_ms,
             audio_stream_index=scan.audio_index,
-            completed_categories=("sexual_dialogue", "sexual_scene"),
+            completed_categories=completed_categories,
             findings=findings,
         ),
     )
@@ -832,6 +851,11 @@ class FamilyScanWorker:
         hash_cache_path = (
             config.cache_dir.parent / "orchestration" / "family-hash-cache.json"
         )
+        effective_mode, _ = self.jobs.resolve_family_scan_mode(
+            job_id,
+            item.media_id,
+            default_mode=str(getattr(config, "family_scan_mode", "balanced")),
+        )
         scan = run_builtin_analyzer(
             config,
             source,
@@ -841,6 +865,7 @@ class FamilyScanWorker:
             progress_callback=_on_progress,
             hash_cache_path=hash_cache_path,
             active_hash_event=self._active_hashing,
+            scan_mode=effective_mode,
         )
         self._register_review_session(item, fingerprint, source, scan, ffprobe)
 
@@ -917,8 +942,15 @@ class FamilyScanWorker:
                 if identity != self.timing_setup:
                     check_timing_runtime(*identity)
                     self.timing_setup = identity
-            step = "External/local vision server (Ollama) is unavailable"
-            with LocalVision(base_url=remote_ollama) as vision:
+            vision_model = (
+                getattr(config, "external_ollama_vision_model", None)
+                or "qwen3-vl:8b-instruct"
+                if remote_ollama
+                else getattr(config, "family_vision_model", None)
+                or "qwen3-vl:4b-instruct"
+            )
+            step = f"External/local vision model ({vision_model}) is unavailable"
+            with LocalVision(base_url=remote_ollama, model=str(vision_model)) as vision:
                 vision.check()
         except FamilyFilterError as exc:
             _set_worker_blocker(str(exc) or step)

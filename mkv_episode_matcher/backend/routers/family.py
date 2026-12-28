@@ -124,22 +124,48 @@ def _queue_display_title(pipeline, media_id: str) -> str:
     return cleaned[:120] or media_id[:120]
 
 
+class UpdateQueueScanModeRequest(BaseModel):
+    scan_mode: (
+        Literal[
+            "split_dialogue_vision",
+            "balanced",
+            "fast_vision",
+            "thorough",
+            "audio_only",
+        ]
+        | None
+    ) = None
+    scope: Literal["video", "disc"] = "video"
+
+
 @router.get("/queue")
 def list_family_queue(store: StoreDep) -> dict[str, object]:
     cfg = get_config_manager().load()
     jobs = get_orchestration_store()
     pipeline = get_pipeline_queue_store()
-    rows = jobs.list_family_scan_queue(default=bool(cfg.automatic_family_scan))
-    items: list[dict[str, object]] = []
+    default_mode = str(getattr(cfg, "family_scan_mode", "balanced"))
+    rows = jobs.list_family_scan_queue(
+        default=bool(cfg.automatic_family_scan),
+        default_mode=default_mode,
+    )
+    visible_rows: list[dict[str, object]] = []
+    disc_counts: dict[tuple[str, str], int] = {}
     for row in rows:
-        job_id = str(row["job_id"])
         media_id = str(row["media_id"])
-        fingerprint = str(row["fingerprint"])
         try:
             if pipeline.get(media_id).state == "discarded":
                 continue
         except Exception:
             pass
+        visible_rows.append(row)
+        key = (str(row["job_id"]), str(row["fingerprint"]))
+        disc_counts[key] = disc_counts.get(key, 0) + 1
+
+    items: list[dict[str, object]] = []
+    for row in visible_rows:
+        job_id = str(row["job_id"])
+        media_id = str(row["media_id"])
+        fingerprint = str(row["fingerprint"])
         title_match = re.search(r"-title-(\d+)$", media_id)
         title_index = int(title_match.group(1)) if title_match else None
         progress = get_family_scan_progress(job_id, media_id)
@@ -149,6 +175,7 @@ def list_family_queue(store: StoreDep) -> dict[str, object]:
         )
         items.append({
             **row,
+            "disc_item_count": disc_counts.get((job_id, fingerprint), 1),
             "display_title": _queue_display_title(pipeline, media_id),
             "title_index": title_index,
             "session_id": session_id,
@@ -162,10 +189,56 @@ def list_family_queue(store: StoreDep) -> dict[str, object]:
         "items": items,
         "worker": {
             "automatic_family_scan": bool(cfg.automatic_family_scan),
+            "default_scan_mode": default_mode,
             "automatic_processing_enabled": bool(cfg.automatic_processing_enabled),
             "queue_paused": bool(pipeline.is_paused()),
             "blocker": get_family_scan_worker_blocker(),
         },
+    }
+
+
+@router.put("/queue/{job_id}/{media_id}/scan-mode")
+def update_family_queue_scan_mode(
+    job_id: str,
+    media_id: str,
+    body: UpdateQueueScanModeRequest,
+) -> dict[str, object]:
+    cfg = get_config_manager().load()
+    jobs = get_orchestration_store()
+    default_mode = str(getattr(cfg, "family_scan_mode", "balanced"))
+    rows = jobs.list_family_scan_queue(
+        default=bool(cfg.automatic_family_scan),
+        default_mode=default_mode,
+    )
+    match = next(
+        (
+            row
+            for row in rows
+            if str(row["job_id"]) == job_id and str(row["media_id"]) == media_id
+        ),
+        None,
+    )
+    if match is None:
+        raise HTTPException(status_code=404, detail="Family queue item not found")
+    if body.scope == "disc":
+        ok = jobs.set_family_scan_mode_for_disc(
+            job_id,
+            str(match["fingerprint"]),
+            body.scan_mode,
+            clear_video_overrides=True,
+        )
+    else:
+        ok = jobs.set_family_scan_mode_for_video(job_id, media_id, body.scan_mode)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Family queue item not found")
+    effective, source = jobs.resolve_family_scan_mode(
+        job_id, media_id, default_mode=default_mode
+    )
+    return {
+        "updated": True,
+        "scope": body.scope,
+        "scan_mode": effective,
+        "scan_mode_source": source,
     }
 
 

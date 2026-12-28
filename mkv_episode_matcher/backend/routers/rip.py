@@ -759,6 +759,7 @@ class OrchestrationJobResponse(BaseModel):
     pipeline_handoff_pending_title_count: int = 0
     family_scan_preferences: dict[str, bool] = Field(default_factory=dict)
     family_scan_states: dict[str, str] = Field(default_factory=dict)
+    family_scan_modes: dict[str, str | None] = Field(default_factory=dict)
 
 
 class OrchestrationEventResponse(BaseModel):
@@ -774,6 +775,7 @@ class OrchestrationJobListResponse(BaseModel):
     automatic_processing_enabled: bool
     automatic_eject_after_rip: bool
     automatic_family_scan: bool = False
+    default_family_scan_mode: str = "balanced"
     family_analyzer_configured: bool = False
     waiting_family_scan_count: int = 0
     watcher_attached: bool
@@ -835,6 +837,16 @@ class PrepareDrivePipelineRequest(BaseModel):
     drive_index: int = Field(ge=0, le=99)
     content_hint: str | None = Field(default=None, pattern="^(tv|movie|extras|mixed)$")
     handbrake_profile_id: str | None = Field(default=None, max_length=80)
+    family_scan_mode: (
+        Literal[
+            "split_dialogue_vision",
+            "balanced",
+            "fast_vision",
+            "thorough",
+            "audio_only",
+        ]
+        | None
+    ) = None
     library_policy: str = Field(
         default="review-conflicts", pattern="^(review-conflicts|missing-only)$"
     )
@@ -864,6 +876,16 @@ class ForgetDiscMediaPreviewRequest(BaseModel):
 class PipelineSettingsRequest(BaseModel):
     content_hint: str | None = Field(default=None, pattern="^(tv|movie|extras|mixed)$")
     handbrake_profile_id: str | None = Field(default=None, max_length=80)
+    family_scan_mode: (
+        Literal[
+            "split_dialogue_vision",
+            "balanced",
+            "fast_vision",
+            "thorough",
+            "audio_only",
+        ]
+        | None
+    ) = None
 
 
 class HandBrakeProfileInput(BaseModel):
@@ -2520,6 +2542,13 @@ def prepare_drive_pipeline(  # noqa: C901
                 if _preview_disc_fingerprint(preview) != disc_fingerprint:
                     raise RipError("Rebound disc identity changed unexpectedly")
                 job = public_store.create_job(preview, idempotency_key=idempotency_key)
+                if request.family_scan_mode is not None:
+                    public_store.set_family_scan_mode_for_disc(
+                        job.job_id,
+                        disc_fingerprint,
+                        request.family_scan_mode,
+                        clear_video_overrides=True,
+                    )
                 private_store.bind(
                     job_id=job.job_id,
                     plan_sha256=job.plan_sha256,
@@ -2532,6 +2561,13 @@ def prepare_drive_pipeline(  # noqa: C901
                 )
                 return _job_response(job, public_store)
             job = public_store.create_job(preview, idempotency_key=idempotency_key)
+            if request.family_scan_mode is not None:
+                public_store.set_family_scan_mode_for_disc(
+                    job.job_id,
+                    disc_fingerprint,
+                    request.family_scan_mode,
+                    clear_video_overrides=True,
+                )
             private_store.bind(
                 job_id=job.job_id,
                 plan_sha256=job.plan_sha256,
@@ -3886,15 +3922,22 @@ def _pipeline_item_response(  # noqa: C901 - bounded contract/status composition
                             isinstance(assignment, dict)
                             and assignment.get("title_index") == title_index
                         ):
-                            if not provisional_match and assignment.get("provisional_match"):
+                            if not provisional_match and assignment.get(
+                                "provisional_match"
+                            ):
                                 provisional_match = True
                             if gemini_confidence is None:
                                 conf = assignment.get("gemini_confidence")
-                                if isinstance(conf, (int, float)) and not isinstance(conf, bool):
+                                if isinstance(conf, (int, float)) and not isinstance(
+                                    conf, bool
+                                ):
                                     gemini_confidence = float(conf)
                             if provisional_name is None:
                                 matched_title = assignment.get("matched_title")
-                                if isinstance(matched_title, str) and matched_title.strip():
+                                if (
+                                    isinstance(matched_title, str)
+                                    and matched_title.strip()
+                                ):
                                     provisional_name = " ".join(matched_title.split())
                             break
         pipeline_media_available = (
@@ -4324,6 +4367,7 @@ def _job_response(job, store: OrchestrationStore | None = None) -> dict[str, obj
         preferences, states = store.family_scan_status(job.job_id)
         response["family_scan_preferences"] = preferences
         response["family_scan_states"] = states
+        response["family_scan_modes"] = store.family_scan_modes(job.job_id)
         events = store.list_events(job.job_id)
         response.update(_pipeline_handoff_response(events))
         samples = [event for event in events if event.event_type == "rip_progress"]
@@ -4457,12 +4501,14 @@ def update_rip_pipeline_settings(
     """Update content routing and HandBrake choices before their stages start."""
 
     try:
-        job = store.update_pipeline_settings(
-            job_id,
-            content_hint=request.content_hint,
-            handbrake_profile_id=request.handbrake_profile_id,
-            idempotency_key=idempotency_key,
-        )
+        kwargs: dict[str, object] = {
+            "content_hint": request.content_hint,
+            "handbrake_profile_id": request.handbrake_profile_id,
+            "idempotency_key": idempotency_key,
+        }
+        if "family_scan_mode" in request.model_fields_set:
+            kwargs["family_scan_mode"] = request.family_scan_mode
+        job = store.update_pipeline_settings(job_id, **kwargs)
         return _job_response(job, store)
     except RipError as exc:
         raise _store_error(exc) from exc
@@ -4471,6 +4517,16 @@ def update_rip_pipeline_settings(
 class FamilyScanPreferenceRequest(BaseModel):
     disc_fingerprint: str = Field(pattern=r"^[0-9a-f]{16}$")
     enabled: bool
+    family_scan_mode: (
+        Literal[
+            "split_dialogue_vision",
+            "balanced",
+            "fast_vision",
+            "thorough",
+            "audio_only",
+        ]
+        | None
+    ) = None
 
 
 class DefaultFamilyScanRequest(BaseModel):
@@ -4484,9 +4540,7 @@ def set_default_family_scan(request: DefaultFamilyScanRequest) -> dict[str, obje
 
     manager = get_config_manager()
     config = manager.load()
-    updated = config.model_copy(
-        update={"automatic_family_scan": bool(request.enabled)}
-    )
+    updated = config.model_copy(update={"automatic_family_scan": bool(request.enabled)})
     manager.save(updated)
     released_media_ids: list[str] = []
     waiting_count = 0
@@ -4498,7 +4552,9 @@ def set_default_family_scan(request: DefaultFamilyScanRequest) -> dict[str, obje
             if released_media_ids:
                 get_pipeline_queue_store().set_paused(False)
         waiting_count = len(
-            job_store.pending_family_media_ids(default=bool(updated.automatic_family_scan))
+            job_store.pending_family_media_ids(
+                default=bool(updated.automatic_family_scan)
+            )
         )
     return {
         "automatic_family_scan": bool(updated.automatic_family_scan),
@@ -4523,11 +4579,14 @@ def update_family_scan_preference(
     store: Annotated[OrchestrationStore, Depends(get_orchestration_store)],
 ) -> dict[str, object]:
     try:
+        pref_kwargs: dict[str, object] = {"idempotency_key": idempotency_key}
+        if "family_scan_mode" in request.model_fields_set:
+            pref_kwargs["scan_mode"] = request.family_scan_mode
         store.set_family_scan(
             job_id,
             request.disc_fingerprint,
             request.enabled,
-            idempotency_key=idempotency_key,
+            **pref_kwargs,
         )
         return _job_response(store.get_job(job_id), store)
     except RipError as exc:
@@ -4793,6 +4852,9 @@ def list_rip_jobs(
             config, "automatic_eject_after_rip", False
         ),
         "automatic_family_scan": getattr(config, "automatic_family_scan", False),
+        "default_family_scan_mode": str(
+            getattr(config, "family_scan_mode", "balanced")
+        ),
         "family_analyzer_configured": bool(
             getattr(config, "family_analyzer_path", None)
             or getattr(config, "family_timing_python", None)
@@ -5096,7 +5158,9 @@ def _enqueue_completed_rip_results(  # noqa: C901
         try:
             register_scan_handoff(store, pipeline_store, orchestration_job_id, admitted)
         except Exception as exc:
-            logger.error("Family scan handoff could not be saved: {}", type(exc).__name__)
+            logger.error(
+                "Family scan handoff could not be saved: {}", type(exc).__name__
+            )
     except (OSError, PipelineQueueError) as exc:
         for result in results:
             try:
@@ -6434,7 +6498,10 @@ def apply_manual_episode_identification(  # noqa: C901 - guarded review boundary
             else:
                 movie_year = context.get("special_feature_library_year")
                 clean_title = re.sub(
-                    r"\s+-\s+(?:pt|part|cd|disc)\s*\d+$", "", cleaned, flags=re.IGNORECASE
+                    r"\s+-\s+(?:pt|part|cd|disc)\s*\d+$",
+                    "",
+                    cleaned,
+                    flags=re.IGNORECASE,
                 ).strip()
 
             assignment.update(

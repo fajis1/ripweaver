@@ -125,6 +125,14 @@ class Config(BaseModel):
     downstream_processing_enabled: bool = True
     automatic_eject_after_rip: bool = False
     automatic_family_scan: bool = False
+    family_scan_mode: Literal[
+        "split_dialogue_vision",
+        "balanced",
+        "fast_vision",
+        "thorough",
+        "audio_only",
+    ] = "balanced"
+    family_vision_model: str = "qwen3-vl:4b-instruct"
     family_analyzer_path: Path | None = None
     family_timing_python: Path | None = None
     family_crisper_snapshot: Path | None = None
@@ -164,6 +172,7 @@ class Config(BaseModel):
     external_asr_family_model: str = "crisperwhisper-2-small"
     external_asr_align_enabled: bool = True
     external_ollama_url: str | None = None
+    external_ollama_vision_model: str = "qwen3-vl:8b-instruct"
     external_llm_url: str | None = None
     external_llm_model: str | None = None
     external_audio_sep_url: str | None = None
@@ -209,6 +218,8 @@ class Config(BaseModel):
         "external_llm_model",
         "external_audio_sep_model",
         "family_audio_sep_model",
+        "family_vision_model",
+        "external_ollama_vision_model",
     )
     @classmethod
     def validate_external_models(cls, value: str | None) -> str | None:

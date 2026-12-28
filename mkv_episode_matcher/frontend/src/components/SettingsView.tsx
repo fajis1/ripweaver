@@ -37,6 +37,9 @@ interface Config {
     downstream_processing_enabled: boolean;
     automatic_eject_after_rip: boolean;
     automatic_family_scan?: boolean;
+    family_scan_mode?: 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
+    family_vision_model?: string;
+    external_ollama_vision_model?: string;
     family_analyzer_path?: string;
     family_timing_python?: string;
     family_crisper_snapshot?: string;
@@ -896,6 +899,21 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                             <input type="checkbox" className="mr-3" checked={Boolean(config.automatic_family_scan)} onChange={(event) => handleChange('automatic_family_scan', event.target.checked)} />
                             Scan ripped movies for Family edits by default
                         </label>
+                        <label className="block max-w-xl">
+                            <span className="text-xs text-[var(--text-muted)]">Default Family Scan Speed &amp; Depth</span>
+                            <select
+                                value={config.family_scan_mode || 'balanced'}
+                                onChange={(event) => handleChange('family_scan_mode', event.target.value)}
+                                className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                            >
+                                <option value="split_dialogue_vision">Split Dialogue + Changing-Frame Vision (Recommended for P100 8B · ~4–6× faster)</option>
+                                <option value="balanced">Balanced — 1 frame / 2s + static-frame skip (~2–3× faster)</option>
+                                <option value="fast_vision">Fast Vision — 1 frame / 3s + static-frame skip (~3–4× faster)</option>
+                                <option value="thorough">Thorough — 1 frame / 1s, every frame (slowest)</option>
+                                <option value="audio_only">Audio &amp; Dialogue Only — no video frames (~40 min/movie)</option>
+                            </select>
+                            <span className="mt-1 block text-xs text-[var(--text-muted)]">Applies to all new scans unless overridden on an individual disc (Disc Dashboard) or single video (Family Planning Queue).</span>
+                        </label>
                         <p className="text-xs text-[var(--text-muted)]">Runs locally after RipWeaver verifies and identifies the main feature. You can turn it off for a disc from its drive card during the rip.</p>
                         <button type="button" className="btn btn-secondary" onClick={() => showFamilySetup ? setShowFamilySetup(false) : void openFamilySetup()}>
                             {showFamilySetup ? 'Close Family analyzer setup' : 'Set up Family analyzer'}
@@ -935,6 +953,16 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                         <a className="underline" href="https://ollama.com/download" target="_blank" rel="noreferrer">Install and start Ollama</a>, then download the Qwen vision model.
                                     </p>
                                     {familySetup && <code className="block select-all break-all rounded bg-black/30 p-2 text-xs">{familySetup.vision_install_command}</code>}
+                                    <label className="block max-w-md">
+                                        <span className="text-xs text-[var(--text-muted)]">Local Ollama Vision Model</span>
+                                        <input
+                                            type="text"
+                                            list="ollama-vision-models"
+                                            value={config.family_vision_model || 'qwen3-vl:4b-instruct'}
+                                            onChange={(event) => handleChange('family_vision_model', event.target.value)}
+                                            className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                        />
+                                    </label>
                                 </div>
                                 <div className="space-y-2 border-t border-[var(--border-color)] pt-3">
                                     <h4 className="font-medium">Vocal-Stem Audio Muting (keep music &amp; SFX)</h4>
@@ -1131,6 +1159,21 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                     onChange={(event) => handleChange('external_ollama_url', event.target.value)}
                                     className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
                                 />
+                            </label>
+                            <label className="block">
+                                <span className="text-xs text-[var(--text-muted)]">External Ollama Vision Model</span>
+                                <input
+                                    type="text"
+                                    list="ollama-vision-models"
+                                    placeholder="qwen3-vl:8b-instruct"
+                                    value={config.external_ollama_vision_model || 'qwen3-vl:8b-instruct'}
+                                    onChange={(event) => handleChange('external_ollama_vision_model', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                />
+                                <datalist id="ollama-vision-models">
+                                    <option value="qwen3-vl:8b-instruct">Recommended on P100 · stronger &amp; faster</option>
+                                    <option value="qwen3-vl:4b-instruct">Lightweight fallback (4B)</option>
+                                </datalist>
                             </label>
                             <label className="block">
                                 <span className="text-xs text-[var(--text-muted)]">OpenAI-Compatible LLM URL (optional)</span>

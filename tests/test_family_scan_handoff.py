@@ -594,3 +594,135 @@ def test_hash_cache_and_cpu_gated_prehash(tmp_path, monkeypatch):
         == hashlib.sha256(b"prehash-synthetic-mkv").hexdigest()
     )
     assert worker.prehash_one(cfg) is False  # Already cached.
+
+
+def test_three_level_family_scan_mode_precedence_and_tv_disc_scope(
+    tmp_path, monkeypatch
+):
+    from mkv_episode_matcher.backend.routers import family as family_router
+
+    store = OrchestrationStore(tmp_path / "jobs.sqlite3")
+    preview, _, _ = _preview(tmp_path)
+    job = store.create_job(preview, idempotency_key="scan-mode-test-01")
+    fp = re.search(r"/([0-9a-f]{16})/", job.preview["jobs"][0]["staging_destination"])[
+        1
+    ]
+    ep1 = f"show--disc-01-{fp}-title-000"
+    ep2 = f"show--disc-01-{fp}-title-001"
+    store.register_family_scan_inputs(job.job_id, ((fp, ep1), (fp, ep2)))
+
+    # 1. Global default when no disc or video override exists.
+    assert store.resolve_family_scan_mode(job.job_id, ep1, default_mode="balanced") == (
+        "balanced",
+        "default",
+    )
+
+    # 2. Disc override applies to all episodes on the disc.
+    assert store.set_family_scan_mode_for_disc(job.job_id, fp, "fast_vision") is True
+    assert store.resolve_family_scan_mode(job.job_id, ep1, default_mode="balanced") == (
+        "fast_vision",
+        "disc",
+    )
+    assert store.resolve_family_scan_mode(job.job_id, ep2, default_mode="balanced") == (
+        "fast_vision",
+        "disc",
+    )
+
+    # 3. Single-video override only affects that episode.
+    assert store.set_family_scan_mode_for_video(job.job_id, ep1, "audio_only") is True
+    assert store.resolve_family_scan_mode(job.job_id, ep1, default_mode="balanced") == (
+        "audio_only",
+        "video",
+    )
+    assert store.resolve_family_scan_mode(job.job_id, ep2, default_mode="balanced") == (
+        "fast_vision",
+        "disc",
+    )
+
+    # 4. API route with scope="disc" clears per-video overrides across the TV disc.
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        family_router,
+        "get_config_manager",
+        lambda: SimpleNamespace(
+            load=lambda: SimpleNamespace(
+                automatic_family_scan=True,
+                family_scan_mode="balanced",
+            )
+        ),
+    )
+    monkeypatch.setattr(family_router, "get_orchestration_store", lambda: store)
+    resp = family_router.update_family_queue_scan_mode(
+        job.job_id,
+        ep2,
+        family_router.UpdateQueueScanModeRequest(
+            scan_mode="split_dialogue_vision", scope="disc"
+        ),
+    )
+    assert resp["updated"] is True
+    assert resp["scan_mode"] == "split_dialogue_vision"
+    assert store.resolve_family_scan_mode(job.job_id, ep1, default_mode="balanced") == (
+        "split_dialogue_vision",
+        "disc",
+    )
+    assert store.resolve_family_scan_mode(job.job_id, ep2, default_mode="balanced") == (
+        "split_dialogue_vision",
+        "disc",
+    )
+
+    rows = store.list_family_scan_queue(default=True, default_mode="balanced")
+    assert all(
+        r["scan_mode"] == "split_dialogue_vision" and r["scan_mode_source"] == "disc"
+        for r in rows
+    )
+    assert all(r["video_scan_mode"] is None for r in rows)
+
+
+def test_sqlite_migration_adds_scan_mode_columns_to_existing_db(tmp_path):
+    import sqlite3
+
+    db_path = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(db_path) as db:
+        db.executescript(
+            """
+            CREATE TABLE jobs (
+                job_id TEXT PRIMARY KEY,
+                plan_sha256 TEXT NOT NULL,
+                preview_json TEXT NOT NULL,
+                state TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                authorization_sha256 TEXT,
+                executor_attached INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE job_pipeline_settings (
+                job_id TEXT PRIMARY KEY,
+                content_hint TEXT,
+                handbrake_profile_id TEXT,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE family_scan_preferences (
+                job_id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                enabled INTEGER NOT NULL,
+                PRIMARY KEY (job_id, fingerprint)
+            );
+            CREATE TABLE family_scan_inputs (
+                job_id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                media_id TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'waiting',
+                PRIMARY KEY (job_id, media_id)
+            );
+            """
+        )
+    OrchestrationStore(db_path)
+    with sqlite3.connect(db_path) as db:
+        for table, col in (
+            ("job_pipeline_settings", "family_scan_mode"),
+            ("family_scan_preferences", "scan_mode"),
+            ("family_scan_inputs", "scan_mode"),
+        ):
+            cols = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+            assert col in cols
