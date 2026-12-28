@@ -249,6 +249,7 @@ interface JobDashboard {
   automatic_processing_enabled: boolean;
   automatic_eject_after_rip: boolean;
   automatic_family_scan?: boolean;
+  default_family_scan_mode?: string;
   family_analyzer_configured?: boolean;
   waiting_family_scan_count?: number;
   watcher_attached: boolean;
@@ -345,10 +346,12 @@ const opticalDriveNumberForIndex = (
 };
 
 type DiscContentType = '' | 'tv' | 'movie' | 'extras' | 'mixed';
+type FamilyScanModeChoice = '' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
 
 interface DiscSetup {
   contentType: DiscContentType;
   handbrakeProfile: string;
+  familyScanMode: FamilyScanModeChoice;
   addMissingOnly: boolean;
   automaticProfile: string;
 }
@@ -359,6 +362,7 @@ interface PublicConfig {
   makemkv_path?: string;
   automatic_eject_after_rip?: boolean;
   automatic_family_scan?: boolean;
+  family_scan_mode?: 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
   automatic_gemini_ambiguity_fallback?: boolean;
   retained_source_ttl_days?: number;
   short_title_review_seconds?: number;
@@ -1300,6 +1304,7 @@ const RipPipelineView = ({ onOpenSettings, onOpenDashboard, onOpenQueue, focusMe
   const getDiscSetup = (discId: string): DiscSetup => discSetups[discId] ?? {
     contentType: '',
     handbrakeProfile: '',
+    familyScanMode: '',
     addMissingOnly: false,
     automaticProfile: defaultProfile,
   };
@@ -1313,6 +1318,7 @@ const RipPipelineView = ({ onOpenSettings, onOpenDashboard, onOpenQueue, focusMe
         ...(current[discId] ?? {
           contentType: '',
           handbrakeProfile: '',
+          familyScanMode: '',
           addMissingOnly: false,
           automaticProfile: defaultProfile,
         }),
@@ -1331,6 +1337,7 @@ const RipPipelineView = ({ onOpenSettings, onOpenDashboard, onOpenQueue, focusMe
           frozen[key] = {
             contentType: '',
             handbrakeProfile: '',
+            familyScanMode: '',
             addMissingOnly: false,
             automaticProfile: defaultProfile,
           };
@@ -2496,6 +2503,7 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
           drive_index: drive.drive_index,
           content_hint: setup.contentType || null,
           handbrake_profile_id: setup.handbrakeProfile || null,
+          family_scan_mode: setup.familyScanMode || null,
           library_policy: setup.addMissingOnly ? 'missing-only' : 'review-conflicts',
           catalogue_lookup_mode: catalogueLookupMode,
           support_prompt_version: catalogueLookupMode === 'manual'
@@ -2764,6 +2772,7 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
             drive_index: currentDrive.drive_index,
             content_hint: setup.contentType || null,
             handbrake_profile_id: setup.handbrakeProfile || null,
+            family_scan_mode: setup.familyScanMode || null,
             library_policy: setup.addMissingOnly ? 'missing-only' : 'review-conflicts',
             confirm_read: true,
             timeout_seconds: 300,
@@ -3308,6 +3317,7 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
         body: JSON.stringify({
           content_hint: next.contentType || null,
           handbrake_profile_id: next.handbrakeProfile || null,
+          family_scan_mode: next.familyScanMode || null,
         }),
       });
       if (!response.ok) {
@@ -4659,7 +4669,7 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                       <div className={`text-xs font-bold uppercase ${driveNeedsAction || driveFailed ? 'text-red-300' : driveRipping ? 'text-blue-200' : drivePreparing || discIdentityNeedsVerification || identificationNeedsAttention || outstandingDiscDownstreamItems.length > 0 || forceIgnoredDiscTitles.length > 0 ? 'text-amber-300' : driveRipComplete ? 'text-green-300' : drive.has_disc ? 'text-blue-300' : 'text-slate-400'}`}>{drive.has_disc ? driveStatus : 'empty tray'}</div>
                     </div>
                   </div>
-                  {drive.has_disc && <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {drive.has_disc && <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <label className="space-y-1">
                       <span className="text-xs font-semibold text-white">Disc contains</span>
                       <select className="w-full rounded-lg bg-[var(--bg-primary)] border border-[var(--border-color)] p-2 text-sm text-white" value={setup.contentType} onChange={(event) => { void persistDiscSetup(drive, { contentType: event.target.value as DiscContentType }); }}>
@@ -4676,6 +4686,23 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                         <option value="">Automatic by source resolution (general fallback: {setup.automaticProfile})</option>
                         <option value="__custom__">Custom… open profile settings</option>
                         {handbrakeProfiles.map((profile) => <option key={profile.profile_id} value={profile.profile_id}>{profile.display_name}{profile.built_in ? '' : ' (custom)'}</option>)}
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-xs font-semibold text-white">Family scan mode (entire disc)</span>
+                      <select
+                        className="w-full rounded-lg bg-[var(--bg-primary)] border border-[var(--border-color)] p-2 text-sm text-white"
+                        value={setup.familyScanMode}
+                        onChange={(event) => {
+                          void persistDiscSetup(drive, { familyScanMode: event.target.value as FamilyScanModeChoice });
+                        }}
+                      >
+                        <option value="">Use global default ({jobDashboard?.default_family_scan_mode || 'balanced'})</option>
+                        <option value="split_dialogue_vision">Split Dialogue + Vision (P100 8B best)</option>
+                        <option value="balanced">Balanced (1 frame / 2s + dedup)</option>
+                        <option value="fast_vision">Fast Vision (1 frame / 3s + dedup)</option>
+                        <option value="thorough">Thorough (1 frame / 1s)</option>
+                        <option value="audio_only">Audio &amp; Dialogue Only</option>
                       </select>
                     </label>
                   </div>}

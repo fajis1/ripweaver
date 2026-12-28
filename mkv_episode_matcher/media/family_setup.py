@@ -3,14 +3,29 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Literal
 
 from mkv_episode_matcher.media.family_filter import FamilyFilterError
 from mkv_episode_matcher.media.family_local_analysis import timing_command
 from mkv_episode_matcher.media.family_timing_worker import CRISPER_REVISION
 from mkv_episode_matcher.media.family_vision import LocalVision
+
+SeparatorBackend = Literal["auto", "cpu", "directml", "cuda", "coreml"]
+DEFAULT_SEP_MODEL = "UVR-MDX-NET-Voc_FT.onnx"
+_SAFE_MODEL_FILE = re.compile(r"^[A-Za-z0-9._-]+$")
+_PYTHON_NAMES = re.compile(r"^python(\d+(\.\d+)*)?(\.exe)?$", re.IGNORECASE)
+
+SEPARATOR_PACKAGES: dict[SeparatorBackend, tuple[str, ...]] = {
+    "auto": ("audio-separator[cpu]", "onnxruntime", "soundfile"),
+    "cpu": ("audio-separator[cpu]", "onnxruntime", "soundfile"),
+    "directml": ("audio-separator", "onnxruntime-directml", "soundfile"),
+    "cuda": ("audio-separator[gpu]", "onnxruntime-gpu", "soundfile"),
+    "coreml": ("audio-separator", "onnxruntime", "soundfile"),
+}
 
 TIMING_PACKAGES = (
     "crisperwhisper[transformers,align]==2.1.0",
@@ -156,3 +171,145 @@ def check_timing_runtime(python: Path, snapshot: Path | None) -> None:
 def check_vision_runtime() -> None:
     with LocalVision() as vision:
         vision.check()
+
+
+def default_separator_runtime() -> Path:
+    base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share")
+    return base / "RipWeaver" / "family-audio-sep"
+
+
+def default_separator_models_dir() -> Path:
+    return default_separator_runtime() / "models"
+
+
+def separator_worker_script() -> Path:
+    return Path(__file__).with_name("family_sep_worker.py")
+
+
+def separator_command(
+    python: Path,
+    *,
+    backend: str = "auto",
+    model_filename: str = DEFAULT_SEP_MODEL,
+    model_dir: Path | None = None,
+) -> list[str]:
+    if (
+        not python.is_absolute()
+        or not python.is_file()
+        or not _PYTHON_NAMES.fullmatch(python.name)
+    ):
+        raise FamilyFilterError(
+            "Select the Python executable in the audio separator runtime"
+        )
+    if not _SAFE_MODEL_FILE.fullmatch(model_filename):
+        raise FamilyFilterError("Invalid audio separator model filename")
+    normalized = (backend or "auto").strip().lower()
+    if normalized not in (
+        "auto",
+        "cpu",
+        "directml",
+        "cuda",
+        "coreml",
+        "local_onnx_cpu",
+        "local_directml",
+        "local_cuda",
+        "local_coreml",
+    ):
+        raise FamilyFilterError(f"Unsupported audio separator backend: {backend}")
+    worker = separator_worker_script()
+    if not worker.is_file():
+        raise FamilyFilterError("Audio separator worker script is missing")
+    target_models = (
+        model_dir if model_dir is not None else default_separator_models_dir()
+    )
+    return [
+        str(python),
+        str(worker),
+        "--backend",
+        normalized,
+        "--model",
+        model_filename,
+        "--model-dir",
+        str(target_models),
+    ]
+
+
+def detected_separator_tools() -> list[dict[str, str | None]]:
+    results: list[dict[str, str | None]] = []
+    installed = runtime_python(default_separator_runtime())
+    if installed.is_file():
+        results.append({
+            "label": "RipWeaver audio separator runtime",
+            "python": str(installed),
+            "model_dir": str(default_separator_models_dir()),
+        })
+    return results
+
+
+def install_separator_runtime(
+    target: Path,
+    *,
+    backend: SeparatorBackend = "cpu",
+    model_filename: str = DEFAULT_SEP_MODEL,
+    model_dir: Path | None = None,
+    python_version: str = "3.12",
+) -> Path:
+    uv = shutil.which("uv")
+    if not uv:
+        raise FamilyFilterError("Install uv first, then open a new terminal")
+    if target.exists() or target.is_symlink() or not target.is_absolute():
+        raise FamilyFilterError(
+            "Choose a new absolute directory for the audio separator runtime"
+        )
+    if backend not in SEPARATOR_PACKAGES:
+        raise FamilyFilterError(f"Unsupported separator backend: {backend}")
+    if not _SAFE_MODEL_FILE.fullmatch(model_filename):
+        raise FamilyFilterError("Invalid audio separator model filename")
+    # Atomically reserve the destination. Existing directories are never reused.
+    target.mkdir(parents=True, exist_ok=False)
+    _run(
+        [uv, "--no-config", "venv", "--python", python_version, str(target)],
+        stage="Separator Python environment creation",
+        timeout=900,
+    )
+    python = runtime_python(target)
+    _run(
+        [
+            uv,
+            "--no-config",
+            "pip",
+            "install",
+            "--python",
+            str(python),
+            "--default-index",
+            "https://pypi.org/simple",
+            *SEPARATOR_PACKAGES[backend],
+        ],
+        stage=f"Audio separator ({backend}) installation",
+        timeout=1800,
+    )
+    models_root = model_dir if model_dir is not None else target / "models"
+    models_root.mkdir(parents=True, exist_ok=True)
+    _run(
+        [
+            *separator_command(
+                python,
+                backend=backend,
+                model_filename=model_filename,
+                model_dir=models_root,
+            ),
+            "--prefetch",
+        ],
+        stage="Audio separator model download",
+        timeout=1800,
+    )
+    check_separator_runtime(python, backend=backend)
+    return python
+
+
+def check_separator_runtime(python: Path, *, backend: str = "auto") -> None:
+    _run(
+        [*separator_command(python, backend=backend), "--check"],
+        stage="Offline audio separator setup check",
+        timeout=30,
+    )

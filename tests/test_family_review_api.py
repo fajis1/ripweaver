@@ -1378,3 +1378,149 @@ def test_render_status_tracks_percentage_and_completion(tmp_path):
     )
     assert rearchived["archived"] is True
     assert store.find_session_for_binding(source_path=fake_source) == session_id
+
+
+def test_render_preview_clip_uses_and_reuses_cached_stems(tmp_path):
+    from mkv_episode_matcher.media.family_audio_stem import StemAudioOptions
+    from mkv_episode_matcher.media.family_words import WordTiming
+
+    ffmpeg, ffprobe, source_path, evidence = _make_render_fixture(tmp_path)
+    words = WordTimeline(
+        mode="family-filter-words",
+        schema_version=1,
+        source_sha256=evidence.source_sha256,
+        duration_ms=evidence.duration_ms,
+        audio_stream_index=evidence.audio_stream_index,
+        words=(WordTiming(text="word", start=0.5, end=0.9),),
+    )
+    words_path = tmp_path / "words.json"
+    ev_path = tmp_path / "ev.json"
+    write_record(words_path, words)
+    write_record(ev_path, evidence)
+
+    store = FamilyReviewStore(root=tmp_path / "orch")
+    opened = store.open_local_session(
+        label="Stem Preview Movie",
+        words_path=words_path,
+        evidence_path=ev_path,
+        metadata_path=None,
+        source_path=source_path,
+        ffprobe=ffprobe,
+    )
+    session_id = opened["session_id"]
+
+    sep_calls = 0
+
+    class _CountingSep:
+        model_filename = "unit-test-stem.onnx"
+
+        def separate(self, audio, sample_rate):
+            return self.separate_batch([(audio, sample_rate)])[0]
+
+        def separate_batch(self, items):
+            nonlocal sep_calls
+            sep_calls += 1
+            return [(a * 0.5, a * 0.5, sr) for a, sr in items]
+
+    opts = StemAudioOptions(
+        mode="stem",
+        surround_mode="center_only",
+        fade_ms=20,
+        separator=_CountingSep(),
+    )
+    clip1 = store.render_preview_clip(
+        session_id,
+        start_ms=0,
+        end_ms=1800,
+        mode="edited",
+        ffmpeg=ffmpeg,
+        ffprobe=ffprobe,
+        stem_options=opts,
+    )
+    assert clip1.is_file() and clip1.stat().st_size > 0
+    assert sep_calls == 1
+
+    # Tweak the mute trim handle within the same preview window: stems must be reused!
+    family_router.revise_session(
+        session_id,
+        family_router.ReviseSessionRequest(
+            op="override",
+            finding_id="m-1",
+            decision="mute",
+            start_ms=550,
+            end_ms=950,
+        ),
+        store,
+    )
+    clip2 = store.render_preview_clip(
+        session_id,
+        start_ms=0,
+        end_ms=1800,
+        mode="edited",
+        ffmpeg=ffmpeg,
+        ffprobe=ffprobe,
+        stem_options=opts,
+    )
+    assert clip2.is_file() and clip2.stat().st_size > 0
+    assert sep_calls == 1
+    assert clip2 != clip1
+
+
+def test_external_ai_check_endpoint_probes_audio_sep():
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from mkv_episode_matcher.backend.routers.system import (
+        ExternalAICheckRequest,
+        check_external_ai_servers,
+    )
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):  # noqa: N802
+            if self.path == "/health":
+                body = json.dumps({"ok": True, "sleeping": True}).encode()
+            elif self.path == "/v1/models":
+                body = json.dumps({"data": [{"id": "bs-roformer-v1"}]}).encode()
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        result = check_external_ai_servers(
+            ExternalAICheckRequest(external_audio_sep_url=url)
+        )
+        assert result["audio_sep"] is not None
+        assert result["audio_sep"]["reachable"] is True
+        assert result["audio_sep"]["sleeping"] is True
+        assert "bs-roformer-v1" in result["audio_sep"]["models"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_validate_executable_paths_allows_sep_python_when_backend_remote(tmp_path):
+    from mkv_episode_matcher.backend.routers.system import _validate_executable_paths
+    from mkv_episode_matcher.core.models import Config
+
+    fake_py = tmp_path / "python.exe"
+    fake_py.write_bytes(b"")
+    cfg = Config(
+        family_audio_sep_python=fake_py,
+        family_audio_sep_backend="remote",
+        family_audio_sep_model="UVR-MDX-NET-Voc_FT.onnx",
+    )
+    errors = _validate_executable_paths(cfg)
+    assert "family_audio_sep_python" not in errors

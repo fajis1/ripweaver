@@ -125,6 +125,14 @@ class Config(BaseModel):
     downstream_processing_enabled: bool = True
     automatic_eject_after_rip: bool = False
     automatic_family_scan: bool = False
+    family_scan_mode: Literal[
+        "split_dialogue_vision",
+        "balanced",
+        "fast_vision",
+        "thorough",
+        "audio_only",
+    ] = "balanced"
+    family_vision_model: str = "qwen3-vl:4b-instruct"
     family_analyzer_path: Path | None = None
     family_timing_python: Path | None = None
     family_crisper_snapshot: Path | None = None
@@ -164,10 +172,32 @@ class Config(BaseModel):
     external_asr_family_model: str = "crisperwhisper-2-small"
     external_asr_align_enabled: bool = True
     external_ollama_url: str | None = None
+    external_ollama_vision_model: str = "qwen3-vl:8b-instruct"
     external_llm_url: str | None = None
     external_llm_model: str | None = None
+    external_audio_sep_url: str | None = None
+    external_audio_sep_model: str = "bs-roformer-v1"
+    family_audio_mute_mode: Literal["full", "stem"] = "stem"
+    family_surround_mute_mode: Literal["center_only", "full_mix"] = "center_only"
+    family_audio_fade_ms: int = Field(default=20, ge=10, le=50)
+    family_audio_sep_python: Path | None = None
+    family_audio_sep_backend: Literal[
+        "auto",
+        "remote",
+        "local_onnx_cpu",
+        "local_directml",
+        "local_cuda",
+        "local_demucs",
+    ] = "auto"
+    family_audio_sep_model: str = "UVR-MDX-NET-Voc_FT.onnx"
+    family_preview_stem_mute: bool = True
 
-    @field_validator("external_asr_url", "external_ollama_url", "external_llm_url")
+    @field_validator(
+        "external_asr_url",
+        "external_ollama_url",
+        "external_llm_url",
+        "external_audio_sep_url",
+    )
     @classmethod
     def validate_external_urls(cls, value: str | None) -> str | None:
         if value is None or not str(value).strip():
@@ -183,7 +213,13 @@ class Config(BaseModel):
             raise ValueError(str(exc)) from exc
 
     @field_validator(
-        "external_asr_matching_model", "external_asr_family_model", "external_llm_model"
+        "external_asr_matching_model",
+        "external_asr_family_model",
+        "external_llm_model",
+        "external_audio_sep_model",
+        "family_audio_sep_model",
+        "family_vision_model",
+        "external_ollama_vision_model",
     )
     @classmethod
     def validate_external_models(cls, value: str | None) -> str | None:
@@ -275,7 +311,11 @@ class Config(BaseModel):
     @field_validator("auto_delete_short_rip_seconds", mode="before")
     @classmethod
     def validate_auto_delete_short_rip_seconds(cls, value: int) -> int:
-        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 600:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not 0 <= value <= 600
+        ):
             raise ValueError("Auto-delete short-rip cutoff must be 0 to 600 seconds")
         return value
 

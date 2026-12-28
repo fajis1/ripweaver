@@ -79,6 +79,22 @@ uv run mkv-match credentials --migrate-legacy
 
 It reports only the names moved, never their values.
 
+### AI Setup Assistant (MCP)
+
+RipWeaver includes a built-in, loopback-only **MCP stdio server** so you can
+connect **Antigravity**, **Codex**, **Cursor**, or **Claude Desktop** to walk
+you through first-time setup, check missing tools/folders, configure Family
+Planning scan modes, and monitor queues — without ever exposing `.env` or API
+keys.
+
+- Portable Windows build: `RipWeaver\RipWeaver.exe mcp --base-url http://127.0.0.1:8001`
+- Source install: `uv run mkv-match mcp --base-url http://127.0.0.1:8001`
+- Add `--read-only` to hide all write and physical control tools.
+
+See [docs/MCP_SERVER.md](docs/MCP_SERVER.md) for copy-paste config snippets and
+[docs/AI_SETUP_GUIDE.md](docs/AI_SETUP_GUIDE.md) for the AI-readable onboarding
+guide (also served directly over MCP as `ripweaver://onboarding-guide`).
+
 ### Gemini model fallback
 
 Under **Settings → Core Settings**, use the dropdowns to choose a primary

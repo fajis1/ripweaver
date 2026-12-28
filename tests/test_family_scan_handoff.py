@@ -306,3 +306,423 @@ def test_family_queue_api_routes(tmp_path, monkeypatch):
         family_router.retry_family_queue_item(job.job_id, mid)
     assert caught.value.status_code == 404
     assert family_router.skip_family_queue_item(job.job_id, mid) == {"skipped": True}
+
+
+def test_failed_family_scan_stays_held_until_explicit_skip_or_release(tmp_path):
+    store = OrchestrationStore(tmp_path / "jobs.sqlite3")
+    preview, _, _ = _preview(tmp_path)
+    job = store.create_job(preview, idempotency_key="failed-hold-job")
+    fingerprint = re.search(
+        r"/([0-9a-f]{16})/", job.preview["jobs"][0]["staging_destination"]
+    )[1]
+    store.authorize(
+        job.job_id,
+        expected_plan_sha256=job.plan_sha256,
+        idempotency_key="failed-hold-auth",
+    )
+    store.queue(job.job_id, idempotency_key="failed-hold-queue")
+    store.claim_for_dispatch(job.job_id, idempotency_key="failed-hold-run")
+    store.register_family_scan_inputs(job.job_id, ((fingerprint, "movie-failed"),))
+    store.complete(job.job_id, idempotency_key="failed-hold-done", completed_count=1)
+    store.settle_family_scan(job.job_id, "movie-failed", "failed")
+
+    assert "movie-failed" in store.pending_family_media_ids(default=True)
+    assert "movie-failed" not in store.pending_family_media_ids(default=False)
+
+    assert store.skip_family_scan(job.job_id, "movie-failed") is True
+    assert "movie-failed" not in store.pending_family_media_ids(default=True)
+
+    assert store.requeue_family_scan(job.job_id, "movie-failed") is True
+    store.settle_family_scan(job.job_id, "movie-failed", "failed")
+    assert store.release_waiting_family_scans() == ["movie-failed"]
+    assert "movie-failed" not in store.pending_family_media_ids(default=True)
+
+
+@pytest.mark.parametrize("location", ["staging", "archive", "discarded"])
+def test_organized_and_discarded_family_scan_handoff(tmp_path, monkeypatch, location):
+    preview, _, staging = _preview(tmp_path)
+    archive_root = tmp_path / "delete-queue"
+    archive_root.mkdir()
+    store = OrchestrationStore(tmp_path / "jobs.sqlite3")
+    job = store.create_job(preview, idempotency_key=f"org-job-{location}")
+    fingerprint = re.search(
+        r"/([0-9a-f]{16})/", job.preview["jobs"][0]["staging_destination"]
+    )[1]
+    media_id = f"movie-{location}"
+    rip_source = staging / f"{media_id}.mkv"
+    archive_source = archive_root / f"{media_id}.mkv"
+    if location == "staging":
+        rip_source.write_bytes(b"staging original mkv")
+        rip_size = rip_source.stat().st_size
+        org_payload = {
+            "mode": "organized-media-contract",
+            "media_id": media_id,
+            "archived_source_path": None,
+            "archived_source_size_bytes": None,
+        }
+    elif location == "archive":
+        archive_source.write_bytes(b"archived original mkv")
+        rip_size = 123
+        org_payload = {
+            "mode": "organized-media-contract",
+            "media_id": media_id,
+            "archived_source_path": str(archive_source),
+            "archived_source_size_bytes": archive_source.stat().st_size,
+        }
+    else:
+        rip_source.write_bytes(b"discarded short clip")
+        rip_size = rip_source.stat().st_size
+        org_payload = {"mode": "verified-rip-contract", "media_id": media_id}
+
+    rip_path = tmp_path / f"{media_id}.rip.json"
+    rip_path.write_text(
+        json.dumps({
+            "mode": "verified-rip-contract",
+            "media_id": media_id,
+            "source_path": str(rip_source),
+            "source_size_bytes": rip_size,
+            "disc_fingerprint": fingerprint,
+        }),
+        encoding="utf-8",
+    )
+    art_path = tmp_path / f"{media_id}.art.json"
+    art_path.write_text(json.dumps(org_payload), encoding="utf-8")
+
+    # Note: real completed organize items carry artifact.stage == "transcode".
+    item = SimpleNamespace(
+        media_id=media_id,
+        stage="identify" if location == "discarded" else "organize",
+        state="discarded" if location == "discarded" else "completed",
+        artifact=build_artifact(
+            "rip" if location == "discarded" else "transcode", art_path
+        ),
+    )
+    pipeline = SimpleNamespace(
+        get=lambda _: item,
+        rip_artifact=lambda _: build_artifact("rip", rip_path),
+        is_paused=lambda: False,
+    )
+    store.authorize(
+        job.job_id,
+        expected_plan_sha256=job.plan_sha256,
+        idempotency_key=f"org-auth-{location}",
+    )
+    store.queue(job.job_id, idempotency_key=f"org-queue-{location}")
+    store.claim_for_dispatch(job.job_id, idempotency_key=f"org-run-{location}")
+    store.register_family_scan_inputs(job.job_id, ((fingerprint, media_id),))
+    store.complete(
+        job.job_id, idempotency_key=f"org-done-{location}", completed_count=1
+    )
+    monkeypatch.setattr(
+        "mkv_episode_matcher.backend.family_scan.resolve_ffprobe_path",
+        lambda path: path,
+    )
+    calls = []
+    worker = FamilyScanWorker(
+        store, pipeline, analyzer=lambda *args: calls.append(args)
+    )
+    config = SimpleNamespace(
+        automatic_processing_enabled=True,
+        automatic_family_scan=True,
+        family_analyzer_path=tmp_path / "analyzer.exe",
+        rip_output_root=staging,
+        deletion_staging_root=archive_root,
+        ffprobe_path=tmp_path / "ffprobe.exe",
+        cache_dir=tmp_path / "cache",
+    )
+    expected_scan = location in {"staging", "archive"}
+    assert worker.process_one(config) is expected_scan
+    if location == "discarded":
+        assert store.family_scan_status(job.job_id)[1] == {fingerprint: "skipped"}
+        assert not calls
+    else:
+        assert len(calls) == 1
+        expected_path = rip_source if location == "staging" else archive_source
+        assert calls[0][1] == expected_path
+        assert store.family_scan_status(job.job_id)[1] == {fingerprint: "ready"}
+
+
+def test_fallback_timing_runtime_autodetects_and_queue_hides_discarded(
+    tmp_path, monkeypatch
+):
+    from mkv_episode_matcher.backend import family_scan as fs
+    from mkv_episode_matcher.backend.routers import family as family_router
+    from mkv_episode_matcher.core import config_manager
+    from mkv_episode_matcher.core.models import Config
+    from mkv_episode_matcher.media import family_setup
+
+    py_path = tmp_path / "python.exe"
+    snap_dir = tmp_path / "snap"
+    py_path.write_bytes(b"exe")
+    snap_dir.mkdir()
+    monkeypatch.setattr(
+        family_setup,
+        "detected_timing_tools",
+        lambda: [
+            {"label": "ReScript", "python": str(py_path), "snapshot": str(snap_dir)}
+        ],
+    )
+    monkeypatch.setattr(fs, "check_timing_runtime", lambda _p, _s: None)
+    cfg = Config(
+        cache_dir=tmp_path / "cache",
+        external_ai_fallback_local=True,
+        automatic_family_scan=True,
+    )
+    got_py, got_snap = fs._resolve_fallback_timing_runtime(cfg)
+    assert got_py == py_path
+    assert got_snap == snap_dir
+
+    orch_dir = tmp_path / "orchestration"
+    orch_dir.mkdir()
+    jobs = OrchestrationStore(orch_dir / "jobs.sqlite3")
+    preview, _, _ = _preview(tmp_path)
+    job = jobs.create_job(preview, idempotency_key="hide-disc-job")
+    fp = re.search(r"/([0-9a-f]{16})/", job.preview["jobs"][0]["staging_destination"])[
+        1
+    ]
+    jobs.register_family_scan_inputs(job.job_id, ((fp, "keep-me"), (fp, "drop-me")))
+    states = {"keep-me": "queued", "drop-me": "discarded"}
+    pipeline = SimpleNamespace(
+        get=lambda mid: SimpleNamespace(state=states[mid], artifact=None),
+        is_paused=lambda: False,
+    )
+    monkeypatch.setattr(
+        config_manager, "get_config_manager", lambda: SimpleNamespace(load=lambda: cfg)
+    )
+    monkeypatch.setattr(family_router, "get_orchestration_store", lambda: jobs)
+    monkeypatch.setattr(family_router, "get_pipeline_queue_store", lambda: pipeline)
+    res = family_router.list_family_queue(
+        family_router.FamilyReviewStore(root=orch_dir)
+    )
+    assert [row["media_id"] for row in res["items"]] == ["keep-me"]
+
+
+def test_hash_cache_and_cpu_gated_prehash(tmp_path, monkeypatch):
+    import hashlib
+    import threading
+
+    from mkv_episode_matcher.backend import family_scan as fs
+
+    cache_path = tmp_path / "orchestration" / "family-hash-cache.json"
+    movie = tmp_path / "movie.mkv"
+    movie.write_bytes(b"first-content-123456")
+    expected = hashlib.sha256(b"first-content-123456").hexdigest()
+    stop = threading.Event()
+
+    # First call computes & caches digest; second call hits cache immediately.
+    assert fs._hash_file_cached(movie, cache_path, stop) == expected
+    assert fs._lookup_cached_hash(movie, cache_path) == expected
+
+    # Modifying size invalidates cache and recomputes digest.
+    movie.write_bytes(b"updated-longer-content-987654321")
+    updated_expected = hashlib.sha256(b"updated-longer-content-987654321").hexdigest()
+    assert fs._lookup_cached_hash(movie, cache_path) is None
+    assert fs._hash_file_cached(movie, cache_path, stop) == updated_expected
+
+    # Pre-hasher skips when CPU >= threshold or active hash is running, and caches when idle.
+    preview, _, staging = _preview(tmp_path)
+    jobs = OrchestrationStore(tmp_path / "jobs.sqlite3")
+    job = jobs.create_job(preview, idempotency_key="prehash-job")
+    fp = re.search(r"/([0-9a-f]{16})/", job.preview["jobs"][0]["staging_destination"])[
+        1
+    ]
+    jobs.authorize(
+        job.job_id,
+        expected_plan_sha256=job.plan_sha256,
+        idempotency_key="prehash-auth",
+    )
+    jobs.queue(job.job_id, idempotency_key="prehash-queue")
+    jobs.claim_for_dispatch(job.job_id, idempotency_key="prehash-run")
+    jobs.register_family_scan_inputs(job.job_id, ((fp, "prehash-item"),))
+    jobs.complete(job.job_id, idempotency_key="prehash-done", completed_count=1)
+
+    staged_mkv = staging / "prehash-item.mkv"
+    staged_mkv.write_bytes(b"prehash-synthetic-mkv")
+    rip_json = tmp_path / "prehash.rip.json"
+    rip_json.write_text(
+        json.dumps({
+            "mode": "verified-rip-contract",
+            "media_id": "prehash-item",
+            "source_path": str(staged_mkv),
+            "source_size_bytes": staged_mkv.stat().st_size,
+            "disc_fingerprint": fp,
+        }),
+        encoding="utf-8",
+    )
+    id_json = tmp_path / "prehash.id.json"
+    id_json.write_text(
+        json.dumps({
+            "mode": "identified-episode-contract",
+            "source_path": str(staged_mkv),
+            "family_main_feature": True,
+        }),
+        encoding="utf-8",
+    )
+    item = SimpleNamespace(
+        media_id="prehash-item",
+        stage="transcode",
+        state="queued",
+        artifact=build_artifact("identify", id_json),
+    )
+    pipeline = SimpleNamespace(
+        get=lambda _: item,
+        rip_artifact=lambda _: build_artifact("rip", rip_json),
+        is_paused=lambda: False,
+    )
+    worker = FamilyScanWorker(jobs, pipeline)
+    cfg = SimpleNamespace(
+        automatic_processing_enabled=True,
+        automatic_family_scan=True,
+        rip_output_root=staging,
+        deletion_staging_root=None,
+        cache_dir=tmp_path / "cache",
+    )
+    worker_cache = cfg.cache_dir.parent / "orchestration" / "family-hash-cache.json"
+
+    monkeypatch.setattr(fs, "_cpu_busy_pct", lambda: 90.0)
+    assert worker.prehash_one(cfg) is False
+    assert fs._lookup_cached_hash(staged_mkv, worker_cache) is None
+
+    monkeypatch.setattr(fs, "_cpu_busy_pct", lambda: 20.0)
+    worker._active_hashing.set()
+    assert worker.prehash_one(cfg) is False
+    worker._active_hashing.clear()
+
+    assert worker.prehash_one(cfg) is True
+    assert (
+        fs._lookup_cached_hash(staged_mkv, worker_cache)
+        == hashlib.sha256(b"prehash-synthetic-mkv").hexdigest()
+    )
+    assert worker.prehash_one(cfg) is False  # Already cached.
+
+
+def test_three_level_family_scan_mode_precedence_and_tv_disc_scope(
+    tmp_path, monkeypatch
+):
+    from mkv_episode_matcher.backend.routers import family as family_router
+
+    store = OrchestrationStore(tmp_path / "jobs.sqlite3")
+    preview, _, _ = _preview(tmp_path)
+    job = store.create_job(preview, idempotency_key="scan-mode-test-01")
+    fp = re.search(r"/([0-9a-f]{16})/", job.preview["jobs"][0]["staging_destination"])[
+        1
+    ]
+    ep1 = f"show--disc-01-{fp}-title-000"
+    ep2 = f"show--disc-01-{fp}-title-001"
+    store.register_family_scan_inputs(job.job_id, ((fp, ep1), (fp, ep2)))
+
+    # 1. Global default when no disc or video override exists.
+    assert store.resolve_family_scan_mode(job.job_id, ep1, default_mode="balanced") == (
+        "balanced",
+        "default",
+    )
+
+    # 2. Disc override applies to all episodes on the disc.
+    assert store.set_family_scan_mode_for_disc(job.job_id, fp, "fast_vision") is True
+    assert store.resolve_family_scan_mode(job.job_id, ep1, default_mode="balanced") == (
+        "fast_vision",
+        "disc",
+    )
+    assert store.resolve_family_scan_mode(job.job_id, ep2, default_mode="balanced") == (
+        "fast_vision",
+        "disc",
+    )
+
+    # 3. Single-video override only affects that episode.
+    assert store.set_family_scan_mode_for_video(job.job_id, ep1, "audio_only") is True
+    assert store.resolve_family_scan_mode(job.job_id, ep1, default_mode="balanced") == (
+        "audio_only",
+        "video",
+    )
+    assert store.resolve_family_scan_mode(job.job_id, ep2, default_mode="balanced") == (
+        "fast_vision",
+        "disc",
+    )
+
+    # 4. API route with scope="disc" clears per-video overrides across the TV disc.
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        family_router,
+        "get_config_manager",
+        lambda: SimpleNamespace(
+            load=lambda: SimpleNamespace(
+                automatic_family_scan=True,
+                family_scan_mode="balanced",
+            )
+        ),
+    )
+    monkeypatch.setattr(family_router, "get_orchestration_store", lambda: store)
+    resp = family_router.update_family_queue_scan_mode(
+        job.job_id,
+        ep2,
+        family_router.UpdateQueueScanModeRequest(
+            scan_mode="split_dialogue_vision", scope="disc"
+        ),
+    )
+    assert resp["updated"] is True
+    assert resp["scan_mode"] == "split_dialogue_vision"
+    assert store.resolve_family_scan_mode(job.job_id, ep1, default_mode="balanced") == (
+        "split_dialogue_vision",
+        "disc",
+    )
+    assert store.resolve_family_scan_mode(job.job_id, ep2, default_mode="balanced") == (
+        "split_dialogue_vision",
+        "disc",
+    )
+
+    rows = store.list_family_scan_queue(default=True, default_mode="balanced")
+    assert all(
+        r["scan_mode"] == "split_dialogue_vision" and r["scan_mode_source"] == "disc"
+        for r in rows
+    )
+    assert all(r["video_scan_mode"] is None for r in rows)
+
+
+def test_sqlite_migration_adds_scan_mode_columns_to_existing_db(tmp_path):
+    import sqlite3
+
+    db_path = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(db_path) as db:
+        db.executescript(
+            """
+            CREATE TABLE jobs (
+                job_id TEXT PRIMARY KEY,
+                plan_sha256 TEXT NOT NULL,
+                preview_json TEXT NOT NULL,
+                state TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                authorization_sha256 TEXT,
+                executor_attached INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE job_pipeline_settings (
+                job_id TEXT PRIMARY KEY,
+                content_hint TEXT,
+                handbrake_profile_id TEXT,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE family_scan_preferences (
+                job_id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                enabled INTEGER NOT NULL,
+                PRIMARY KEY (job_id, fingerprint)
+            );
+            CREATE TABLE family_scan_inputs (
+                job_id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                media_id TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'waiting',
+                PRIMARY KEY (job_id, media_id)
+            );
+            """
+        )
+    OrchestrationStore(db_path)
+    with sqlite3.connect(db_path) as db:
+        for table, col in (
+            ("job_pipeline_settings", "family_scan_mode"),
+            ("family_scan_preferences", "scan_mode"),
+            ("family_scan_inputs", "scan_mode"),
+        ):
+            cols = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+            assert col in cols

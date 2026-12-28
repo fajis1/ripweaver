@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field, TypeAdapter, ValidationError
 
@@ -45,6 +45,225 @@ MAX_ALIGN_CLIP_MS = 120_000
 _SPEECH = re.compile(r"\w")
 _WORKER_STAGES = frozenset({"audio", "transcribe", "align", "refine", "write"})
 _ERROR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+_REMOTE_RETRY_DELAYS: tuple[float, ...] = (3.0, 10.0)
+_VISION_RETRY_DELAYS: tuple[float, ...] = (5.0, 15.0)
+
+
+def _clamp_remote_words(
+    rows: list[dict[str, object]],
+    clip_sec: float,
+    *,
+    max_overshoot: float = 0.5,
+) -> list[dict[str, object]]:
+    """Clamp minor codec/boundary overshoot (<= 0.5s) while leaving wild errors intact."""
+    clamped: list[dict[str, object]] = []
+    prev_start = 0.0
+    for row in rows:
+        raw_start = row.get("start")
+        raw_end = row.get("end")
+        if (
+            isinstance(raw_start, bool)
+            or isinstance(raw_end, bool)
+            or not isinstance(raw_start, int | float)
+            or not isinstance(raw_end, int | float)
+        ):
+            clamped.append(dict(row))
+            continue
+        start = float(raw_start)
+        end = float(raw_end)
+        if not (math.isfinite(start) and math.isfinite(end)):
+            clamped.append(dict(row))
+            continue
+        if end > clip_sec + max_overshoot or start > clip_sec + max_overshoot:
+            # Leave wildly out-of-range timings untouched so _read_words rejects them.
+            clamped.append(dict(row))
+            continue
+        start = min(clip_sec, max(prev_start, start))
+        end = min(clip_sec, max(start, end))
+        updated = dict(row)
+        updated["start"] = start
+        updated["end"] = end
+        clamped.append(updated)
+        prev_start = start
+    return clamped
+
+
+FamilyScanMode = Literal[
+    "split_dialogue_vision",
+    "balanced",
+    "fast_vision",
+    "thorough",
+    "audio_only",
+]
+
+
+@dataclass(frozen=True)
+class ScanModeSpec:
+    frame_step_ms: int
+    window_ms: int
+    include_vision: bool
+    dedup_frames: bool = False
+    split_passes: bool = False
+
+
+SCAN_MODE_SPECS: dict[str, ScanModeSpec] = {
+    "thorough": ScanModeSpec(
+        frame_step_ms=1000,
+        window_ms=6_000,
+        include_vision=True,
+        dedup_frames=False,
+        split_passes=False,
+    ),
+    "balanced": ScanModeSpec(
+        frame_step_ms=2000,
+        window_ms=12_000,
+        include_vision=True,
+        dedup_frames=True,
+        split_passes=False,
+    ),
+    "fast_vision": ScanModeSpec(
+        frame_step_ms=3000,
+        window_ms=18_000,
+        include_vision=True,
+        dedup_frames=True,
+        split_passes=False,
+    ),
+    "split_dialogue_vision": ScanModeSpec(
+        frame_step_ms=2000,
+        window_ms=12_000,
+        include_vision=True,
+        dedup_frames=True,
+        split_passes=True,
+    ),
+    "audio_only": ScanModeSpec(
+        frame_step_ms=0,
+        window_ms=CHUNK_MS,
+        include_vision=False,
+        dedup_frames=False,
+        split_passes=False,
+    ),
+}
+
+
+def _filter_static_and_dark_frames(
+    frames_with_ts: list[tuple[Path, int]],
+    *,
+    dark_luma: float = 12.0,
+    diff_luma: float = 5.5,
+) -> list[tuple[Path, int]]:
+    """Drop near-black and visually near-identical consecutive frames."""
+    if not frames_with_ts:
+        return []
+    try:
+        import numpy as np
+        from PIL import Image
+    except ImportError:
+        return list(frames_with_ts)
+    kept: list[tuple[Path, int]] = []
+    prev_thumb = None
+    for path, ts_ms in frames_with_ts:
+        try:
+            with Image.open(path) as img:
+                thumb = np.asarray(img.convert("L").resize((32, 18)), dtype=np.float32)
+        except Exception:
+            # Keep unreadable/placeholder frames (e.g. synthetic test bytes).
+            kept.append((path, ts_ms))
+            continue
+        if float(thumb.mean()) < dark_luma:
+            continue
+        if (
+            prev_thumb is not None
+            and float(np.abs(thumb - prev_thumb).mean()) < diff_luma
+        ):
+            continue
+        kept.append((path, ts_ms))
+        prev_thumb = thumb
+    return kept
+
+
+def resolve_scan_mode_spec(mode: str | None) -> tuple[str, ScanModeSpec]:
+    normalized = (mode or "balanced").strip().lower()
+    if normalized not in SCAN_MODE_SPECS:
+        return "balanced", SCAN_MODE_SPECS["balanced"]
+    return normalized, SCAN_MODE_SPECS[normalized]
+
+
+def _write_scan_chunk_checkpoint(
+    path: Path,
+    findings: list[Finding],
+    words: list[TimedWord],
+    *,
+    scan_mode: str = "thorough",
+) -> None:
+    if path.is_symlink():
+        raise FamilyFilterError("Invalid Family scan checkpoint")
+    payload = json.dumps(
+        {
+            "scan_mode": scan_mode,
+            "findings": [item.model_dump() for item in findings],
+            "words": [
+                {
+                    "text": w.text,
+                    "start_ms": w.start_ms,
+                    "end_ms": w.end_ms,
+                    "aligned": w.aligned,
+                }
+                for w in words
+            ],
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, suffix=".partial", delete=False) as temp:
+        staged = Path(temp.name)
+        temp.write(payload)
+    try:
+        staged.replace(path)
+    except OSError:
+        staged.unlink(missing_ok=True)
+        raise
+
+
+def _read_scan_chunk_checkpoint(
+    path: Path, duration: int, *, require_vision: bool = True
+) -> tuple[list[Finding], list[TimedWord]] | None:
+    if not path.exists() or path.is_symlink() or not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        cached_mode = str(raw.get("scan_mode", "thorough"))
+        if require_vision and cached_mode == "audio_only":
+            return None
+        raw_findings = raw.get("findings")
+        raw_words = raw.get("words")
+        if not isinstance(raw_findings, list) or not isinstance(raw_words, list):
+            return None
+        findings = [Finding.model_validate(item) for item in raw_findings]
+        words: list[TimedWord] = []
+        prev_start = 0
+        for item in raw_words:
+            if not isinstance(item, dict):
+                return None
+            text = item.get("text")
+            s = item.get("start_ms")
+            e = item.get("end_ms")
+            aligned = item.get("aligned")
+            if (
+                not isinstance(text, str)
+                or not text
+                or type(s) is not int
+                or type(e) is not int
+                or type(aligned) is not bool
+                or not (prev_start <= s <= e <= duration)
+            ):
+                return None
+            words.append(TimedWord(text=text, start_ms=s, end_ms=e, aligned=aligned))
+            prev_start = s
+        return findings, words
+    except (OSError, UnicodeDecodeError, ValidationError, ValueError):
+        return None
 
 
 class LocalWord(FamilyRecord):
@@ -320,6 +539,8 @@ def _window_findings(
     words: list[TimedWord],
     start: int,
     duration_ms: int,
+    frame_step_ms: int = 1000,
+    frame_timestamps_ms: list[int] | None = None,
 ) -> list[Finding]:
     findings = []
     for index, hit in enumerate(result.dialogue):
@@ -337,13 +558,22 @@ def _window_findings(
                 uncertain=uncertain,
             )
         )
+    step = frame_step_ms if frame_step_ms > 0 else 1000
     for index, hit in enumerate(result.scenes):
+        if frame_timestamps_ms:
+            i_first = max(0, min(len(frame_timestamps_ms) - 1, hit.first))
+            i_last = max(i_first, min(len(frame_timestamps_ms) - 1, hit.last))
+            t_first = frame_timestamps_ms[i_first]
+            t_last = frame_timestamps_ms[i_last]
+        else:
+            t_first = start + hit.first * step
+            t_last = start + hit.last * step
         findings.append(
             Finding(
                 finding_id=f"scene-{start}-{index}",
                 category="sexual_scene",
-                start_ms=max(0, start + hit.first * 1000 - 1000),
-                end_ms=min(duration_ms, start + hit.last * 1000 + 2000),
+                start_ms=max(0, t_first - step),
+                end_ms=min(duration_ms, t_last + 2 * step),
                 uncertain=hit.uncertain,
             )
         )
@@ -407,6 +637,8 @@ class LocalMovieAnalysis:
         remote_align_enabled: bool = True,
         fallback_local: bool = True,
         remote_ollama_url: str | None = None,
+        vision_model: str | None = None,
+        scan_mode: FamilyScanMode = "thorough",
     ):
         if timing_python is None and not remote_asr_url:
             raise FamilyFilterError(
@@ -425,6 +657,10 @@ class LocalMovieAnalysis:
         self.remote_align_enabled = remote_align_enabled
         self.fallback_local = fallback_local
         self.remote_ollama_url = remote_ollama_url
+        self.vision_model = vision_model
+        normalized_mode, spec = resolve_scan_mode_spec(scan_mode)
+        self.scan_mode = normalized_mode
+        self._scan_spec = spec
 
     @contextmanager
     def _timing_process(self, attempt: Path) -> Iterator[_LazyTimingSession]:
@@ -466,7 +702,7 @@ class LocalMovieAnalysis:
                     progress(end, duration)
         return sorted(transcript, key=lambda word: word.start_ms)
 
-    def scan(
+    def scan(  # noqa: C901
         self,
         source: Path,
         attempt: Path,
@@ -476,41 +712,89 @@ class LocalMovieAnalysis:
         video_index: int,
         progress_callback: Callable[[str, float], None] | None = None,
         words_out: list[TimedWord] | None = None,
+        checkpoint_root: Path | None = None,
     ) -> tuple[Finding, ...]:
         attempt = attempt.resolve()
         deadline = time.monotonic() + _MAX_SCAN_SECONDS
         findings = []
         total_chunks = max(1, math.ceil(duration / CHUNK_MS))
+        if checkpoint_root is not None:
+            checkpoint_root = checkpoint_root.resolve()
+            checkpoint_root.mkdir(parents=True, exist_ok=True)
         with (
-            LocalVision(base_url=self.remote_ollama_url) as vision,
+            LocalVision(
+                base_url=self.remote_ollama_url, model=self.vision_model
+            ) as vision,
             self._timing_process(attempt) as timing,
         ):
             vision.check()
-            for idx, start in enumerate(range(0, duration, CHUNK_MS)):
-                if progress_callback is not None:
-                    progress_callback(
-                        f"Transcribing audio chunk {idx + 1}/{total_chunks}…",
-                        round(5.0 + (idx / total_chunks) * 90.0, 1),
-                    )
-                chunk_findings, chunk_words = self._scan_chunk_with_words(
+            if self._scan_spec.split_passes:
+                return self._scan_split_passes(
                     timing,
                     vision,
                     source,
                     attempt,
-                    start=start,
                     duration=duration,
                     audio_index=audio_index,
                     video_index=video_index,
                     deadline=deadline,
-                    chunk_index=idx,
-                    total_chunks=total_chunks,
                     progress_callback=progress_callback,
+                    words_out=words_out,
+                    checkpoint_root=checkpoint_root,
                 )
+            for idx, start in enumerate(range(0, duration, CHUNK_MS)):
+                chunk_end = min(start + CHUNK_MS, duration)
+                ckpt_path = (
+                    checkpoint_root / f"scan-chunk-{start:09d}.json"
+                    if checkpoint_root is not None
+                    else None
+                )
+                cached = (
+                    _read_scan_chunk_checkpoint(
+                        ckpt_path,
+                        duration,
+                        require_vision=self._scan_spec.include_vision,
+                    )
+                    if ckpt_path is not None
+                    else None
+                )
+                if cached is not None:
+                    chunk_findings, owned = cached
+                    if progress_callback is not None:
+                        progress_callback(
+                            f"Resuming chunk {idx + 1}/{total_chunks} (cached)…",
+                            round(5.0 + ((idx + 1) / total_chunks) * 90.0, 1),
+                        )
+                else:
+                    if progress_callback is not None:
+                        progress_callback(
+                            f"Transcribing audio chunk {idx + 1}/{total_chunks}…",
+                            round(5.0 + (idx / total_chunks) * 90.0, 1),
+                        )
+                    chunk_findings, chunk_words = self._scan_chunk_with_words(
+                        timing,
+                        vision,
+                        source,
+                        attempt,
+                        start=start,
+                        duration=duration,
+                        audio_index=audio_index,
+                        video_index=video_index,
+                        deadline=deadline,
+                        chunk_index=idx,
+                        total_chunks=total_chunks,
+                        progress_callback=progress_callback,
+                    )
+                    owned = owned_chunk_words(chunk_words, start, chunk_end)
+                    if ckpt_path is not None:
+                        _write_scan_chunk_checkpoint(
+                            ckpt_path,
+                            chunk_findings,
+                            owned,
+                            scan_mode=self.scan_mode,
+                        )
                 findings.extend(chunk_findings)
                 if words_out is not None:
-                    owned = owned_chunk_words(
-                        chunk_words, start, min(start + CHUNK_MS, duration)
-                    )
                     merge_chunk_words(words_out, owned)
                 if len(findings) > 5000:
                     raise FamilyFilterError(
@@ -546,32 +830,41 @@ class LocalMovieAnalysis:
             self._extract_audio(source, left, right, audio_index, wav)
             words: list[TimedWord] | None = None
             if self.remote_asr_url:
-                try:
-                    remote = transcribe_remote_audio(
-                        self.remote_asr_url,
-                        wav,
-                        model=self.remote_asr_model,
-                        language="en",
-                        verbose_words=True,
-                        project_id="ripweaver",
-                        timeout=300.0,
-                    )
-                    serialized = [
-                        {
-                            "text": row["text"],
-                            "start": row["start"],
-                            "end": row["end"],
-                            "aligned": False,
-                        }
-                        for row in remote["words"]
-                    ]
-                    timed.write_text(json.dumps(serialized), encoding="utf-8")
-                    words = _read_words(timed, left, right)
-                except (ExternalAIError, FamilyFilterError, OSError):
-                    if not (self.fallback_local and self.command is not None):
-                        raise FamilyFilterError(
-                            "External ASR transcription failed and local fallback is unavailable"
-                        ) from None
+                for attempt_idx in range(len(_REMOTE_RETRY_DELAYS) + 1):
+                    try:
+                        remote = transcribe_remote_audio(
+                            self.remote_asr_url,
+                            wav,
+                            model=self.remote_asr_model,
+                            language="en",
+                            verbose_words=True,
+                            project_id="ripweaver",
+                            timeout=300.0,
+                        )
+                        serialized = _clamp_remote_words(
+                            [
+                                {
+                                    "text": row["text"],
+                                    "start": row["start"],
+                                    "end": row["end"],
+                                    "aligned": False,
+                                }
+                                for row in remote["words"]
+                            ],
+                            max(0.0, (right - left) / 1000.0),
+                        )
+                        timed.write_text(json.dumps(serialized), encoding="utf-8")
+                        words = _read_words(timed, left, right)
+                        break
+                    except (ExternalAIError, FamilyFilterError, OSError):
+                        if attempt_idx < len(_REMOTE_RETRY_DELAYS):
+                            self._check_stop(deadline)
+                            self.stop.wait(_REMOTE_RETRY_DELAYS[attempt_idx])
+                            continue
+                        if not (self.fallback_local and self.command is not None):
+                            raise FamilyFilterError(
+                                "External ASR transcription failed and local fallback is unavailable"
+                            ) from None
             if words is None:
                 proc = self._ensure_process(timing, start)
                 words = self._run_worker_request(
@@ -653,15 +946,54 @@ class LocalMovieAnalysis:
             audio_index=audio_index,
             deadline=deadline,
         )
+        spec = self._scan_spec
         if progress_callback is not None:
+            label = (
+                f"Analyzing dialogue only ({chunk_index + 1}/{total_chunks})…"
+                if not spec.include_vision
+                else f"Analyzing scenes & dialogue [{self.scan_mode}] ({chunk_index + 1}/{total_chunks})…"
+            )
             progress_callback(
-                f"Analyzing scenes & dialogue ({chunk_index + 1}/{total_chunks})…",
+                label,
                 round(5.0 + ((chunk_index + 0.5) / total_chunks) * 90.0, 1),
             )
+        if not spec.include_vision:
+            return self._scan_chunk_dialogue_only(
+                timing,
+                vision,
+                source,
+                attempt,
+                words=words,
+                start=start,
+                duration=duration,
+                audio_index=audio_index,
+                deadline=deadline,
+            )
+        if spec.dedup_frames:
+            return self._scan_chunk_dedup(
+                timing,
+                vision,
+                source,
+                attempt,
+                words=words,
+                start=start,
+                duration=duration,
+                audio_index=audio_index,
+                video_index=video_index,
+                step_ms=spec.frame_step_ms,
+                deadline=deadline,
+            )
         findings = []
-        for window in range(start, min(start + CHUNK_MS, duration), WINDOW_MS):
+        step_ms = spec.frame_step_ms
+        step_sec = max(1, step_ms // 1000)
+        select_expr = (
+            "select='isnan(prev_selected_t)+gt(floor(t),floor(prev_selected_t))',scale=320:-2"
+            if step_sec == 1
+            else f"select='isnan(prev_selected_t)+gt(floor(t/{step_sec}),floor(prev_selected_t/{step_sec}))',scale=320:-2"
+        )
+        for window in range(start, min(start + CHUNK_MS, duration), spec.window_ms):
             self._check_stop(deadline)
-            end = min(window + WINDOW_MS, duration)
+            end = min(window + spec.window_ms, duration)
             nearby_indices = [
                 index
                 for index, word in enumerate(words)
@@ -669,7 +1001,7 @@ class LocalMovieAnalysis:
             ]
             nearby = [words[index] for index in nearby_indices]
             with TemporaryDirectory(prefix="frames-", dir=attempt) as working:
-                count = math.ceil((end - window) / 1000)
+                count = max(1, math.ceil((end - window) / step_ms))
                 directory = Path(working)
                 _extract(
                     self.ffmpeg,
@@ -681,7 +1013,7 @@ class LocalMovieAnalysis:
                         f"0:{video_index}",
                         "-an",
                         "-vf",
-                        "select='isnan(prev_selected_t)+gt(floor(t),floor(prev_selected_t))',scale=320:-2",
+                        select_expr,
                         "-fps_mode",
                         "passthrough",
                         "-frames:v",
@@ -694,9 +1026,13 @@ class LocalMovieAnalysis:
                     ],
                 )
                 frames = sorted(directory.glob("frame-*.jpg"))
-                if len(frames) != count:
+                if (step_sec == 1 and len(frames) != count) or (
+                    step_sec > 1 and not (1 <= len(frames) <= count)
+                ):
                     raise FamilyFilterError("A visual window is missing sampled frames")
-                result = vision.classify(frames, [word.text for word in nearby])
+                result = self._classify_with_retry(
+                    vision, frames, [word.text for word in nearby], deadline
+                )
             if result.dialogue:
                 # Nyra tightens only the words a dialogue hit actually names.
                 words = self._tighten_hits(
@@ -711,7 +1047,66 @@ class LocalMovieAnalysis:
                     deadline=deadline,
                 )
                 nearby = [words[index] for index in nearby_indices]
-            findings.extend(_window_findings(result, nearby, window, duration))
+            if step_ms == 1000:
+                findings.extend(_window_findings(result, nearby, window, duration))
+            else:
+                findings.extend(
+                    _window_findings(result, nearby, window, duration, step_ms)
+                )
+        return findings, words
+
+    def _scan_chunk_dialogue_only(
+        self,
+        timing,
+        vision: LocalVision,
+        source: Path,
+        attempt: Path,
+        *,
+        words: list[TimedWord],
+        start: int,
+        duration: int,
+        audio_index: int,
+        deadline: float,
+    ) -> tuple[list[Finding], list[TimedWord]]:
+        findings: list[Finding] = []
+        chunk_end = min(start + CHUNK_MS, duration)
+        eligible = [
+            index
+            for index, word in enumerate(words)
+            if word.end_ms >= start - 1000 and word.start_ms < chunk_end + 1000
+        ]
+        batch_size = 400
+        for offset in range(0, len(eligible), batch_size):
+            self._check_stop(deadline)
+            batch_indices = eligible[offset : offset + batch_size]
+            batch_words = [words[index] for index in batch_indices]
+            if not batch_words:
+                continue
+            result = self._classify_dialogue_with_retry(
+                vision, [word.text for word in batch_words], deadline
+            )
+            if result.dialogue:
+                words = self._tighten_hits(
+                    timing,
+                    source,
+                    attempt,
+                    words=words,
+                    nearby_indices=batch_indices,
+                    hits=result.dialogue,
+                    duration=duration,
+                    audio_index=audio_index,
+                    deadline=deadline,
+                )
+                batch_words = [words[index] for index in batch_indices]
+            window_start = max(start, batch_words[0].start_ms)
+            findings.extend(
+                _window_findings(
+                    WindowFindings(dialogue=result.dialogue, scenes=()),
+                    batch_words,
+                    window_start,
+                    duration,
+                )
+            )
         return findings, words
 
     def _tighten_hits(
@@ -741,16 +1136,21 @@ class LocalMovieAnalysis:
             words[selected[-1]].end_ms + SCAN_ALIGN_PADDING_MS,
             left + MAX_ALIGN_CLIP_MS,
         )
-        return self._align_range(
-            timing,
-            source,
-            attempt,
-            words=words,
-            left=left,
-            right=right,
-            audio_index=audio_index,
-            deadline=deadline,
-        )
+        try:
+            return self._align_range(
+                timing,
+                source,
+                attempt,
+                words=words,
+                left=left,
+                right=right,
+                audio_index=audio_index,
+                deadline=deadline,
+            )
+        except FamilyFilterError:
+            # Keep unaligned words (conservatively marked uncertain with wider padding)
+            # instead of aborting an entire multi-hour movie scan on one alignment clip.
+            return words
 
     def _align_range(
         self,
@@ -858,6 +1258,340 @@ class LocalMovieAnalysis:
             self.stop.wait(0.25)
         return _read_words(timed, left, right)
 
+    def _classify_with_retry(
+        self,
+        vision: LocalVision,
+        frames: list[Path],
+        words: list[str],
+        deadline: float,
+    ) -> WindowFindings:
+        for attempt_idx in range(len(_VISION_RETRY_DELAYS) + 1):
+            self._check_stop(deadline)
+            try:
+                return vision.classify(frames, words)
+            except FamilyFilterError:
+                if attempt_idx >= len(_VISION_RETRY_DELAYS):
+                    raise
+                self.stop.wait(_VISION_RETRY_DELAYS[attempt_idx])
+        raise FamilyFilterError("Vision classification failed")
+
+    def _extract_chunk_frames(
+        self,
+        source: Path,
+        directory: Path,
+        *,
+        start: int,
+        chunk_end: int,
+        video_index: int,
+        step_ms: int,
+    ) -> list[tuple[Path, int]]:
+        step_sec = max(1, step_ms // 1000)
+        select_expr = (
+            "select='isnan(prev_selected_t)+gt(floor(t),floor(prev_selected_t))',scale=320:-2"
+            if step_sec == 1
+            else f"select='isnan(prev_selected_t)+gt(floor(t/{step_sec}),floor(prev_selected_t/{step_sec}))',scale=320:-2"
+        )
+        max_frames = max(1, math.ceil((chunk_end - start) / step_ms))
+        _extract(
+            self.ffmpeg,
+            source,
+            start,
+            chunk_end - start,
+            [
+                "-map",
+                f"0:{video_index}",
+                "-an",
+                "-vf",
+                select_expr,
+                "-fps_mode",
+                "passthrough",
+                "-frames:v",
+                str(max_frames),
+                "-c:v",
+                "mjpeg",
+                "-q:v",
+                "5",
+                str(directory / "frame-%03d.jpg"),
+            ],
+        )
+        raw_frames = sorted(directory.glob("frame-*.jpg"))
+        frames_with_ts = [
+            (frame, min(chunk_end, start + idx * step_ms))
+            for idx, frame in enumerate(raw_frames)
+        ]
+        return _filter_static_and_dark_frames(frames_with_ts)
+
+    def _scan_chunk_dedup(
+        self,
+        timing,
+        vision: LocalVision,
+        source: Path,
+        attempt: Path,
+        *,
+        words: list[TimedWord],
+        start: int,
+        duration: int,
+        audio_index: int,
+        video_index: int,
+        step_ms: int,
+        deadline: float,
+    ) -> tuple[list[Finding], list[TimedWord]]:
+        chunk_end = min(start + CHUNK_MS, duration)
+        with TemporaryDirectory(prefix="cframes-", dir=attempt) as working:
+            unique_frames = self._extract_chunk_frames(
+                source,
+                Path(working),
+                start=start,
+                chunk_end=chunk_end,
+                video_index=video_index,
+                step_ms=step_ms,
+            )
+            if not unique_frames:
+                return self._scan_chunk_dialogue_only(
+                    timing,
+                    vision,
+                    source,
+                    attempt,
+                    words=words,
+                    start=start,
+                    duration=duration,
+                    audio_index=audio_index,
+                    deadline=deadline,
+                )
+            findings: list[Finding] = []
+            batch_size = 6
+            for offset in range(0, len(unique_frames), batch_size):
+                self._check_stop(deadline)
+                batch = unique_frames[offset : offset + batch_size]
+                batch_paths = [p for p, _ in batch]
+                batch_ts = [ts for _, ts in batch]
+                win_start = batch_ts[0]
+                win_end = min(duration, batch_ts[-1] + step_ms)
+                nearby_indices = [
+                    index
+                    for index, word in enumerate(words)
+                    if word.end_ms >= win_start - 1000
+                    and word.start_ms < win_end + 1000
+                ]
+                nearby = [words[index] for index in nearby_indices]
+                result = self._classify_with_retry(
+                    vision, batch_paths, [w.text for w in nearby], deadline
+                )
+                if result.dialogue:
+                    words = self._tighten_hits(
+                        timing,
+                        source,
+                        attempt,
+                        words=words,
+                        nearby_indices=nearby_indices,
+                        hits=result.dialogue,
+                        duration=duration,
+                        audio_index=audio_index,
+                        deadline=deadline,
+                    )
+                    nearby = [words[index] for index in nearby_indices]
+                findings.extend(
+                    _window_findings(
+                        result,
+                        nearby,
+                        win_start,
+                        duration,
+                        frame_step_ms=step_ms,
+                        frame_timestamps_ms=batch_ts,
+                    )
+                )
+            return findings, words
+
+    def _scan_split_passes(  # noqa: C901
+        self,
+        timing,
+        vision: LocalVision,
+        source: Path,
+        attempt: Path,
+        *,
+        duration: int,
+        audio_index: int,
+        video_index: int,
+        deadline: float,
+        progress_callback: Callable[[str, float], None] | None,
+        words_out: list[TimedWord] | None,
+        checkpoint_root: Path | None,
+    ) -> tuple[Finding, ...]:
+        chunk_starts = list(range(0, duration, CHUNK_MS))
+        total_chunks = max(1, len(chunk_starts))
+        chunk_words_map: dict[int, list[TimedWord]] = {}
+        all_findings: list[Finding] = []
+        step_ms = self._scan_spec.frame_step_ms
+
+        # Pass 1: transcribe all chunks sequentially so ASR stays warm in VRAM.
+        for idx, start in enumerate(chunk_starts):
+            self._check_stop(deadline)
+            chunk_end = min(start + CHUNK_MS, duration)
+            ckpt = (
+                checkpoint_root / f"audio-chunk-{start:09d}.json"
+                if checkpoint_root is not None
+                else None
+            )
+            cached = (
+                _read_scan_chunk_checkpoint(ckpt, duration, require_vision=False)
+                if ckpt is not None
+                else None
+            )
+            if cached is not None:
+                chunk_words_map[start] = cached[1]
+            else:
+                if progress_callback is not None:
+                    progress_callback(
+                        f"Pass 1/3 · Transcribing audio ({idx + 1}/{total_chunks})…",
+                        round(5.0 + (idx / total_chunks) * 35.0, 1),
+                    )
+                raw_words = self._transcribe_chunk(
+                    timing,
+                    source,
+                    attempt,
+                    start=start,
+                    duration=duration,
+                    audio_index=audio_index,
+                    deadline=deadline,
+                )
+                owned = owned_chunk_words(raw_words, start, chunk_end)
+                if ckpt is not None:
+                    _write_scan_chunk_checkpoint(
+                        ckpt, [], owned, scan_mode="audio_only"
+                    )
+                chunk_words_map[start] = owned
+
+        # Pass 2: text-only dialogue classification + Nyra tightening.
+        for idx, start in enumerate(chunk_starts):
+            self._check_stop(deadline)
+            ckpt = (
+                checkpoint_root / f"dialogue-chunk-{start:09d}.json"
+                if checkpoint_root is not None
+                else None
+            )
+            cached = (
+                _read_scan_chunk_checkpoint(ckpt, duration, require_vision=False)
+                if ckpt is not None
+                else None
+            )
+            if cached is not None:
+                d_findings, d_words = cached
+            else:
+                if progress_callback is not None:
+                    progress_callback(
+                        f"Pass 2/3 · Reviewing dialogue ({idx + 1}/{total_chunks})…",
+                        round(40.0 + (idx / total_chunks) * 12.0, 1),
+                    )
+                d_findings, d_words = self._scan_chunk_dialogue_only(
+                    timing,
+                    vision,
+                    source,
+                    attempt,
+                    words=list(chunk_words_map[start]),
+                    start=start,
+                    duration=duration,
+                    audio_index=audio_index,
+                    deadline=deadline,
+                )
+                if ckpt is not None:
+                    _write_scan_chunk_checkpoint(
+                        ckpt, d_findings, d_words, scan_mode="audio_only"
+                    )
+            all_findings.extend(d_findings)
+            if words_out is not None:
+                merge_chunk_words(words_out, d_words)
+
+        # Pass 3: single-pass changing-frame vision sweep while VLM stays warm.
+        for idx, start in enumerate(chunk_starts):
+            self._check_stop(deadline)
+            chunk_end = min(start + CHUNK_MS, duration)
+            ckpt = (
+                checkpoint_root / f"vision-chunk-{start:09d}.json"
+                if checkpoint_root is not None
+                else None
+            )
+            cached = (
+                _read_scan_chunk_checkpoint(ckpt, duration, require_vision=True)
+                if ckpt is not None
+                else None
+            )
+            if cached is not None:
+                v_findings = cached[0]
+            else:
+                if progress_callback is not None:
+                    progress_callback(
+                        f"Pass 3/3 · Scanning changing frames ({idx + 1}/{total_chunks})…",
+                        round(52.0 + (idx / total_chunks) * 43.0, 1),
+                    )
+                v_findings = []
+                with TemporaryDirectory(prefix="vframes-", dir=attempt) as working:
+                    unique_frames = self._extract_chunk_frames(
+                        source,
+                        Path(working),
+                        start=start,
+                        chunk_end=chunk_end,
+                        video_index=video_index,
+                        step_ms=step_ms,
+                    )
+                    for offset in range(0, len(unique_frames), 6):
+                        self._check_stop(deadline)
+                        batch = unique_frames[offset : offset + 6]
+                        batch_paths = [p for p, _ in batch]
+                        batch_ts = [ts for _, ts in batch]
+                        result = self._classify_scenes_with_retry(
+                            vision, batch_paths, deadline
+                        )
+                        v_findings.extend(
+                            _window_findings(
+                                result,
+                                [],
+                                batch_ts[0],
+                                duration,
+                                frame_step_ms=step_ms,
+                                frame_timestamps_ms=batch_ts,
+                            )
+                        )
+                if ckpt is not None:
+                    _write_scan_chunk_checkpoint(
+                        ckpt, v_findings, [], scan_mode=self.scan_mode
+                    )
+            all_findings.extend(v_findings)
+            if len(all_findings) > 5000:
+                raise FamilyFilterError("The movie exceeded the Family finding limit")
+        return tuple(all_findings)
+
+    def _classify_scenes_with_retry(
+        self,
+        vision: LocalVision,
+        frames: list[Path],
+        deadline: float,
+    ) -> WindowFindings:
+        for attempt_idx in range(len(_VISION_RETRY_DELAYS) + 1):
+            self._check_stop(deadline)
+            try:
+                return vision.classify_scenes_only(frames)
+            except FamilyFilterError:
+                if attempt_idx >= len(_VISION_RETRY_DELAYS):
+                    raise
+                self.stop.wait(_VISION_RETRY_DELAYS[attempt_idx])
+        raise FamilyFilterError("Scene classification failed")
+
+    def _classify_dialogue_with_retry(
+        self,
+        vision: LocalVision,
+        words: list[str],
+        deadline: float,
+    ) -> WindowFindings:
+        for attempt_idx in range(len(_VISION_RETRY_DELAYS) + 1):
+            self._check_stop(deadline)
+            try:
+                return vision.classify_dialogue_only(words)
+            except FamilyFilterError:
+                if attempt_idx >= len(_VISION_RETRY_DELAYS):
+                    raise
+                self.stop.wait(_VISION_RETRY_DELAYS[attempt_idx])
+        raise FamilyFilterError("Dialogue classification failed")
+
     def _align_clip(
         self,
         timing,
@@ -871,34 +1605,48 @@ class LocalMovieAnalysis:
         deadline: float,
     ) -> list[TimedWord]:
         self._check_stop(deadline)
-        relative = [
-            {
+        clip_sec = max(0.0, (right - left) / 1000.0)
+        relative: list[dict[str, object]] = []
+        prev_rel_start = 0.0
+        for word in clip_words:
+            rel_start = min(
+                clip_sec, max(prev_rel_start, (word.start_ms - left) / 1000.0)
+            )
+            rel_end = min(clip_sec, max(rel_start, (word.end_ms - left) / 1000.0))
+            relative.append({
                 "text": word.text,
-                "start": max(0.0, (word.start_ms - left) / 1000),
-                "end": max(0.0, (word.end_ms - left) / 1000),
+                "start": rel_start,
+                "end": rel_end,
                 "aligned": word.aligned,
-            }
-            for word in clip_words
-        ]
+            })
+            prev_rel_start = rel_start
         with TemporaryDirectory(prefix="align-", dir=attempt) as working:
             wav, timed = Path(working) / "input.wav", Path(working) / "words.json"
             self._extract_audio(source, left, right, audio_index, wav)
             if self.remote_asr_url and self.remote_align_enabled:
-                try:
-                    aligned_rows = align_remote_audio(
-                        self.remote_asr_url,
-                        wav,
-                        relative,
-                        project_id="ripweaver",
-                        timeout=300.0,
-                    )
-                    timed.write_text(json.dumps(aligned_rows), encoding="utf-8")
-                    return _read_words(timed, left, right)
-                except (ExternalAIError, FamilyFilterError, OSError):
-                    if not (self.fallback_local and self.command is not None):
-                        raise FamilyFilterError(
-                            "External alignment failed and local fallback is unavailable"
-                        ) from None
+                for attempt_idx in range(len(_REMOTE_RETRY_DELAYS) + 1):
+                    try:
+                        aligned_rows = _clamp_remote_words(
+                            align_remote_audio(
+                                self.remote_asr_url,
+                                wav,
+                                relative,
+                                project_id="ripweaver",
+                                timeout=300.0,
+                            ),
+                            clip_sec,
+                        )
+                        timed.write_text(json.dumps(aligned_rows), encoding="utf-8")
+                        return _read_words(timed, left, right)
+                    except (ExternalAIError, FamilyFilterError, OSError):
+                        if attempt_idx < len(_REMOTE_RETRY_DELAYS):
+                            self._check_stop(deadline)
+                            self.stop.wait(_REMOTE_RETRY_DELAYS[attempt_idx])
+                            continue
+                        if not (self.fallback_local and self.command is not None):
+                            raise FamilyFilterError(
+                                "External alignment failed and local fallback is unavailable"
+                            ) from None
             proc = self._ensure_process(timing, left)
             return self._run_worker_request(
                 proc,

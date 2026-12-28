@@ -37,7 +37,7 @@ from mkv_episode_matcher.disc.ripweaver_catalogue import (
     RipWeaverCatalogueError,
 )
 from mkv_episode_matcher.media.family_filter import Category, FamilyFilterError
-from mkv_episode_matcher.media.ffprobe_runner import resolve_ffprobe_path
+from mkv_episode_matcher.media.ffprobe_runner import FFprobeError, resolve_ffprobe_path
 from mkv_episode_matcher.media.handbrake import (
     HandBrakeError,
     HandBrakeProfile,
@@ -124,14 +124,45 @@ def _queue_display_title(pipeline, media_id: str) -> str:
     return cleaned[:120] or media_id[:120]
 
 
+class UpdateQueueScanModeRequest(BaseModel):
+    scan_mode: (
+        Literal[
+            "split_dialogue_vision",
+            "balanced",
+            "fast_vision",
+            "thorough",
+            "audio_only",
+        ]
+        | None
+    ) = None
+    scope: Literal["video", "disc"] = "video"
+
+
 @router.get("/queue")
 def list_family_queue(store: StoreDep) -> dict[str, object]:
     cfg = get_config_manager().load()
     jobs = get_orchestration_store()
     pipeline = get_pipeline_queue_store()
-    rows = jobs.list_family_scan_queue(default=bool(cfg.automatic_family_scan))
-    items: list[dict[str, object]] = []
+    default_mode = str(getattr(cfg, "family_scan_mode", "balanced"))
+    rows = jobs.list_family_scan_queue(
+        default=bool(cfg.automatic_family_scan),
+        default_mode=default_mode,
+    )
+    visible_rows: list[dict[str, object]] = []
+    disc_counts: dict[tuple[str, str], int] = {}
     for row in rows:
+        media_id = str(row["media_id"])
+        try:
+            if pipeline.get(media_id).state == "discarded":
+                continue
+        except Exception:
+            pass
+        visible_rows.append(row)
+        key = (str(row["job_id"]), str(row["fingerprint"]))
+        disc_counts[key] = disc_counts.get(key, 0) + 1
+
+    items: list[dict[str, object]] = []
+    for row in visible_rows:
         job_id = str(row["job_id"])
         media_id = str(row["media_id"])
         fingerprint = str(row["fingerprint"])
@@ -144,6 +175,7 @@ def list_family_queue(store: StoreDep) -> dict[str, object]:
         )
         items.append({
             **row,
+            "disc_item_count": disc_counts.get((job_id, fingerprint), 1),
             "display_title": _queue_display_title(pipeline, media_id),
             "title_index": title_index,
             "session_id": session_id,
@@ -157,10 +189,56 @@ def list_family_queue(store: StoreDep) -> dict[str, object]:
         "items": items,
         "worker": {
             "automatic_family_scan": bool(cfg.automatic_family_scan),
+            "default_scan_mode": default_mode,
             "automatic_processing_enabled": bool(cfg.automatic_processing_enabled),
             "queue_paused": bool(pipeline.is_paused()),
             "blocker": get_family_scan_worker_blocker(),
         },
+    }
+
+
+@router.put("/queue/{job_id}/{media_id}/scan-mode")
+def update_family_queue_scan_mode(
+    job_id: str,
+    media_id: str,
+    body: UpdateQueueScanModeRequest,
+) -> dict[str, object]:
+    cfg = get_config_manager().load()
+    jobs = get_orchestration_store()
+    default_mode = str(getattr(cfg, "family_scan_mode", "balanced"))
+    rows = jobs.list_family_scan_queue(
+        default=bool(cfg.automatic_family_scan),
+        default_mode=default_mode,
+    )
+    match = next(
+        (
+            row
+            for row in rows
+            if str(row["job_id"]) == job_id and str(row["media_id"]) == media_id
+        ),
+        None,
+    )
+    if match is None:
+        raise HTTPException(status_code=404, detail="Family queue item not found")
+    if body.scope == "disc":
+        ok = jobs.set_family_scan_mode_for_disc(
+            job_id,
+            str(match["fingerprint"]),
+            body.scan_mode,
+            clear_video_overrides=True,
+        )
+    else:
+        ok = jobs.set_family_scan_mode_for_video(job_id, media_id, body.scan_mode)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Family queue item not found")
+    effective, source = jobs.resolve_family_scan_mode(
+        job_id, media_id, default_mode=default_mode
+    )
+    return {
+        "updated": True,
+        "scope": body.scope,
+        "scan_mode": effective,
+        "scan_mode_source": source,
     }
 
 
@@ -177,7 +255,9 @@ def retry_family_queue_item(job_id: str, media_id: str) -> dict[str, object]:
 @router.post("/queue/{job_id}/{media_id}/skip")
 def skip_family_queue_item(job_id: str, media_id: str) -> dict[str, object]:
     if not get_orchestration_store().skip_family_scan(job_id, media_id):
-        raise HTTPException(status_code=404, detail="Family queue item is not waiting")
+        raise HTTPException(
+            status_code=404, detail="Family queue item is not waiting or failed"
+        )
     clear_family_scan_progress(job_id, media_id)
     return {"skipped": True}
 
@@ -283,12 +363,24 @@ def preview_clip(
 ) -> FileResponse:
     try:
         ffmpeg = resolve_ffmpeg_path(None)
+        ffprobe: Path | None = None
+        stem_options = None
+        if mode == "edited":
+            cfg = get_config_manager().load()
+            if getattr(cfg, "family_preview_stem_mute", True):
+                stem_options = _build_stem_options(cfg)
+            try:
+                ffprobe = resolve_ffprobe_path(None)
+            except FFprobeError:
+                ffprobe = None
         clip = store.render_preview_clip(
             session_id,
             start_ms=start_ms,
             end_ms=end_ms,
             mode=mode,
             ffmpeg=ffmpeg,
+            ffprobe=ffprobe,
+            stem_options=stem_options,
         )
     except KeyError:
         raise HTTPException(status_code=404, detail="Session not found") from None
@@ -553,6 +645,23 @@ def _record_plan_after_render(
         pass
 
 
+def _build_stem_options(cfg):
+    if getattr(cfg, "family_audio_mute_mode", "full") != "stem":
+        return None
+    from mkv_episode_matcher.media.family_audio_stem import (
+        StemAudioOptions,
+        build_default_separator,
+    )
+
+    return StemAudioOptions(
+        mode="stem",
+        surround_mode=getattr(cfg, "family_surround_mute_mode", "center_only"),
+        fade_ms=int(getattr(cfg, "family_audio_fade_ms", 20)),
+        separator=build_default_separator(cfg),
+        fallback_to_full_mute=True,
+    )
+
+
 @router.post("/sessions/{session_id}/render")
 def start_render(session_id: str, body: RenderRequest, store: StoreDep) -> dict:
     try:
@@ -593,6 +702,7 @@ def start_render(session_id: str, body: RenderRequest, store: StoreDep) -> dict:
             if not body.destination_path or not body.destination_path.strip():
                 raise FamilyFilterError("Enter a destination MKV path")
             custom_dest = Path(body.destination_path)
+        stem_options = _build_stem_options(cfg)
         result = store.start_render(
             session_id,
             revision_sha256=body.revision_sha256,
@@ -608,6 +718,7 @@ def start_render(session_id: str, body: RenderRequest, store: StoreDep) -> dict:
             jellyfin_destination=jf_target,
             jellyfin_root=jf_root,
             destination_relative=dest_rel,
+            stem_options=stem_options,
         )
         _record_plan_after_render(store, session_id, body, cfg)
         return result

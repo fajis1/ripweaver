@@ -275,6 +275,20 @@ def _validate_executable_paths(config) -> dict[str, str]:
             errors["family_timing_python"] = (
                 "Select the Python executable in the timing runtime."
             )
+    if config.family_audio_sep_python is not None:
+        from mkv_episode_matcher.media.family_filter import FamilyFilterError
+        from mkv_episode_matcher.media.family_setup import separator_command
+
+        try:
+            separator_command(
+                config.family_audio_sep_python,
+                backend="auto",
+                model_filename=config.family_audio_sep_model,
+            )
+        except FamilyFilterError:
+            errors["family_audio_sep_python"] = (
+                "Select the Python executable in the audio separator runtime."
+            )
     for field, names in expected_names.items():
         path = getattr(config, field)
         if path is None:
@@ -332,7 +346,10 @@ def refresh_gemini_models():
 
 @router.get("/family/setup", dependencies=[Depends(require_local_control)])
 def get_family_setup():
-    from mkv_episode_matcher.media.family_setup import detected_timing_tools
+    from mkv_episode_matcher.media.family_setup import (
+        detected_separator_tools,
+        detected_timing_tools,
+    )
     from mkv_episode_matcher.media.family_vision import VISION_MODEL
 
     if getattr(sys, "frozen", False):
@@ -347,6 +364,13 @@ def get_family_setup():
         "detected": detected_timing_tools(),
         "timing_install_command": f"{launcher} family-filter install-timing --confirm-install",
         "vision_install_command": f"ollama pull {VISION_MODEL}",
+        "separator_detected": detected_separator_tools(),
+        "separator_install_commands": {
+            "cpu": f"{launcher} family-filter install-separator --backend cpu --confirm-install",
+            "directml": f"{launcher} family-filter install-separator --backend directml --confirm-install",
+            "cuda": f"{launcher} family-filter install-separator --backend cuda --confirm-install",
+            "coreml": f"{launcher} family-filter install-separator --backend coreml --confirm-install",
+        },
     }
 
 
@@ -384,6 +408,7 @@ class ExternalAICheckRequest(BaseModel):
     external_asr_url: str | None = None
     external_ollama_url: str | None = None
     external_llm_url: str | None = None
+    external_audio_sep_url: str | None = None
 
 
 @router.post("/external-ai/check", dependencies=[Depends(require_local_control)])
@@ -391,16 +416,23 @@ def check_external_ai_servers(request: ExternalAICheckRequest):
     """Run non-waking health and model-list probes against trusted external AI URLs."""
     from mkv_episode_matcher.core.external_ai import (
         probe_external_asr_server,
+        probe_external_audio_sep,
         probe_external_ollama,
         probe_external_openai_llm,
         validate_trusted_ai_url,
     )
 
-    result: dict[str, dict | None] = {"asr": None, "ollama": None, "llm": None}
+    result: dict[str, dict | None] = {
+        "asr": None,
+        "ollama": None,
+        "llm": None,
+        "audio_sep": None,
+    }
     for key, raw, prober in (
         ("asr", request.external_asr_url, probe_external_asr_server),
         ("ollama", request.external_ollama_url, probe_external_ollama),
         ("llm", request.external_llm_url, probe_external_openai_llm),
+        ("audio_sep", request.external_audio_sep_url, probe_external_audio_sep),
     ):
         if raw is None or not raw.strip():
             continue
