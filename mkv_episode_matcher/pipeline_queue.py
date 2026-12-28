@@ -37,6 +37,7 @@ class PipelineQueueError(RuntimeError):
 
 DOWNSTREAM_STAGES = ("identify", "transcode", "organize")
 DEFAULT_SHORT_TITLE_REVIEW_SECONDS = 150
+DEFAULT_AUTO_DELETE_SHORT_RIP_SECONDS = 60
 _MEDIA_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _RIP_BASENAME = re.compile(
@@ -264,6 +265,7 @@ def enqueue_verified_rip_results(  # noqa: C901
     expected_title_indexes_by_disc: Mapping[str, tuple[int, ...]] | None = None,
     repair_recovered_identity: bool = False,
     short_title_review_seconds: int = DEFAULT_SHORT_TITLE_REVIEW_SECONDS,
+    auto_delete_short_rip_seconds: int = 0,
 ) -> tuple[QueuedPipelineItem, ...]:
     """Convert exact verified rip results into private downstream contracts."""
 
@@ -273,6 +275,12 @@ def enqueue_verified_rip_results(  # noqa: C901
         or not 0 <= short_title_review_seconds <= 3600
     ):
         raise PipelineQueueError("Short-title review cutoff is invalid")
+    if (
+        isinstance(auto_delete_short_rip_seconds, bool)
+        or not isinstance(auto_delete_short_rip_seconds, int)
+        or not 0 <= auto_delete_short_rip_seconds <= 600
+    ):
+        raise PipelineQueueError("Auto-delete short-rip cutoff is invalid")
 
     output_root = output_root.resolve()
     contract_root = contract_root.resolve()
@@ -427,6 +435,32 @@ def enqueue_verified_rip_results(  # noqa: C901
                 *payload.get("disc_expected_title_indexes", []),
                 title_index,
             })
+        auto_delete_short = (
+            auto_delete_short_rip_seconds > 0
+            and not queue_media_id.startswith("triage-")
+            and job.duration_seconds is not None
+            and 0 <= job.duration_seconds < auto_delete_short_rip_seconds
+            and (reviewed_disposition or {}).get("disposition") != "include"
+        )
+        if auto_delete_short:
+            try:
+                resolved_root = output_root.resolve()
+                resolved_source = source.resolve()
+                if (
+                    not source.is_symlink()
+                    and resolved_source.is_relative_to(resolved_root)
+                    and source.suffix.casefold() == ".mkv"
+                ):
+                    source.unlink(missing_ok=True)
+            except OSError as exc:
+                raise PipelineQueueError(
+                    "Short staged rip could not be removed safely"
+                ) from exc
+            if isinstance(fingerprint, str) and isinstance(title_index, int):
+                store.remember_title_skip(
+                    fingerprint, title_index, reason="short_title_auto_deleted"
+                )
+            continue
         if context_payload is not None and "routing_assessment" in context_payload:
             try:
                 assessment_from_contract(payload)
@@ -494,7 +528,7 @@ def enqueue_verified_rip_results(  # noqa: C901
                 short_title = (
                     short_title_review_seconds > 0
                     and job.duration_seconds is not None
-                    and 0 < job.duration_seconds < short_title_review_seconds
+                    and 0 <= job.duration_seconds < short_title_review_seconds
                     and (reviewed_disposition or {}).get("disposition") != "include"
                 )
                 queued.append(
@@ -1204,6 +1238,7 @@ class PipelineQueueStore:
             "repeated_read_failure",
             "automatic_non_episode",
             "reviewed_short_title",
+            "short_title_auto_deleted",
         }:
             raise PipelineQueueError("Future-rip skip reason is invalid")
         with self._connect() as connection:

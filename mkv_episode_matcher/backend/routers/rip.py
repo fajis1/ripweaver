@@ -184,6 +184,7 @@ from mkv_episode_matcher.pipeline_adapters import (
     TranscodeStageAdapter,
 )
 from mkv_episode_matcher.pipeline_queue import (
+    DEFAULT_AUTO_DELETE_SHORT_RIP_SECONDS,
     DEFAULT_SHORT_TITLE_REVIEW_SECONDS,
     DownstreamDispatcher,
     PipelineQueueError,
@@ -320,6 +321,22 @@ def _pipeline_item_saved_rip_payload(item) -> dict[str, object] | None:
         if isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{16}", fingerprint):
             return payload
     return None
+
+
+def _sync_contract_routing_assessment(
+    context: dict[str, object],
+    store: PipelineQueueStore,
+    disc_fingerprint: object,
+) -> None:
+    if not isinstance(context.get("routing_assessment"), dict):
+        return
+    if not isinstance(disc_fingerprint, str) or not disc_fingerprint:
+        return
+    latest = store.routing_latest(disc_fingerprint)
+    if latest is not None:
+        context["routing_assessment"] = latest.to_dict()
+        context["routing_assessment_digest"] = latest.digest
+        context["routing_assessment_revision"] = latest.revision
 
 
 def _pipeline_item_saved_disc_fingerprint(item) -> str | None:
@@ -1754,6 +1771,11 @@ def _auto_admit_staged_disc_if_complete(  # noqa: C901 - auto-admit verification
             config,
             "short_title_review_seconds",
             DEFAULT_SHORT_TITLE_REVIEW_SECONDS,
+        ),
+        auto_delete_short_rip_seconds=getattr(
+            config,
+            "auto_delete_short_rip_seconds",
+            DEFAULT_AUTO_DELETE_SHORT_RIP_SECONDS,
         ),
     )
     admit_preview = (
@@ -5000,6 +5022,13 @@ def _enqueue_completed_rip_results(  # noqa: C901
                     DEFAULT_SHORT_TITLE_REVIEW_SECONDS,
                 )
             ),
+            "auto_delete_short_rip_seconds": (
+                getattr(
+                    get_config_manager().load(),
+                    "auto_delete_short_rip_seconds",
+                    DEFAULT_AUTO_DELETE_SHORT_RIP_SECONDS,
+                )
+            ),
         }
         try:
             enqueue_verified_rip_results(pipeline_store, **enqueue_arguments)
@@ -5763,6 +5792,9 @@ def apply_episode_release(  # noqa: C901
                 "season": None,
                 "episode_assignments": list(public_assignments(catalog)),
             }
+            _sync_contract_routing_assessment(
+                revised["media_context"], store, payload.get("disc_fingerprint")
+            )
             path = contract_root / (
                 f"{item.media_id}.reviewed-{catalog.catalog_id}-{uuid4().hex[:8]}.json"
             )
@@ -6014,6 +6046,9 @@ def classify_unmatched_disc(
                 **context,
                 "content_hint": request.classification,
             }
+            _sync_contract_routing_assessment(
+                revised["media_context"], store, payload.get("disc_fingerprint")
+            )
             path = contract_root / f"{item.media_id}.classified-{uuid4().hex[:8]}.json"
             path.write_text(
                 json.dumps(revised, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -6442,6 +6477,9 @@ def apply_manual_episode_identification(  # noqa: C901 - guarded review boundary
                 ),
                 identification_policy_version=2,
             )
+        _sync_contract_routing_assessment(
+            context, store, revised.get("disc_fingerprint")
+        )
         revised["media_context"] = context
         if not contract_root.is_dir():
             raise PipelineQueueError("Pipeline contract root is unavailable")

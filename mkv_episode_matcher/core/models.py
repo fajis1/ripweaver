@@ -100,6 +100,7 @@ class Config(BaseModel):
     deletion_staging_root: Path | None = None
     retained_source_ttl_days: int = 30
     short_title_review_seconds: int = 150
+    auto_delete_short_rip_seconds: int = 60
     retained_source_cleanup_postponed_until: str | None = None
     jellyfin_tv_root: Path | None = None
     jellyfin_movie_root: Path | None = None
@@ -269,6 +270,13 @@ class Config(BaseModel):
     def validate_short_title_review_seconds(cls, value: int) -> int:
         if isinstance(value, bool) or not 0 <= value <= 3600:
             raise ValueError("Short-title review cutoff must be 0 to 3600 seconds")
+        return value
+
+    @field_validator("auto_delete_short_rip_seconds", mode="before")
+    @classmethod
+    def validate_auto_delete_short_rip_seconds(cls, value: int) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 600:
+            raise ValueError("Auto-delete short-rip cutoff must be 0 to 600 seconds")
         return value
 
     @field_validator("retained_source_cleanup_postponed_until")

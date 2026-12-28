@@ -18,6 +18,7 @@ interface Config {
     deletion_staging_root?: string;
     retained_source_ttl_days: number;
     short_title_review_seconds: number;
+    auto_delete_short_rip_seconds?: number;
     jellyfin_tv_root?: string;
     jellyfin_movie_root?: string;
     media_triage_folder?: string;
@@ -807,6 +808,19 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                             className="w-full bg-[var(--bg-tertiary)] border border-[var(--border-color)] rounded-lg px-4 py-2 text-white"
                         />
                         <p className="text-xs text-[var(--text-muted)]">Default: 150 seconds (2 minutes 30 seconds). Newly ripped titles shorter than this pause before matching so you can keep and ignore them, mark them for deletion review, or match them normally. Set 0 to disable this review.</p>
+                    </div>
+                    <div className="space-y-2">
+                        <label className="text-sm font-medium text-muted">Auto-delete short ripped clips (seconds)</label>
+                        <input
+                            type="number"
+                            min="0"
+                            max="600"
+                            step="1"
+                            value={config.auto_delete_short_rip_seconds ?? 60}
+                            onChange={(event) => handleChange('auto_delete_short_rip_seconds', Number(event.target.value))}
+                            className="w-full bg-[var(--bg-tertiary)] border border-[var(--border-color)] rounded-lg px-4 py-2 text-white"
+                        />
+                        <p className="text-xs text-[var(--text-muted)]">Default: 60 seconds. After a verified MakeMKV rip finishes, staged rip MKVs shorter than this (including 0-second menu clips) are deleted automatically and hidden from Needs Attention and Queue. Media Triage and library files are never touched. Set 0 to keep all short clips for manual review.</p>
                     </div>
                 </div>
 

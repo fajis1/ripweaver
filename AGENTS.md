@@ -41,6 +41,12 @@ These rules are non-negotiable:
   rip manifests, parallel-across-drives is now the default: use one worker per
   physical drive, keep titles sequential within a drive, bound CPU-heavy stages,
   and isolate drive-specific failures so unaffected drive pipelines continue.
+- The owner explicitly authorized automatic post-rip deletion of newly ripped
+  staged MKVs shorter than `auto_delete_short_rip_seconds` (default 60 seconds,
+  including 0-second menu clips) on 2026-12-27. This applies strictly to
+  verified rip staging MKVs inside the configured rip output root and must never
+  touch Media Triage (`triage-`) files, media-library files, or titles with an
+  explicit `include` disposition.
 - TV staging must preserve matcher context:
   `TV Shows/<Canonical Series>/Season XX/<isolated disc/title staging>`.
   The matcher must search ancestor folders for season context. A box-set volume
