@@ -474,26 +474,44 @@ class LocalMovieAnalysis:
         duration: int,
         audio_index: int,
         video_index: int,
+        progress_callback: Callable[[str, float], None] | None = None,
+        words_out: list[TimedWord] | None = None,
     ) -> tuple[Finding, ...]:
         attempt = attempt.resolve()
         deadline = time.monotonic() + _MAX_SCAN_SECONDS
         findings = []
-        with LocalVision(base_url=self.remote_ollama_url) as vision, self._timing_process(attempt) as timing:
+        total_chunks = max(1, math.ceil(duration / CHUNK_MS))
+        with (
+            LocalVision(base_url=self.remote_ollama_url) as vision,
+            self._timing_process(attempt) as timing,
+        ):
             vision.check()
-            for start in range(0, duration, CHUNK_MS):
-                findings.extend(
-                    self._scan_chunk(
-                        timing,
-                        vision,
-                        source,
-                        attempt,
-                        start=start,
-                        duration=duration,
-                        audio_index=audio_index,
-                        video_index=video_index,
-                        deadline=deadline,
+            for idx, start in enumerate(range(0, duration, CHUNK_MS)):
+                if progress_callback is not None:
+                    progress_callback(
+                        f"Transcribing audio chunk {idx + 1}/{total_chunks}…",
+                        round(5.0 + (idx / total_chunks) * 90.0, 1),
                     )
+                chunk_findings, chunk_words = self._scan_chunk_with_words(
+                    timing,
+                    vision,
+                    source,
+                    attempt,
+                    start=start,
+                    duration=duration,
+                    audio_index=audio_index,
+                    video_index=video_index,
+                    deadline=deadline,
+                    chunk_index=idx,
+                    total_chunks=total_chunks,
+                    progress_callback=progress_callback,
                 )
+                findings.extend(chunk_findings)
+                if words_out is not None:
+                    owned = owned_chunk_words(
+                        chunk_words, start, min(start + CHUNK_MS, duration)
+                    )
+                    merge_chunk_words(words_out, owned)
                 if len(findings) > 5000:
                     raise FamilyFilterError(
                         "The movie exceeded the Family finding limit"
@@ -594,6 +612,38 @@ class LocalMovieAnalysis:
         video_index: int,
         deadline: float,
     ) -> list[Finding]:
+        findings, _ = self._scan_chunk_with_words(
+            timing,
+            vision,
+            source,
+            attempt,
+            start=start,
+            duration=duration,
+            audio_index=audio_index,
+            video_index=video_index,
+            deadline=deadline,
+            chunk_index=0,
+            total_chunks=1,
+            progress_callback=None,
+        )
+        return findings
+
+    def _scan_chunk_with_words(
+        self,
+        timing,
+        vision: LocalVision,
+        source: Path,
+        attempt: Path,
+        *,
+        start: int,
+        duration: int,
+        audio_index: int,
+        video_index: int,
+        deadline: float,
+        chunk_index: int,
+        total_chunks: int,
+        progress_callback: Callable[[str, float], None] | None,
+    ) -> tuple[list[Finding], list[TimedWord]]:
         words = self._transcribe_chunk(
             timing,
             source,
@@ -603,6 +653,11 @@ class LocalMovieAnalysis:
             audio_index=audio_index,
             deadline=deadline,
         )
+        if progress_callback is not None:
+            progress_callback(
+                f"Analyzing scenes & dialogue ({chunk_index + 1}/{total_chunks})…",
+                round(5.0 + ((chunk_index + 0.5) / total_chunks) * 90.0, 1),
+            )
         findings = []
         for window in range(start, min(start + CHUNK_MS, duration), WINDOW_MS):
             self._check_stop(deadline)
@@ -657,7 +712,7 @@ class LocalMovieAnalysis:
                 )
                 nearby = [words[index] for index in nearby_indices]
             findings.extend(_window_findings(result, nearby, window, duration))
-        return findings
+        return findings, words
 
     def _tighten_hits(
         self,

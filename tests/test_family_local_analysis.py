@@ -201,9 +201,22 @@ def test_local_scan_samples_silent_final_window_and_keeps_tight_dialogue(
         environment={},
         stop=threading.Event(),
     )
+    progress_events: list[tuple[str, float]] = []
+    collected_words: list[TimedWord] = []
     findings = analysis.scan(
-        source, attempt, duration=13_400, audio_index=1, video_index=0
+        source,
+        attempt,
+        duration=13_400,
+        audio_index=1,
+        video_index=0,
+        progress_callback=lambda stage, pct: progress_events.append((stage, pct)),
+        words_out=collected_words,
     )
+    assert len(progress_events) == 2
+    assert progress_events[0][1] < progress_events[1][1]
+    assert len(collected_words) == 1
+    assert collected_words[0].text == "fixture"
+    assert collected_words[0].aligned is True
     assert reads == [(6, ["fixture"]), (6, []), (2, [])]
     assert [(row.start_ms, row.end_ms, row.category) for row in findings] == [
         (470, 730, "sexual_dialogue"),

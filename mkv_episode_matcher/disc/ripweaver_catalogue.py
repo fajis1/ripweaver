@@ -104,7 +104,6 @@ class CatalogueCapabilities:
             and self.human_moderation_required is True
             and self.submissions_quarantined is True
             and self.quarantine_publication_enabled is False
-            and self.attachments_accepted is False
             and self.media_accepted is False
         )
 

@@ -25,6 +25,34 @@ interface FamilySessionSummary {
   disc_fingerprint?: string | null;
   content_hash?: string | null;
   title_index?: number | null;
+  completed_at?: string | null;
+  completed_destination?: string | null;
+  archived?: boolean;
+}
+
+interface FamilyQueueItem {
+  job_id: string;
+  fingerprint: string;
+  media_id: string;
+  display_title: string;
+  title_index: number | null;
+  state: 'waiting' | 'scanning' | 'ready' | 'failed' | 'skipped' | string;
+  enabled: boolean;
+  job_state: string;
+  created_at: string;
+  session_id: string | null;
+  stage: string | null;
+  progress_pct: number | null;
+  started_at: string | null;
+  updated_at: string | null;
+  error: string | null;
+}
+
+interface FamilyQueueWorkerStatus {
+  automatic_family_scan: boolean;
+  automatic_processing_enabled: boolean;
+  queue_paused: boolean;
+  blocker: string | null;
 }
 
 interface ServerFamilyPlanItem {
@@ -75,6 +103,8 @@ interface DiscoveredScan {
   has_metadata: boolean;
   has_source_mkv: boolean;
   existing_session_id: string | null;
+  existing_session_archived?: boolean;
+  existing_session_completed_at?: string | null;
   has_updates_for_existing: boolean;
   update_summary: string[];
 }
@@ -208,6 +238,11 @@ function FamilyEditorView() {
   const [showManualOpen, setShowManualOpen] = useState(false);
   const [discoveredScans, setDiscoveredScans] = useState<DiscoveredScan[]>([]);
   const [discoverLoading, setDiscoverLoading] = useState(false);
+  const [queueItems, setQueueItems] = useState<FamilyQueueItem[]>([]);
+  const [queueWorker, setQueueWorker] = useState<FamilyQueueWorkerStatus | null>(null);
+  const [showQueue, setShowQueue] = useState(false);
+  const [queueHiddenByUser, setQueueHiddenByUser] = useState(false);
+  const [queueBusyKey, setQueueBusyKey] = useState<string | null>(null);
   const [showMerge, setShowMerge] = useState(false);
   const [mergePath, setMergePath] = useState('');
   const [showRender, setShowRender] = useState(false);
@@ -267,12 +302,98 @@ function FamilyEditorView() {
       const data = await res.json();
       const rows: FamilySessionSummary[] = data.sessions ?? [];
       setSessions(rows);
-      const nextId = selectId || activeId || rows[0]?.session_id || '';
+      const activeRows = rows.filter((r) => !r.archived);
+      const nextId = selectId ?? (activeId || activeRows[0]?.session_id || '');
       if (nextId && rows.some((r) => r.session_id === nextId)) {
         setActiveId(nextId);
+      } else {
+        setActiveId('');
+        setDetail(null);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not load sessions.');
+    }
+  };
+
+  const loadQueue = useCallback(async () => {
+    try {
+      const res = await fetch('/family/queue');
+      if (!res.ok) return;
+      const data = await res.json();
+      setQueueItems(Array.isArray(data.items) ? data.items : []);
+      setQueueWorker(data.worker ?? null);
+    } catch {
+      // Keep previous queue state on transient poll error.
+    }
+  }, []);
+
+  const handleQueueAction = async (
+    item: FamilyQueueItem,
+    action: 'retry' | 'skip',
+  ) => {
+    const key = `${item.job_id}:${item.media_id}`;
+    setQueueBusyKey(key);
+    setError(null);
+    setStatusNote(null);
+    try {
+      const res = await fetch(
+        `/family/queue/${encodeURIComponent(item.job_id)}/${encodeURIComponent(item.media_id)}/${action}`,
+        { method: 'POST' },
+      );
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(
+          typeof payload.detail === 'string'
+            ? payload.detail
+            : `Could not ${action} Family scan.`,
+        );
+      }
+      setStatusNote(
+        action === 'retry'
+          ? `Re-queued ${item.display_title} for Family planning.`
+          : `Skipped Family planning for ${item.display_title}; released to transcoding.`,
+      );
+      await loadQueue();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Could not ${action} Family scan.`);
+    } finally {
+      setQueueBusyKey(null);
+    }
+  };
+
+  const handleToggleArchive = async (session: FamilySessionSummary) => {
+    const nextArchived = !session.archived;
+    setBusy(true);
+    setError(null);
+    setStatusNote(null);
+    try {
+      const res = await fetch(
+        `/family/sessions/${encodeURIComponent(session.session_id)}/archive`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ archived: nextArchived }),
+        },
+      );
+      const payload = await res.json();
+      if (!res.ok) {
+        throw new Error(
+          typeof payload.detail === 'string'
+            ? payload.detail
+            : 'Could not update review archive state.',
+        );
+      }
+      setStatusNote(
+        nextArchived
+          ? `Moved ${session.label} to Completed Reviews.`
+          : `Restored ${session.label} to Active Reviews.`,
+      );
+      await loadSessions(nextArchived ? '' : session.session_id);
+      void loadDiscoveredScans();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not update archive state.');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -332,11 +453,32 @@ function FamilyEditorView() {
   useEffect(() => {
     void loadSessions();
     void loadDiscoveredScans();
+    void loadQueue();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const hasActiveQueuePolling = queueItems.some(
+    (item) => item.state === 'scanning' || item.state === 'waiting',
+  );
+  const hasScanningItem = queueItems.some((item) => item.state === 'scanning');
+
+  useEffect(() => {
+    if (!hasActiveQueuePolling && !showQueue) return;
+    const timer = window.setInterval(() => {
+      void loadQueue();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveQueuePolling, showQueue, loadQueue]);
+
+  useEffect(() => {
+    if (!hasScanningItem) return;
+    const clock = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(clock);
+  }, [hasScanningItem]);
+
   useEffect(() => {
     if (activeId) void loadDetail(activeId);
+    else setDetail(null);
   }, [activeId]);
 
   const sessionId = detail?.session.session_id ?? null;
@@ -581,6 +723,18 @@ function FamilyEditorView() {
     void fetchRenderStatus(activeId);
   }, [activeId, fetchRenderStatus]);
 
+  const prevRenderStatusRef = useRef<string | null>(null);
+  useEffect(() => {
+    const prev = prevRenderStatusRef.current;
+    const curr = renderState?.status ?? null;
+    prevRenderStatusRef.current = curr;
+    if (prev === 'running' && curr === 'completed') {
+      void loadSessions();
+      void loadDiscoveredScans();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [renderState?.status]);
+
   useEffect(() => {
     if (!activeId || renderState?.status !== 'running') return;
     const pollTimer = window.setInterval(() => {
@@ -653,63 +807,263 @@ function FamilyEditorView() {
     }
   };
 
-  const renderScanCards = () => (
-    <div className="grid grid-cols-1 gap-2">
-      {discoveredScans.length === 0 && (
-        <div className="text-xs text-[var(--text-muted)] py-2">
-          {discoverLoading ? 'Looking for saved Family scans…' : 'No saved Family scans found yet. Run a scan first, or use Advanced: Manual paths.'}
+  const renderSingleScanCard = (scan: DiscoveredScan) => (
+    <div
+      key={scan.bundle_id}
+      className="p-3 rounded-lg border border-[var(--border-color)] bg-[var(--bg-tertiary)]/30 flex flex-wrap items-center justify-between gap-3 text-xs"
+    >
+      <div className="flex flex-col gap-1 min-w-[240px]">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-sm font-semibold text-white">{scan.label}</span>
+          {scan.existing_session_archived && (
+            <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/35 text-emerald-200 font-semibold">
+              Completed
+            </span>
+          )}
         </div>
-      )}
-      {discoveredScans.map((scan) => (
-        <div
-          key={scan.bundle_id}
-          className="p-3 rounded-lg border border-[var(--border-color)] bg-[var(--bg-tertiary)]/30 flex flex-wrap items-center justify-between gap-3 text-xs"
-        >
-          <div className="flex flex-col gap-1 min-w-[240px]">
-            <span className="text-sm font-semibold text-white">{scan.label}</span>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="font-mono text-[var(--text-muted)]">{formatMs(scan.duration_ms).slice(0, 8)}</span>
-              <span className="px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/35 text-sky-200 font-semibold">Audio ({scan.audio_finding_count})</span>
-              <span className="px-1.5 py-0.5 rounded bg-fuchsia-500/25 border border-fuchsia-400/40 text-fuchsia-200 font-semibold">Video ({scan.video_finding_count})</span>
-              <span className="text-[var(--text-muted)]">Nyra {scan.aligned_word_count.toLocaleString()} / {scan.word_count.toLocaleString()} words</span>
-              {scan.has_source_mkv ? (
-                <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">Video preview linked</span>
-              ) : (
-                <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">No MKV linked</span>
-              )}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="font-mono text-[var(--text-muted)]">{formatMs(scan.duration_ms).slice(0, 8)}</span>
+          <span className="px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/35 text-sky-200 font-semibold">Audio ({scan.audio_finding_count})</span>
+          <span className="px-1.5 py-0.5 rounded bg-fuchsia-500/25 border border-fuchsia-400/40 text-fuchsia-200 font-semibold">Video ({scan.video_finding_count})</span>
+          <span className="text-[var(--text-muted)]">Nyra {scan.aligned_word_count.toLocaleString()} / {scan.word_count.toLocaleString()} words</span>
+          {scan.has_source_mkv ? (
+            <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">Video preview linked</span>
+          ) : (
+            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300">No MKV linked</span>
+          )}
+        </div>
+        {scan.has_updates_for_existing && scan.update_summary.length > 0 && (
+          <span className="text-cyan-300">New since your last open: {scan.update_summary.join(' · ')}</span>
+        )}
+        {scan.missing_categories.length > 0 && (
+          <span className="text-amber-300">Not scanned yet: {scan.missing_categories.join(', ')}</span>
+        )}
+      </div>
+      <div className="flex items-center gap-2">
+        {scan.existing_session_id && scan.has_updates_for_existing && (
+          <button className="btn btn-primary text-xs" disabled={busy} onClick={() => void handleOpenDiscovered(scan.bundle_id, 'sync')}>
+            Sync &amp; Open
+          </button>
+        )}
+        {scan.existing_session_id && !scan.has_updates_for_existing && (
+          <button className="btn btn-secondary text-xs" disabled={busy} onClick={() => void handleOpenDiscovered(scan.bundle_id, 'auto')}>
+            {scan.existing_session_archived ? 'Re-open' : 'Open Existing'}
+          </button>
+        )}
+        {scan.existing_session_id ? (
+          <button className="btn btn-secondary text-xs" disabled={busy} onClick={() => void handleOpenDiscovered(scan.bundle_id, 'fresh')}>
+            Open Fresh Copy
+          </button>
+        ) : (
+          <button className="btn btn-primary text-xs" disabled={busy} onClick={() => void handleOpenDiscovered(scan.bundle_id, 'fresh')}>
+            Open for Review
+          </button>
+        )}
+      </div>
+    </div>
+  );
+
+  const renderScanCards = () => {
+    const activeScans = discoveredScans.filter((scan) => !scan.existing_session_archived);
+    const completedScans = discoveredScans.filter((scan) => Boolean(scan.existing_session_archived));
+    return (
+      <div className="grid grid-cols-1 gap-2">
+        {activeScans.length === 0 && (
+          <div className="text-xs text-[var(--text-muted)] py-2">
+            {discoverLoading
+              ? 'Looking for saved Family scans…'
+              : completedScans.length > 0
+                ? 'No pending Family scans right now. Completed movies are tucked below.'
+                : 'No saved Family scans found yet. Run a scan first, or use Advanced: Manual paths.'}
+          </div>
+        )}
+        {activeScans.map(renderSingleScanCard)}
+        {completedScans.length > 0 && (
+          <details className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-secondary)]/30 p-2">
+            <summary className="cursor-pointer select-none text-xs font-medium text-[var(--text-muted)] hover:text-white">
+              Completed Reviews ({completedScans.length})
+            </summary>
+            <div className="mt-2 grid grid-cols-1 gap-2">
+              {completedScans.map(renderSingleScanCard)}
             </div>
-            {scan.has_updates_for_existing && scan.update_summary.length > 0 && (
-              <span className="text-cyan-300">New since your last open: {scan.update_summary.join(' · ')}</span>
-            )}
-            {scan.missing_categories.length > 0 && (
-              <span className="text-amber-300">Not scanned yet: {scan.missing_categories.join(', ')}</span>
+          </details>
+        )}
+      </div>
+    );
+  };
+
+  const activeQueueCount = queueItems.filter(
+    (item) => item.state === 'scanning' || item.state === 'waiting' || item.state === 'failed',
+  ).length;
+  const shouldShowQueue = showQueue || (activeQueueCount > 0 && !queueHiddenByUser);
+
+  const renderQueuePanel = () => {
+    if (!shouldShowQueue) return null;
+    const hasWaiting = queueItems.some((item) => item.state === 'waiting');
+    return (
+      <div className="p-3.5 rounded-xl bg-[var(--bg-secondary)]/75 border border-cyan-500/35 flex flex-col gap-2.5 flex-shrink-0 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="font-semibold text-white text-sm">Family Planning Queue</span>
+            <span className="px-1.5 py-0.5 rounded bg-slate-700/80 text-slate-200 font-mono">
+              {queueItems.length}
+            </span>
+            {hasActiveQueuePolling && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/20 text-sky-200 text-[10px] font-semibold uppercase">
+                <span className="h-1.5 w-1.5 rounded-full bg-sky-300 animate-pulse" />
+                Live
+              </span>
             )}
           </div>
           <div className="flex items-center gap-2">
-            {scan.existing_session_id && scan.has_updates_for_existing && (
-              <button className="btn btn-primary text-xs" disabled={busy} onClick={() => void handleOpenDiscovered(scan.bundle_id, 'sync')}>
-                Sync &amp; Open
-              </button>
-            )}
-            {scan.existing_session_id && !scan.has_updates_for_existing && (
-              <button className="btn btn-primary text-xs" disabled={busy} onClick={() => void handleOpenDiscovered(scan.bundle_id, 'auto')}>
-                Open Existing
-              </button>
-            )}
-            {scan.existing_session_id ? (
-              <button className="btn btn-secondary text-xs" disabled={busy} onClick={() => void handleOpenDiscovered(scan.bundle_id, 'fresh')}>
-                Open Fresh Copy
-              </button>
-            ) : (
-              <button className="btn btn-primary text-xs" disabled={busy} onClick={() => void handleOpenDiscovered(scan.bundle_id, 'fresh')}>
-                Open for Review
-              </button>
-            )}
+            <button
+              type="button"
+              className="btn btn-secondary text-xs py-1 px-2"
+              onClick={() => void loadQueue()}
+            >
+              Refresh
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary text-xs py-1 px-2"
+              onClick={() => {
+                setShowQueue(false);
+                setQueueHiddenByUser(true);
+              }}
+            >
+              Hide
+            </button>
           </div>
         </div>
-      ))}
-    </div>
-  );
+        {hasWaiting && queueWorker && (queueWorker.queue_paused || !queueWorker.automatic_processing_enabled || queueWorker.blocker) && (
+          <div className="p-2 rounded bg-amber-500/10 border border-amber-500/35 text-amber-100">
+            {queueWorker.queue_paused
+              ? 'Processing queue is paused — resume the queue to start waiting Family scans.'
+              : !queueWorker.automatic_processing_enabled
+                ? 'Automatic processing is turned off — enable it in Rip Pipeline to run waiting Family scans.'
+                : `Waiting for analyzer: ${queueWorker.blocker}`}
+          </div>
+        )}
+        {queueItems.length === 0 ? (
+          <div className="text-[var(--text-muted)] py-1">
+            No movies are in the Family planning queue yet.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-2 max-h-64 overflow-y-auto pr-1">
+            {queueItems.map((item) => {
+              const itemKey = `${item.job_id}:${item.media_id}`;
+              const isBusyItem = queueBusyKey === itemKey;
+              const pct = Math.min(100, Math.max(0, item.progress_pct ?? 0));
+              const elapsed =
+                item.state === 'scanning' ? formatElapsed(item.started_at, nowMs) : null;
+              const badgeClass =
+                item.state === 'scanning'
+                  ? 'bg-sky-500/25 border-sky-400/50 text-sky-200'
+                  : item.state === 'waiting'
+                    ? 'bg-amber-500/20 border-amber-400/45 text-amber-200'
+                    : item.state === 'ready'
+                      ? 'bg-emerald-500/20 border-emerald-400/45 text-emerald-200'
+                      : item.state === 'failed'
+                        ? 'bg-red-500/20 border-red-400/45 text-red-200'
+                        : 'bg-zinc-600/30 border-zinc-500/40 text-zinc-300';
+              const badgeLabel =
+                item.state === 'scanning'
+                  ? 'Scanning'
+                  : item.state === 'waiting'
+                    ? item.enabled
+                      ? 'Waiting'
+                      : 'Paused (Off)'
+                    : item.state === 'ready'
+                      ? 'Ready for Review'
+                      : item.state === 'failed'
+                        ? 'Failed'
+                        : 'Skipped';
+              return (
+                <div
+                  key={itemKey}
+                  className="p-2.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-tertiary)]/30 flex flex-col gap-1.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 min-w-[200px]">
+                      <span className="font-semibold text-white">{item.display_title}</span>
+                      <span className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold uppercase tracking-wide ${badgeClass}`}>
+                        {badgeLabel}
+                      </span>
+                      <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                        {item.fingerprint.slice(0, 8)}
+                        {item.title_index !== null ? ` · title ${item.title_index}` : ''}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {elapsed && (
+                        <span className="font-mono text-[var(--text-muted)]">
+                          {elapsed}
+                        </span>
+                      )}
+                      {item.state === 'scanning' && (
+                        <span className="font-mono font-bold text-sky-200 tabular-nums">
+                          {pct.toFixed(0)}%
+                        </span>
+                      )}
+                      {item.state === 'ready' && item.session_id && (
+                        <button
+                          type="button"
+                          className="btn btn-primary text-xs py-0.5 px-2"
+                          onClick={() => {
+                            setActiveId(item.session_id!);
+                            setShowOpen(false);
+                          }}
+                        >
+                          Open for Review
+                        </button>
+                      )}
+                      {item.state === 'waiting' && (
+                        <button
+                          type="button"
+                          disabled={isBusyItem}
+                          className="btn btn-secondary text-xs py-0.5 px-2"
+                          onClick={() => void handleQueueAction(item, 'skip')}
+                        >
+                          Skip → Transcode
+                        </button>
+                      )}
+                      {(item.state === 'failed' || item.state === 'skipped') && (
+                        <button
+                          type="button"
+                          disabled={isBusyItem}
+                          className="btn btn-secondary text-xs py-0.5 px-2"
+                          onClick={() => void handleQueueAction(item, 'retry')}
+                        >
+                          Retry Scan
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {(item.state === 'scanning' || (item.state === 'failed' && item.error)) && (
+                    <div className="flex flex-col gap-1">
+                      <span className={item.state === 'failed' ? 'text-red-200' : 'text-sky-200'}>
+                        {item.state === 'failed'
+                          ? item.error
+                          : item.stage || 'Scanning movie for Family edits…'}
+                      </span>
+                      {item.state === 'scanning' && (
+                        <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                          <div
+                            className="h-full bg-gradient-to-r from-sky-400 to-cyan-300 transition-all duration-300"
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const activeUpdate = discoveredScans.find(
     (scan) => scan.existing_session_id === activeId && scan.has_updates_for_existing,
@@ -1113,6 +1467,9 @@ function FamilyEditorView() {
     }
   };
 
+  const activeSessions = useMemo(() => sessions.filter((s) => !s.archived), [sessions]);
+  const completedSessions = useMemo(() => sessions.filter((s) => Boolean(s.archived)), [sessions]);
+
   const activeFinding = detail?.findings.find((f) => f.finding_id === activeFindingId) ?? null;
 
   return (
@@ -1131,13 +1488,46 @@ function FamilyEditorView() {
             onChange={(e) => setActiveId(e.target.value)}
             aria-label="Family review session"
           >
-            {sessions.length === 0 && <option value="">No sessions opened</option>}
-            {sessions.map((s) => (
-              <option key={s.session_id} value={s.session_id}>
-                {s.label} (v{s.revision_version})
-              </option>
-            ))}
+            <option value="">{activeSessions.length === 0 ? 'Select a review…' : 'Active reviews…'}</option>
+            {activeSessions.length > 0 && (
+              <optgroup label="Active Reviews">
+                {activeSessions.map((s) => (
+                  <option key={s.session_id} value={s.session_id}>
+                    {s.label} (v{s.revision_version})
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {completedSessions.length > 0 && (
+              <optgroup label="Completed Reviews">
+                {completedSessions.map((s) => (
+                  <option key={s.session_id} value={s.session_id}>
+                    ✓ {s.label} (v{s.revision_version})
+                  </option>
+                ))}
+              </optgroup>
+            )}
           </select>
+          <button
+            className={`btn text-sm inline-flex items-center gap-1.5 ${
+              shouldShowQueue ? 'btn-primary' : 'btn-secondary'
+            }`}
+            onClick={() => {
+              if (shouldShowQueue) {
+                setShowQueue(false);
+                setQueueHiddenByUser(true);
+              } else {
+                setShowQueue(true);
+                setQueueHiddenByUser(false);
+                void loadQueue();
+              }
+            }}
+          >
+            {hasActiveQueuePolling && (
+              <span className="h-2 w-2 rounded-full bg-sky-300 animate-pulse" />
+            )}
+            Queue{queueItems.length > 0 ? ` (${queueItems.length})` : ''}
+          </button>
           <button
             className="btn btn-secondary text-sm"
             onClick={() => {
@@ -1186,6 +1576,13 @@ function FamilyEditorView() {
               >
                 Undo
               </button>
+              <button
+                className="btn btn-secondary text-sm"
+                disabled={busy}
+                onClick={() => void handleToggleArchive(detail.session)}
+              >
+                {detail.session.archived ? 'Restore' : 'Archive'}
+              </button>
             </>
           )}
         </div>
@@ -1196,6 +1593,8 @@ function FamilyEditorView() {
           {error}
         </div>
       )}
+
+      {renderQueuePanel()}
 
       {showPlans && detail && (
         <div className="p-4 rounded-xl bg-[var(--bg-secondary)]/70 border border-violet-500/30 flex flex-col gap-3 flex-shrink-0 text-xs">
@@ -1761,7 +2160,16 @@ function FamilyEditorView() {
 
       {!detail || !viewWindow || !draftRange ? (
         <div className="flex-1 flex flex-col gap-3 overflow-y-auto rounded-xl border border-[var(--border-color)] bg-[var(--bg-secondary)]/40 p-4 text-sm text-[var(--text-muted)]">
-          <span>Pick a saved Family scan to review AI edits on the draggable timeline.</span>
+          {statusNote && (
+            <div className="p-2 rounded bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-200">
+              {statusNote}
+            </div>
+          )}
+          <span>
+            {activeQueueCount > 0
+              ? 'Movies in the Family Planning Queue above will appear here automatically once their scan finishes.'
+              : 'Pick a saved Family scan to review AI edits on the draggable timeline.'}
+          </span>
           {!showOpen && renderScanCards()}
         </div>
       ) : (

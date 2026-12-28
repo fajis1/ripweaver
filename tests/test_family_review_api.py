@@ -1357,3 +1357,24 @@ def test_render_status_tracks_percentage_and_completion(tmp_path):
     assert status["stage"] == "Completed"
     assert status["progress_pct"] == 100.0
     assert status["updated_at"] is not None
+
+    refreshed = store.list_sessions()[0]
+    assert refreshed["archived"] is True
+    assert refreshed["completed_at"] is not None
+    assert refreshed["completed_revision_sha256"] == digest
+
+    unarchived = family_router.archive_session(
+        session_id,
+        family_router.ArchiveSessionRequest(archived=False),
+        store,
+    )
+    assert unarchived["archived"] is False
+    assert store.list_sessions()[0]["archived"] is False
+
+    rearchived = family_router.archive_session(
+        session_id,
+        family_router.ArchiveSessionRequest(archived=True),
+        store,
+    )
+    assert rearchived["archived"] is True
+    assert store.find_session_for_binding(source_path=fake_source) == session_id

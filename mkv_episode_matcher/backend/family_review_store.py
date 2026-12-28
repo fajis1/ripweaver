@@ -918,7 +918,117 @@ class FamilyReviewStore:
             "disc_fingerprint": disc_fp,
             "content_hash": content_hash,
             "title_index": title_index,
+            "completed_at": entry.get("completed_at"),
+            "completed_revision_sha256": entry.get("completed_revision_sha256"),
+            "completed_destination": entry.get("completed_destination"),
+            "archived": (
+                bool(entry["archived"])
+                if "archived" in entry
+                else bool(entry.get("completed_at"))
+            ),
         }
+
+    def mark_session_completed(
+        self,
+        session_id: str,
+        *,
+        revision_sha256: str,
+        destination_relative: str | None = None,
+        completed_at: str | None = None,
+    ) -> dict:
+        entry = self._entry(session_id)
+        entry["completed_at"] = completed_at or _utc_now()
+        entry["completed_revision_sha256"] = revision_sha256
+        entry["completed_destination"] = destination_relative
+        entry["archived"] = True
+        registry = self._load_registry()
+        registry[session_id] = entry
+        self._save_registry(registry)
+        return self._summary(entry)
+
+    def set_session_archived(self, session_id: str, archived: bool) -> dict:
+        entry = self._entry(session_id)
+        entry["archived"] = bool(archived)
+        if not archived:
+            entry["unarchived_manually"] = True
+        registry = self._load_registry()
+        registry[session_id] = entry
+        self._save_registry(registry)
+        return self._summary(entry)
+
+    @staticmethod
+    def _entry_is_archived(entry: dict) -> bool:
+        return (
+            bool(entry["archived"])
+            if "archived" in entry
+            else bool(entry.get("completed_at"))
+        )
+
+    @staticmethod
+    def _entry_matches_binding(
+        entry: dict,
+        *,
+        disc_fingerprint: str | None,
+        title_index: int | None,
+        resolved_source: Path | None,
+    ) -> bool:
+        entry_source = entry.get("source_path")
+        if resolved_source is not None and entry_source:
+            try:
+                if Path(entry_source).resolve() == resolved_source:
+                    return True
+            except OSError:
+                pass
+        if not disc_fingerprint:
+            return False
+        binding = extract_disc_binding_from_source_path(
+            Path(entry_source) if entry_source else None
+        )
+        entry_fp = entry.get("disc_fingerprint") or (
+            binding.disc_fingerprint if binding else None
+        )
+        entry_title = entry.get("title_index")
+        if entry_title is None and binding is not None:
+            entry_title = binding.title_index
+        return entry_fp == disc_fingerprint and (
+            title_index is None or entry_title == title_index
+        )
+
+    def find_session_for_binding(
+        self,
+        *,
+        disc_fingerprint: str | None = None,
+        title_index: int | None = None,
+        source_path: Path | None = None,
+    ) -> str | None:
+        registry = self._load_registry()
+        resolved_source = None
+        if source_path is not None:
+            try:
+                resolved_source = source_path.resolve()
+            except OSError:
+                resolved_source = None
+        matches = [
+            entry
+            for entry in registry.values()
+            if isinstance(entry, dict)
+            and self._entry_matches_binding(
+                entry,
+                disc_fingerprint=disc_fingerprint,
+                title_index=title_index,
+                resolved_source=resolved_source,
+            )
+        ]
+        if not matches:
+            return None
+        matches.sort(
+            key=lambda row: (
+                not self._entry_is_archived(row),
+                row.get("created_at") or "",
+            ),
+            reverse=True,
+        )
+        return str(matches[0]["session_id"])
 
     def list_sessions(self) -> list[dict]:
         registry = self._load_registry()
@@ -941,6 +1051,9 @@ class FamilyReviewStore:
         source_path: Path | None = None,
         ffprobe: Path | None = None,
         extra_evidence_paths: list[Path] | None = None,
+        disc_fingerprint: str | None = None,
+        content_hash: str | None = None,
+        title_index: int | None = None,
     ) -> dict:
         clean_label = label.strip()[:120]
         if not clean_label:
@@ -986,6 +1099,12 @@ class FamilyReviewStore:
             "history": [1],
             "created_at": _utc_now(),
         }
+        if disc_fingerprint:
+            entry["disc_fingerprint"] = disc_fingerprint.strip().lower()
+        if content_hash:
+            entry["content_hash"] = content_hash.strip().upper()
+        if title_index is not None:
+            entry["title_index"] = int(title_index)
         registry = self._load_registry()
         registry[session_id] = entry
         self._save_registry(registry)
@@ -995,6 +1114,7 @@ class FamilyReviewStore:
         candidates = [
             Path.cwd() / ".mkv-preflight",
             Path(__file__).resolve().parents[2] / ".mkv-preflight",
+            self.root / "family-scans",
             self.root.parent / "family-scans",
         ]
         for entry in registry.values():
@@ -1145,6 +1265,18 @@ class FamilyReviewStore:
             "metadata_path": _pick_metadata(found["metadata"], ids),
             "source_path": source_path,
             "existing_session_id": existing[0]["session_id"] if existing else None,
+            "existing_session_archived": (
+                (
+                    bool(existing[0]["archived"])
+                    if "archived" in existing[0]
+                    else bool(existing[0].get("completed_at"))
+                )
+                if existing
+                else False
+            ),
+            "existing_session_completed_at": (
+                existing[0].get("completed_at") if existing else None
+            ),
         }
         bundle["has_metadata"] = bundle["metadata_path"] is not None
         bundle["has_source_mkv"] = source_path is not None
@@ -1203,6 +1335,8 @@ class FamilyReviewStore:
             "has_metadata",
             "has_source_mkv",
             "existing_session_id",
+            "existing_session_archived",
+            "existing_session_completed_at",
             "has_updates_for_existing",
             "update_summary",
         )
@@ -2350,6 +2484,55 @@ class FamilyReviewStore:
             progress("Moving verified Family MKV to Jellyfin…", 97.0)
             _move_verified_to_jellyfin(target, final_jf)
 
+    def _record_render_completion(
+        self,
+        session_id: str,
+        *,
+        revision_sha256: str,
+        destination_relative: str | None,
+        completed_at: str,
+    ) -> None:
+        try:
+            self.mark_session_completed(
+                session_id,
+                revision_sha256=revision_sha256,
+                destination_relative=destination_relative,
+                completed_at=completed_at,
+            )
+        except (FamilyFilterError, KeyError, OSError):
+            pass
+
+    def _finalize_render_job(
+        self,
+        session_id: str,
+        *,
+        job: dict,
+        final_status: str,
+        revision_sha256: str,
+        destination_relative: str | None,
+        error_msg: str | None,
+    ) -> None:
+        done_at = _utc_now()
+        if final_status == "completed":
+            self._record_render_completion(
+                session_id,
+                revision_sha256=revision_sha256,
+                destination_relative=destination_relative,
+                completed_at=done_at,
+            )
+        with _RENDER_LOCK:
+            _RENDER_JOBS[session_id] = {
+                **job,
+                "status": final_status,
+                "stage": "Completed" if final_status == "completed" else job["stage"],
+                "progress_pct": (
+                    100.0 if final_status == "completed" else job["progress_pct"]
+                ),
+                "updated_at": done_at,
+                "finished_at": done_at,
+                "error": error_msg,
+            }
+
     def start_render(
         self,
         session_id: str,
@@ -2447,21 +2630,14 @@ class FamilyReviewStore:
                     if isinstance(exc, FamilyFilterError)
                     else type(exc).__name__
                 )
-            with _RENDER_LOCK:
-                done_at = _utc_now()
-                _RENDER_JOBS[session_id] = {
-                    **job,
-                    "status": final_status,
-                    "stage": "Completed"
-                    if final_status == "completed"
-                    else job["stage"],
-                    "progress_pct": (
-                        100.0 if final_status == "completed" else job["progress_pct"]
-                    ),
-                    "updated_at": done_at,
-                    "finished_at": done_at,
-                    "error": error_msg,
-                }
+            self._finalize_render_job(
+                session_id,
+                job=job,
+                final_status=final_status,
+                revision_sha256=digest,
+                destination_relative=destination_relative,
+                error_msg=error_msg,
+            )
 
         threading.Thread(target=_worker, daemon=True).start()
         return initial_snapshot

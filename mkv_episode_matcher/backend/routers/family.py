@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Literal
@@ -15,10 +17,17 @@ from mkv_episode_matcher.backend.dependencies import (
     get_catalogue_contribution_store,
     get_family_plan_store,
     get_handbrake_profile_store,
+    get_orchestration_store,
+    get_pipeline_queue_store,
 )
 from mkv_episode_matcher.backend.family_review_store import (
     FamilyReviewStore,
     _resolve_jellyfin_destination,
+)
+from mkv_episode_matcher.backend.family_scan import (
+    clear_family_scan_progress,
+    get_family_scan_progress,
+    get_family_scan_worker_blocker,
 )
 from mkv_episode_matcher.core.config_manager import get_config_manager
 from mkv_episode_matcher.core.environment import load_environment_settings
@@ -90,6 +99,99 @@ class OpenDiscoveredRequest(BaseModel):
     mode: Literal["auto", "sync", "fresh"] = "auto"
     label: str | None = Field(default=None, max_length=120)
     source_path: str | None = Field(default=None, max_length=1024)
+
+
+class ArchiveSessionRequest(BaseModel):
+    archived: bool
+
+
+def _queue_display_title(pipeline, media_id: str) -> str:
+    try:
+        item = pipeline.get(media_id)
+        payload = json.loads(item.artifact.contract_path.read_text(encoding="utf-8"))
+        if isinstance(payload, dict):
+            title = payload.get("display_title")
+            if isinstance(title, str) and title.strip():
+                return title.strip()[:120]
+            rel = payload.get("library_relative")
+            if isinstance(rel, str) and rel.strip():
+                return Path(rel.replace("\\", "/")).stem[:120]
+    except Exception:
+        pass
+    cleaned = re.sub(r"-[0-9a-f]{16}-title-\d+$", "", media_id)
+    cleaned = re.sub(r"--disc-\d+$", "", cleaned)
+    cleaned = re.sub(r"[-_]+", " ", cleaned).strip()
+    return cleaned[:120] or media_id[:120]
+
+
+@router.get("/queue")
+def list_family_queue(store: StoreDep) -> dict[str, object]:
+    cfg = get_config_manager().load()
+    jobs = get_orchestration_store()
+    pipeline = get_pipeline_queue_store()
+    rows = jobs.list_family_scan_queue(default=bool(cfg.automatic_family_scan))
+    items: list[dict[str, object]] = []
+    for row in rows:
+        job_id = str(row["job_id"])
+        media_id = str(row["media_id"])
+        fingerprint = str(row["fingerprint"])
+        title_match = re.search(r"-title-(\d+)$", media_id)
+        title_index = int(title_match.group(1)) if title_match else None
+        progress = get_family_scan_progress(job_id, media_id)
+        session_id = store.find_session_for_binding(
+            disc_fingerprint=fingerprint,
+            title_index=title_index,
+        )
+        items.append({
+            **row,
+            "display_title": _queue_display_title(pipeline, media_id),
+            "title_index": title_index,
+            "session_id": session_id,
+            "stage": progress.get("stage") if progress else None,
+            "progress_pct": progress.get("progress_pct") if progress else None,
+            "started_at": progress.get("started_at") if progress else None,
+            "updated_at": progress.get("updated_at") if progress else None,
+            "error": progress.get("error") if progress else None,
+        })
+    return {
+        "items": items,
+        "worker": {
+            "automatic_family_scan": bool(cfg.automatic_family_scan),
+            "automatic_processing_enabled": bool(cfg.automatic_processing_enabled),
+            "queue_paused": bool(pipeline.is_paused()),
+            "blocker": get_family_scan_worker_blocker(),
+        },
+    }
+
+
+@router.post("/queue/{job_id}/{media_id}/retry")
+def retry_family_queue_item(job_id: str, media_id: str) -> dict[str, object]:
+    if not get_orchestration_store().requeue_family_scan(job_id, media_id):
+        raise HTTPException(
+            status_code=404, detail="Family queue item is not retryable"
+        )
+    clear_family_scan_progress(job_id, media_id)
+    return {"requeued": True}
+
+
+@router.post("/queue/{job_id}/{media_id}/skip")
+def skip_family_queue_item(job_id: str, media_id: str) -> dict[str, object]:
+    if not get_orchestration_store().skip_family_scan(job_id, media_id):
+        raise HTTPException(status_code=404, detail="Family queue item is not waiting")
+    clear_family_scan_progress(job_id, media_id)
+    return {"skipped": True}
+
+
+@router.post("/sessions/{session_id}/archive")
+def archive_session(
+    session_id: str, body: ArchiveSessionRequest, store: StoreDep
+) -> dict:
+    try:
+        return store.set_session_archived(session_id, body.archived)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Session not found") from None
+    except FamilyFilterError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
 @router.get("/sessions")

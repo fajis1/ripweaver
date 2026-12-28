@@ -230,3 +230,79 @@ def test_local_vision_accepts_custom_base_url():
 
     with LocalVision(base_url="http://127.0.0.1:11435/") as vision:
         assert vision.base_url == "http://127.0.0.1:11435"
+
+
+def test_family_scan_queue_list_skip_and_requeue(tmp_path):
+    store = OrchestrationStore(tmp_path / "jobs.sqlite3")
+    preview, _, _ = _preview(tmp_path)
+    job = store.create_job(preview, idempotency_key="queue-test-job")
+    fingerprint = re.search(
+        r"/([0-9a-f]{16})/", job.preview["jobs"][0]["staging_destination"]
+    )[1]
+    store.register_family_scan_inputs(job.job_id, ((fingerprint, "movie-q1"),))
+
+    items = store.list_family_scan_queue(default=True)
+    assert len(items) == 1
+    assert items[0]["media_id"] == "movie-q1"
+    assert items[0]["state"] == "waiting"
+    assert items[0]["enabled"] is True
+
+    assert store.skip_family_scan(job.job_id, "movie-q1") is True
+    assert store.skip_family_scan(job.job_id, "movie-q1") is False
+    items = store.list_family_scan_queue(default=True)
+    assert items[0]["state"] == "skipped"
+    assert items[0]["enabled"] is False
+
+    assert store.requeue_family_scan(job.job_id, "movie-q1") is True
+    items = store.list_family_scan_queue(default=True)
+    assert items[0]["state"] == "waiting"
+    assert items[0]["enabled"] is True
+
+
+def test_family_queue_api_routes(tmp_path, monkeypatch):
+    from fastapi import HTTPException
+
+    from mkv_episode_matcher.backend.routers import family as family_router
+    from mkv_episode_matcher.core import config_manager
+    from mkv_episode_matcher.core.models import Config
+    from mkv_episode_matcher.pipeline_queue import PipelineQueueStore
+
+    orch_dir = tmp_path / "orchestration"
+    orch_dir.mkdir()
+    job_store = OrchestrationStore(orch_dir / "jobs.sqlite3")
+    pipeline_store = PipelineQueueStore(orch_dir / "pipeline.sqlite3")
+    review_store = family_router.FamilyReviewStore(root=orch_dir)
+    preview, _, _ = _preview(tmp_path)
+    job = job_store.create_job(preview, idempotency_key="api-queue-job")
+    fingerprint = re.search(
+        r"/([0-9a-f]{16})/", job.preview["jobs"][0]["staging_destination"]
+    )[1]
+    job_store.register_family_scan_inputs(
+        job.job_id,
+        ((fingerprint, "Movie-Test--disc-01-" + fingerprint + "-title-000"),),
+    )
+    job_store.settle_family_scan(
+        job.job_id, "Movie-Test--disc-01-" + fingerprint + "-title-000", "skipped"
+    )
+
+    cfg = Config(cache_dir=tmp_path / "cache", automatic_family_scan=True)
+    monkeypatch.setattr(
+        config_manager, "get_config_manager", lambda: SimpleNamespace(load=lambda: cfg)
+    )
+    monkeypatch.setattr(family_router, "get_orchestration_store", lambda: job_store)
+    monkeypatch.setattr(
+        family_router, "get_pipeline_queue_store", lambda: pipeline_store
+    )
+
+    res = family_router.list_family_queue(review_store)
+    assert len(res["items"]) == 1
+    assert res["items"][0]["state"] == "skipped"
+    assert res["items"][0]["title_index"] == 0
+    assert res["worker"]["automatic_family_scan"] is True
+
+    mid = "Movie-Test--disc-01-" + fingerprint + "-title-000"
+    assert family_router.retry_family_queue_item(job.job_id, mid) == {"requeued": True}
+    with pytest.raises(HTTPException) as caught:
+        family_router.retry_family_queue_item(job.job_id, mid)
+    assert caught.value.status_code == 404
+    assert family_router.skip_family_queue_item(job.job_id, mid) == {"skipped": True}
