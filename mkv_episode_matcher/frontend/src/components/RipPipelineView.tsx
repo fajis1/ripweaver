@@ -4390,6 +4390,12 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                 .map((item) => item.title_index));
               const skippedDiscTitles = (pipelineQueue?.title_dispositions ?? [])
                 .filter((item) => driveFingerprint && item.disc_fingerprint === driveFingerprint && item.disposition === 'skip');
+              const autoDeletedShortTitles = skippedDiscTitles.filter(
+                (item) => item.reason === 'short_title_auto_deleted',
+              );
+              const forceIgnoredDiscTitles = skippedDiscTitles.filter(
+                (item) => item.reason !== 'short_title_auto_deleted',
+              );
               const safelyPresentTitleIndexes = new Set([
                 ...organizedTitleIndexes,
                 ...drivePipelineItems
@@ -4496,8 +4502,8 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                       ? `rip complete · identification ${identificationActiveItems.some((item) => item.state === 'running') ? 'running' : 'queued'}`
                     : outstandingDiscReviewItems.length > 0
                       ? `rip complete · ${outstandingDiscReviewItems.length} saved ${outstandingDiscReviewItems.length === 1 ? 'result needs' : 'results need'} review`
-                      : skippedDiscTitles.length > 0
-                        ? `rip complete with ${skippedDiscTitles.length} force-ignored ${skippedDiscTitles.length === 1 ? 'title' : 'titles'}`
+                      : forceIgnoredDiscTitles.length > 0
+                        ? `rip complete with ${forceIgnoredDiscTitles.length} force-ignored ${forceIgnoredDiscTitles.length === 1 ? 'title' : 'titles'}`
                         : 'rip complete · all relevant titles safely present'
                 : identificationNeedsAttention
                   ? 'identification needs attention'
@@ -4539,7 +4545,7 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                 ? 'text-red-300'
                 : driveRipping
                   ? 'text-blue-300'
-                  : drivePreparing || discIdentityNeedsVerification || identificationNeedsAttention || outstandingDiscDownstreamItems.length > 0 || skippedDiscTitles.length > 0
+                  : drivePreparing || discIdentityNeedsVerification || identificationNeedsAttention || outstandingDiscDownstreamItems.length > 0 || forceIgnoredDiscTitles.length > 0
                     ? 'text-amber-300'
                     : driveRipComplete
                       ? 'text-green-300'
@@ -4551,7 +4557,7 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                   ? 'border-red-500/60 bg-red-500/10'
                   : driveRipping
                     ? 'border-blue-400/60 bg-blue-500/10'
-                  : drivePreparing || discIdentityNeedsVerification || identificationNeedsAttention || outstandingDiscDownstreamItems.length > 0 || skippedDiscTitles.length > 0
+                  : drivePreparing || discIdentityNeedsVerification || identificationNeedsAttention || outstandingDiscDownstreamItems.length > 0 || forceIgnoredDiscTitles.length > 0
                     ? 'border-amber-400/60 bg-amber-500/10'
                   : driveRipComplete
                     ? 'border-green-400/60 bg-green-500/10'
@@ -4564,9 +4570,9 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2 font-semibold text-white">
                         <span>Optical drive {opticalDriveNumber(drive)}{drive.display_name ? ` · ${drive.display_name}` : ''}{drive.disc_label ? ` — ${drive.disc_label}` : ''}</span>
-                        {skippedDiscTitles.length > 0 && <span className="rounded-full border border-amber-300/50 bg-amber-400/15 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-200">⚠ {skippedDiscTitles.length} force-ignored {skippedDiscTitles.length === 1 ? 'title' : 'titles'}</span>}
+                        {forceIgnoredDiscTitles.length > 0 && <span className="rounded-full border border-amber-300/50 bg-amber-400/15 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-200">⚠ {forceIgnoredDiscTitles.length} force-ignored {forceIgnoredDiscTitles.length === 1 ? 'title' : 'titles'}</span>}
                       </div>
-                      <div className={`text-xs font-bold uppercase ${driveNeedsAction || driveFailed ? 'text-red-300' : driveRipping ? 'text-blue-200' : drivePreparing || discIdentityNeedsVerification || identificationNeedsAttention || outstandingDiscDownstreamItems.length > 0 || skippedDiscTitles.length > 0 ? 'text-amber-300' : driveRipComplete ? 'text-green-300' : drive.has_disc ? 'text-blue-300' : 'text-slate-400'}`}>{drive.has_disc ? driveStatus : 'empty tray'}</div>
+                      <div className={`text-xs font-bold uppercase ${driveNeedsAction || driveFailed ? 'text-red-300' : driveRipping ? 'text-blue-200' : drivePreparing || discIdentityNeedsVerification || identificationNeedsAttention || outstandingDiscDownstreamItems.length > 0 || forceIgnoredDiscTitles.length > 0 ? 'text-amber-300' : driveRipComplete ? 'text-green-300' : drive.has_disc ? 'text-blue-300' : 'text-slate-400'}`}>{drive.has_disc ? driveStatus : 'empty tray'}</div>
                     </div>
                   </div>
                   {drive.has_disc && <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -4590,18 +4596,35 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                     </label>
                   </div>}
                   {drive.has_disc && <div className="text-xs text-[var(--text-muted)]">Optional hints: leave blank for automatic classification and the default transcode profile. A content hint changes search priority but still permits fallback.</div>}
-                  {drive.has_disc && skippedDiscTitles.length > 0 && (
+                  {drive.has_disc && forceIgnoredDiscTitles.length > 0 && (
                     <div className="rounded-lg border border-amber-400/40 bg-amber-500/15 p-3 text-sm text-amber-100">
-                      <div className="font-semibold">{skippedDiscTitles.length} disc {skippedDiscTitles.length === 1 ? 'title is' : 'titles are'} being forcefully ignored</div>
+                      <div className="font-semibold">{forceIgnoredDiscTitles.length} disc {forceIgnoredDiscTitles.length === 1 ? 'title is' : 'titles are'} being forcefully ignored</div>
                       <div className="mt-1 text-xs text-amber-100/75">No staged MKV exists for an excluded unreadable title, so RipWeaver cannot identify or manually name it yet. Restore it to prepare another read attempt.</div>
                       <div className="mt-3 flex flex-wrap gap-2">
-                        {skippedDiscTitles.map((skipped) => (
+                        {forceIgnoredDiscTitles.map((skipped) => (
                           <button key={`${skipped.disc_fingerprint}-${skipped.title_index}`} type="button" className="btn btn-secondary text-xs" disabled={controlling || preparingDrive === drive.drive_index} onClick={() => restoreSkippedDiscTitle(skipped, drive, job)}>
                             Restore title {skipped.title_index} and prepare retry
                           </button>
                         ))}
                       </div>
                     </div>
+                  )}
+                  {drive.has_disc && autoDeletedShortTitles.length > 0 && (
+                    <details className="rounded-lg border border-[var(--border-color)] bg-black/15 px-3 py-2 text-xs text-[var(--text-muted)]">
+                      <summary className="cursor-pointer select-none font-medium text-white/80 hover:text-white">
+                        {autoDeletedShortTitles.length} short {autoDeletedShortTitles.length === 1 ? 'title' : 'titles'} (&lt; 60s) automatically removed
+                      </summary>
+                      <div className="mt-2 space-y-2">
+                        <p>These clips were shorter than the 60-second auto-delete cutoff (such as menu loops, logos, or warnings) and were automatically removed after ripping. Restore an individual title only if you want to include it in a future rip.</p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {autoDeletedShortTitles.map((skipped) => (
+                            <button key={`${skipped.disc_fingerprint}-${skipped.title_index}`} type="button" className="btn btn-secondary text-xs py-1 px-2" disabled={controlling || preparingDrive === drive.drive_index} onClick={() => restoreSkippedDiscTitle(skipped, drive, job)}>
+                              Restore title {skipped.title_index}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </details>
                   )}
                   {drive.has_disc && drivePreparing && !job && (
                     <div className="rounded-lg border border-amber-400/30 bg-amber-400/10 p-3 text-sm text-amber-100">
@@ -4820,7 +4843,7 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                       )}
                     </div>
                   )}
-                  {drive.has_disc && (discResultItems.length > 0 || skippedDiscTitles.length > 0 || missingInventoryTitleIndexes.length > 0 || unavailableInventoryTitleIndexes.length > 0) && (
+                  {drive.has_disc && (discResultItems.length > 0 || forceIgnoredDiscTitles.length > 0 || missingInventoryTitleIndexes.length > 0 || unavailableInventoryTitleIndexes.length > 0) && (
                     <details open={driveRipComplete || Boolean(failedRipJob) || undefined} className="rounded-lg border border-blue-400/30 bg-blue-500/10 p-3 text-sm text-blue-100">
                       <summary className="cursor-pointer font-semibold">All ripped titles and identification results ({discResultItems.length})</summary>
                       <div className="mt-3 space-y-2">
@@ -4879,7 +4902,7 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                             </div>
                           );
                         })}
-                        {skippedDiscTitles.map((item) => (
+                        {forceIgnoredDiscTitles.map((item) => (
                           <div key={`result-skip-${item.disc_fingerprint}-${item.title_index}`} className="rounded border border-amber-300/35 bg-amber-500/10 p-2">
                             <div className="font-semibold text-amber-50">Title {item.title_index} · forcefully ignored</div>
                             <div className="mt-1 text-xs font-semibold text-amber-100">Recommendation: do not rip unless you intentionally restore this title for another relevance/read test.</div>
@@ -6714,27 +6737,53 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
             </div>
           )}
 
-          {(preview.skipped_titles ?? []).length > 0 && (
-            <div className="rounded-xl border border-amber-400/40 bg-amber-500/10 p-4">
-              <div className="font-bold text-amber-100">Titles remembered as skipped</div>
-              <div className="mt-1 text-sm text-amber-100/75">
-                These exact fingerprint/title combinations are excluded because of an explicit saved decision, such as removable content or a repeatedly unreadable title.
-              </div>
-              <div className="mt-3 space-y-2">
-                {preview.skipped_titles.map((skipped) => (
-                  <div key={`${skipped.disc_fingerprint}-${skipped.title_index}`} className="flex flex-wrap items-center justify-between gap-3 rounded border border-amber-300/25 bg-black/15 p-3">
-                    <div>
-                      <div className="font-semibold text-amber-50">Title {skipped.title_index} · {skipped.reason.replaceAll('_', ' ')}</div>
-                      <div className="mt-1 text-xs text-amber-100/70">It will not be sent to MakeMKV while this saved decision remains active.</div>
+          {(() => {
+            const allSkipped = preview.skipped_titles ?? [];
+            const autoShort = allSkipped.filter((item) => item.reason === 'short_title_auto_deleted');
+            const otherSkipped = allSkipped.filter((item) => item.reason !== 'short_title_auto_deleted');
+            return (
+              <>
+                {otherSkipped.length > 0 && (
+                  <div className="rounded-xl border border-amber-400/40 bg-amber-500/10 p-4">
+                    <div className="font-bold text-amber-100">Titles remembered as skipped</div>
+                    <div className="mt-1 text-sm text-amber-100/75">
+                      These exact fingerprint/title combinations are excluded because of an explicit saved decision, such as removable content or a repeatedly unreadable title.
                     </div>
-                    <button type="button" className="btn btn-secondary text-xs" disabled={controlling} onClick={() => restoreSkippedDiscTitle(skipped)}>
-                      Restore title to future rips
-                    </button>
+                    <div className="mt-3 space-y-2">
+                      {otherSkipped.map((skipped) => (
+                        <div key={`${skipped.disc_fingerprint}-${skipped.title_index}`} className="flex flex-wrap items-center justify-between gap-3 rounded border border-amber-300/25 bg-black/15 p-3">
+                          <div>
+                            <div className="font-semibold text-amber-50">Title {skipped.title_index} · {skipped.reason.replaceAll('_', ' ')}</div>
+                            <div className="mt-1 text-xs text-amber-100/70">It will not be sent to MakeMKV while this saved decision remains active.</div>
+                          </div>
+                          <button type="button" className="btn btn-secondary text-xs" disabled={controlling} onClick={() => restoreSkippedDiscTitle(skipped)}>
+                            Restore title to future rips
+                          </button>
+                        </div>
+                      ))}
+                    </div>
                   </div>
-                ))}
-              </div>
-            </div>
-          )}
+                )}
+                {autoShort.length > 0 && (
+                  <details className="rounded-lg border border-[var(--border-color)] bg-black/15 px-3 py-2 text-xs text-[var(--text-muted)]">
+                    <summary className="cursor-pointer select-none font-medium text-white/80 hover:text-white">
+                      {autoShort.length} short {autoShort.length === 1 ? 'title' : 'titles'} (&lt; 60s) automatically removed
+                    </summary>
+                    <div className="mt-2 space-y-2">
+                      <p>These clips were shorter than the 60-second auto-delete cutoff (such as menu loops, logos, or warnings) and were automatically removed after ripping. Restore an individual title only if you want to include it in a future rip.</p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {autoShort.map((skipped) => (
+                          <button key={`${skipped.disc_fingerprint}-${skipped.title_index}`} type="button" className="btn btn-secondary text-xs py-1 px-2" disabled={controlling} onClick={() => restoreSkippedDiscTitle(skipped)}>
+                            Restore title {skipped.title_index}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </details>
+                )}
+              </>
+            );
+          })()}
 
           {preview.skipped_discs.length > 0 && (
             <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4">
