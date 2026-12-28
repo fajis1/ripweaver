@@ -133,3 +133,32 @@ def test_verified_handoff_scans_only_an_identified_feature(
     assert store.family_scan_status(job.job_id)[1] == {
         fingerprint: "ready" if is_movie else "skipped"
     }
+
+
+def test_set_default_family_scan_persists_toggle(monkeypatch, tmp_path):
+    from mkv_episode_matcher.backend.routers import rip as rip_router
+    from mkv_episode_matcher.core import config_manager
+    from mkv_episode_matcher.core.models import Config
+
+    saved = {"cfg": Config(cache_dir=tmp_path, automatic_family_scan=False)}
+
+    class _FakeManager:
+        def load(self):
+            return saved["cfg"]
+
+        def save(self, cfg):
+            saved["cfg"] = cfg
+
+    monkeypatch.setattr(config_manager, "get_config_manager", lambda: _FakeManager())
+
+    on_resp = rip_router.set_default_family_scan(
+        rip_router.DefaultFamilyScanRequest(enabled=True)
+    )
+    assert on_resp["automatic_family_scan"] is True
+    assert saved["cfg"].automatic_family_scan is True
+
+    off_resp = rip_router.set_default_family_scan(
+        rip_router.DefaultFamilyScanRequest(enabled=False)
+    )
+    assert off_resp["automatic_family_scan"] is False
+    assert saved["cfg"].automatic_family_scan is False

@@ -4472,6 +4472,33 @@ class FamilyScanPreferenceRequest(BaseModel):
     enabled: bool
 
 
+class DefaultFamilyScanRequest(BaseModel):
+    enabled: bool
+
+
+@router.post("/family-scan/default")
+def set_default_family_scan(request: DefaultFamilyScanRequest) -> dict[str, object]:
+    from mkv_episode_matcher.core.config_manager import get_config_manager
+
+    manager = get_config_manager()
+    config = manager.load()
+    updated = config.model_copy(
+        update={"automatic_family_scan": bool(request.enabled)}
+    )
+    manager.save(updated)
+    return {
+        "automatic_family_scan": bool(updated.automatic_family_scan),
+        "family_analyzer_configured": bool(
+            getattr(updated, "family_analyzer_path", None)
+            or getattr(updated, "family_timing_python", None)
+            or (
+                getattr(updated, "external_ai_enabled", False)
+                and getattr(updated, "external_asr_url", None)
+            )
+        ),
+    }
+
+
 @router.put("/jobs/{job_id}/family-scan", response_model=OrchestrationJobResponse)
 def update_family_scan_preference(
     job_id: str,

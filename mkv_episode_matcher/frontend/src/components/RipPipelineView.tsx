@@ -248,6 +248,8 @@ interface OrchestrationJob {
 interface JobDashboard {
   automatic_processing_enabled: boolean;
   automatic_eject_after_rip: boolean;
+  automatic_family_scan?: boolean;
+  family_analyzer_configured?: boolean;
   watcher_attached: boolean;
   jobs: OrchestrationJob[];
 }
@@ -355,6 +357,7 @@ interface PublicConfig {
   remember_last_handbrake_profile?: boolean;
   makemkv_path?: string;
   automatic_eject_after_rip?: boolean;
+  automatic_family_scan?: boolean;
   automatic_gemini_ambiguity_fallback?: boolean;
   retained_source_ttl_days?: number;
   short_title_review_seconds?: number;
@@ -1067,6 +1070,8 @@ const RipPipelineView = ({ onOpenSettings, onOpenDashboard, queueOnly = false, a
   const [handbrakeProfiles, setHandbrakeProfiles] = useState<StoredProfile[]>([]);
   const [automaticGeminiFallback, setAutomaticGeminiFallback] = useState(false);
   const [automaticEjectAfterCompletion, setAutomaticEjectAfterCompletion] = useState(false);
+  const [automaticFamilyScan, setAutomaticFamilyScan] = useState(false);
+  const [togglingFamilyPlanning, setTogglingFamilyPlanning] = useState(false);
   const [discGeminiFallback, setDiscGeminiFallback] = useState(false);
   const [jellyfinRoots, setJellyfinRoots] = useState({ tv: '', movie: '' });
   const [retainedSourceTtlDays, setRetainedSourceTtlDays] = useState(30);
@@ -1273,6 +1278,7 @@ const RipPipelineView = ({ onOpenSettings, onOpenDashboard, queueOnly = false, a
       }
       setRememberLastProfile(config.remember_last_handbrake_profile !== false);
       setAutomaticEjectAfterCompletion(Boolean(config.automatic_eject_after_rip));
+      setAutomaticFamilyScan(Boolean(config.automatic_family_scan));
       setAutomaticGeminiFallback(Boolean(config.automatic_gemini_ambiguity_fallback));
       setDiscGeminiFallback(Boolean(config.automatic_gemini_ambiguity_fallback));
       setJellyfinRoots({ tv: config.jellyfin_tv_root || '', movie: config.jellyfin_movie_root || '' });
@@ -3929,6 +3935,53 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
     )),
   );
 
+  const familyPlanningEnabled = Boolean(
+    jobDashboard?.automatic_family_scan ?? automaticFamilyScan
+  );
+
+  const toggleFamilyPlanning = async () => {
+    setTogglingFamilyPlanning(true);
+    setError('');
+    try {
+      const nextValue = !familyPlanningEnabled;
+      const response = await fetch('/rip/family-scan/default', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: nextValue }),
+      });
+      const payload = await responsePayload(response);
+      if (!response.ok) {
+        throw new Error(
+          typeof payload.detail === 'string'
+            ? payload.detail
+            : 'Family Planning setting could not be updated.'
+        );
+      }
+      const enabled = Boolean(payload.automatic_family_scan);
+      setAutomaticFamilyScan(enabled);
+      setJobDashboard((current) =>
+        current
+          ? {
+              ...current,
+              automatic_family_scan: enabled,
+              family_analyzer_configured:
+                typeof payload.family_analyzer_configured === 'boolean'
+                  ? payload.family_analyzer_configured
+                  : current.family_analyzer_configured,
+            }
+          : current
+      );
+    } catch (requestError) {
+      setError(
+        requestError instanceof Error
+          ? requestError.message
+          : 'Family Planning setting could not be updated.'
+      );
+    } finally {
+      setTogglingFamilyPlanning(false);
+    }
+  };
+
   return (
     <>
       {queueOnly && pipelineQueue && (
@@ -3957,6 +4010,22 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
         </div>
         {pipelineQueue && (
           <div className="flex flex-wrap items-center justify-end gap-2 rounded-xl border border-[var(--border-color)] bg-black/15 p-3">
+            <button
+              type="button"
+              disabled={togglingFamilyPlanning}
+              aria-pressed={familyPlanningEnabled}
+              onClick={() => void toggleFamilyPlanning()}
+              title="Toggle automatic Family Planning scans for newly ripped movies."
+              className={`rounded-xl px-5 py-2.5 text-sm font-bold transition-all duration-200 ${
+                familyPlanningEnabled
+                  ? 'bg-emerald-600 hover:bg-emerald-500 border border-emerald-400/70 text-white shadow-lg shadow-emerald-600/25'
+                  : 'bg-transparent hover:bg-white/10 border border-[var(--border-color)] text-[var(--text-muted)] hover:text-white'
+              }`}
+            >
+              {togglingFamilyPlanning
+                ? 'Family Planning…'
+                : `Family Planning: ${familyPlanningEnabled ? 'ON' : 'OFF'}`}
+            </button>
             <span className={`mr-1 text-sm font-semibold ${pipelineQueue.paused ? 'text-amber-200' : 'text-green-200'}`}>
               {pipelineQueue.paused && pipelineQueue.startup_resume_in_seconds
                 ? `Queue resumes in ${pipelineQueue.startup_resume_in_seconds}s`
