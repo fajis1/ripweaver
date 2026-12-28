@@ -57,7 +57,11 @@ def _find_executable(
     for name in names:
         discovered = shutil.which(name)
         if discovered:
-            return str(Path(discovered).resolve())
+            path = Path(discovered)
+            if path.is_file():
+                if path.is_symlink() and "winget" in str(path).casefold():
+                    return str(path.absolute())
+                return str(path.resolve())
     for candidate in candidates:
         if candidate.is_file():
             return str(candidate.resolve())

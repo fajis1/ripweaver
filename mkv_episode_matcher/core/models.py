@@ -137,7 +137,7 @@ class Config(BaseModel):
     )
     automatic_organization_enabled: bool = False
     thediscdb_lookup_enabled: bool = False
-    ripweaver_catalogue_enabled: bool = False
+    ripweaver_catalogue_enabled: bool = True
     ripweaver_catalogue_contributions_enabled: bool = False
     ripweaver_family_plan_sharing_enabled: bool = False
     ripweaver_catalogue_url: str = "https://api.ripweaver.com"

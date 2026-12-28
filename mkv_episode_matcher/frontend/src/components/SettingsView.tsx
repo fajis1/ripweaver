@@ -508,7 +508,12 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
             const data = await res.json();
             const found = data.tools || {};
             if (!config) return;
-            setConfig({ ...config, ...Object.fromEntries(Object.entries(found).filter(([, value]) => value)) });
+            const discoveredEntries = Object.entries(found).filter(([, value]) => Boolean(value));
+            const discoveredKeys = new Set(discoveredEntries.map(([key]) => key));
+            setConfig({ ...config, ...Object.fromEntries(discoveredEntries) });
+            setToolErrors((current) =>
+                Object.fromEntries(Object.entries(current).filter(([key]) => !discoveredKeys.has(key)))
+            );
             setMessage({ text: 'Detected installed tools. Save Configuration to keep these paths.', type: 'success' });
         } catch (err) {
             setMessage({ text: 'Could not detect installed tools: ' + String(err), type: 'error' });
