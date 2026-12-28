@@ -162,3 +162,71 @@ def test_set_default_family_scan_persists_toggle(monkeypatch, tmp_path):
     )
     assert off_resp["automatic_family_scan"] is False
     assert saved["cfg"].automatic_family_scan is False
+
+
+def test_disable_family_scan_releases_waiting_movies_to_transcode(
+    monkeypatch, tmp_path
+):
+    from mkv_episode_matcher.backend.routers import rip as rip_router
+    from mkv_episode_matcher.core import config_manager
+    from mkv_episode_matcher.core.models import Config
+    from mkv_episode_matcher.pipeline_queue import PipelineQueueStore
+
+    orch_dir = tmp_path / "orchestration"
+    orch_dir.mkdir()
+    job_store = OrchestrationStore(orch_dir / "jobs.sqlite3")
+    pipeline_store = PipelineQueueStore(orch_dir / "pipeline.sqlite3")
+    preview, _, _ = _preview(tmp_path)
+    job = job_store.create_job(preview, idempotency_key="fp-release-job")
+    fingerprint = re.search(
+        r"/([0-9a-f]{16})/", job.preview["jobs"][0]["staging_destination"]
+    )[1]
+    job_store.authorize(
+        job.job_id,
+        expected_plan_sha256=job.plan_sha256,
+        idempotency_key="fp-release-auth",
+    )
+    job_store.queue(job.job_id, idempotency_key="fp-release-queue")
+    job_store.claim_for_dispatch(job.job_id, idempotency_key="fp-release-run")
+    job_store.register_family_scan_inputs(job.job_id, ((fingerprint, "movie-001"),))
+    assert "movie-001" in job_store.pending_family_media_ids(default=True)
+
+    saved = {"cfg": Config(cache_dir=tmp_path / "cache", automatic_family_scan=True)}
+
+    class _FakeManager:
+        def load(self):
+            return saved["cfg"]
+
+        def save(self, cfg):
+            saved["cfg"] = cfg
+
+    monkeypatch.setattr(config_manager, "get_config_manager", lambda: _FakeManager())
+    monkeypatch.setattr(rip_router, "get_orchestration_store", lambda: job_store)
+    monkeypatch.setattr(rip_router, "get_pipeline_queue_store", lambda: pipeline_store)
+
+    resp = rip_router.set_default_family_scan(
+        rip_router.DefaultFamilyScanRequest(enabled=False, release_waiting=True)
+    )
+    assert resp["automatic_family_scan"] is False
+    assert resp["waiting_family_scan_count"] == 0
+    assert resp["released_media_ids"] == ["movie-001"]
+    assert "movie-001" not in job_store.pending_family_media_ids(default=True)
+    assert "movie-001" not in job_store.pending_family_media_ids(default=False)
+
+
+def test_jellyfin_resolution_label_widescreen_1920x800():
+    from mkv_episode_matcher.media.organizer import jellyfin_resolution_label
+
+    assert (
+        jellyfin_resolution_label(800, "progressive", width=1920)
+        == "widescreen 1920x800"
+    )
+    assert jellyfin_resolution_label(1080, "progressive", width=1920) == "1080p"
+    assert jellyfin_resolution_label(800, "progressive") == "800p"
+
+
+def test_local_vision_accepts_custom_base_url():
+    from mkv_episode_matcher.media.family_vision import LocalVision
+
+    with LocalVision(base_url="http://127.0.0.1:11435/") as vision:
+        assert vision.base_url == "http://127.0.0.1:11435"

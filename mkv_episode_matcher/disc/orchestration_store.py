@@ -487,6 +487,32 @@ class OrchestrationStore:
                 )
             )
 
+    def release_waiting_family_scans(self) -> list[str]:
+        """Skip all waiting/scanning Family jobs so held movies proceed straight to transcode."""
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                "SELECT job_id, fingerprint, media_id FROM family_scan_inputs "
+                "WHERE state IN ('waiting', 'scanning')"
+            ).fetchall()
+            if not rows:
+                db.commit()
+                return []
+            db.execute(
+                "UPDATE family_scan_inputs SET state = 'skipped' "
+                "WHERE state IN ('waiting', 'scanning')"
+            )
+            pairs = {(row["job_id"], row["fingerprint"]) for row in rows}
+            for job_id, fingerprint in pairs:
+                db.execute(
+                    """INSERT INTO family_scan_preferences (job_id, fingerprint, enabled)
+                       VALUES (?, ?, 0)
+                       ON CONFLICT(job_id, fingerprint) DO UPDATE SET enabled = 0""",
+                    (job_id, fingerprint),
+                )
+            db.commit()
+            return sorted({row["media_id"] for row in rows})
+
     def update_pipeline_settings(
         self,
         job_id: str,

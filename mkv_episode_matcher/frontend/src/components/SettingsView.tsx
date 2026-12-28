@@ -699,6 +699,7 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                 onChange={(e) => handleChange('cache_dir', e.target.value)}
                                 className="w-full bg-[var(--bg-tertiary)] border border-[var(--border-color)] rounded-lg px-4 py-2 text-white focus:outline-none focus:border-[var(--accent-primary)]"
                             />
+                            <p className="text-xs text-[var(--text-muted)]">Stores downloaded reference subtitles, show metadata, and small diagnostic logs — never large video files or credentials. Safe to leave at default.</p>
                         </div>
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 p-4 bg-[var(--bg-tertiary)]/50 rounded-xl border border-[var(--border-color)]">
                             {[

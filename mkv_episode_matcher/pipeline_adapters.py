@@ -1066,7 +1066,9 @@ class OrganizeStageAdapter:
             raise PipelineQueueError("Library root is unavailable")
         try:
             resolution_label = jellyfin_resolution_label(
-                payload.get("encoded_height"), payload.get("encoded_field_order")
+                payload.get("encoded_height"),
+                payload.get("encoded_field_order"),
+                width=payload.get("encoded_width"),
             )
             relative = add_jellyfin_version_label(relative, resolution_label)
         except OrganizationPlanError as exc:

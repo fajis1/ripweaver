@@ -29,7 +29,8 @@ class WindowFindings(FamilyRecord):
 
 
 class LocalVision:
-    def __init__(self) -> None:
+    def __init__(self, base_url: str | None = None) -> None:
+        self.base_url = (base_url or OLLAMA_URL).rstrip("/")
         self.session = requests.Session()
         self.session.trust_env = False
 
@@ -45,8 +46,9 @@ class LocalVision:
         try:
             with self.session.request(
                 method,
-                OLLAMA_URL + endpoint,
+                self.base_url + endpoint,
                 json=body,
+                headers={"X-Project-Id": "ripweaver"},
                 timeout=(3, timeout),
                 allow_redirects=False,
                 stream=True,

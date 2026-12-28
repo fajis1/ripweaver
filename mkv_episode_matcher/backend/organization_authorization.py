@@ -81,7 +81,9 @@ def _destination(payload: dict, config: Config) -> tuple[Path, PurePosixPath, st
         relative = add_jellyfin_version_label(
             relative,
             jellyfin_resolution_label(
-                payload.get("encoded_height"), payload.get("encoded_field_order")
+                payload.get("encoded_height"),
+                payload.get("encoded_field_order"),
+                width=payload.get("encoded_width"),
             ),
         )
     except OrganizationPlanError as exc:

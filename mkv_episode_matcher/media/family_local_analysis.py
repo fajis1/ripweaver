@@ -406,6 +406,7 @@ class LocalMovieAnalysis:
         remote_asr_model: str = "crisperwhisper-2-small",
         remote_align_enabled: bool = True,
         fallback_local: bool = True,
+        remote_ollama_url: str | None = None,
     ):
         if timing_python is None and not remote_asr_url:
             raise FamilyFilterError(
@@ -423,6 +424,7 @@ class LocalMovieAnalysis:
         self.remote_asr_model = remote_asr_model
         self.remote_align_enabled = remote_align_enabled
         self.fallback_local = fallback_local
+        self.remote_ollama_url = remote_ollama_url
 
     @contextmanager
     def _timing_process(self, attempt: Path) -> Iterator[_LazyTimingSession]:
@@ -476,7 +478,7 @@ class LocalMovieAnalysis:
         attempt = attempt.resolve()
         deadline = time.monotonic() + _MAX_SCAN_SECONDS
         findings = []
-        with LocalVision() as vision, self._timing_process(attempt) as timing:
+        with LocalVision(base_url=self.remote_ollama_url) as vision, self._timing_process(attempt) as timing:
             vision.check()
             for start in range(0, duration, CHUNK_MS):
                 findings.extend(

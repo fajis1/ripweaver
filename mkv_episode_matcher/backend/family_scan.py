@@ -80,9 +80,30 @@ def _verified_source(
     item: QueuedPipelineItem,
     fingerprint: str,
     staging_root: Path,
+    *,
+    deletion_staging_root: Path | None = None,
 ) -> Path:
-    identified = _read_artifact(item.artifact, "identify")
     rip = _read_artifact(pipeline.rip_artifact(item.media_id), "rip")
+    if item.stage == "organize" and item.state == "completed":
+        organized = _read_artifact(item.artifact, "organize")
+        archived_raw = organized.get("archived_source_path")
+        archived_size = organized.get("archived_source_size_bytes")
+        if (
+            deletion_staging_root is None
+            or not isinstance(archived_raw, str)
+            or not isinstance(archived_size, int)
+        ):
+            raise FamilyFilterError("The retained original movie is unavailable")
+        source = Path(archived_raw).resolve(strict=True)
+        if (
+            not source.is_relative_to(deletion_staging_root.resolve(strict=True))
+            or source.suffix.lower() != ".mkv"
+            or not source.is_file()
+            or source.stat().st_size != archived_size
+        ):
+            raise FamilyFilterError("The retained original MKV is unavailable or changed")
+        return source
+    identified = _read_artifact(item.artifact, "identify")
     if (
         rip.get("mode") != "verified-rip-contract"
         or identified.get("mode") != "identified-episode-contract"
@@ -210,12 +231,25 @@ def run_builtin_analyzer(
             )
     except (KeyError, TypeError, ValueError) as exc:
         raise FamilyFilterError("Missing source timeline metadata") from exc
+    external_enabled = bool(getattr(config, "external_ai_enabled", False))
     worker = LocalMovieAnalysis(
         ffmpeg=Path(ffmpeg).resolve(),
         timing_python=config.family_timing_python,
         snapshot=config.family_crisper_snapshot,
         environment=tool_environment(),
         stop=stop,
+        remote_asr_url=(
+            getattr(config, "external_asr_url", None) if external_enabled else None
+        ),
+        remote_asr_model=(
+            getattr(config, "external_asr_family_model", None)
+            or "crisperwhisper-2-small"
+        ),
+        remote_align_enabled=bool(getattr(config, "external_asr_align_enabled", True)),
+        fallback_local=bool(getattr(config, "external_ai_fallback_local", True)),
+        remote_ollama_url=(
+            getattr(config, "external_ollama_url", None) if external_enabled else None
+        ),
     )
     findings = worker.scan(
         source,
@@ -311,11 +345,16 @@ class FamilyScanWorker:
         self.thread.join(timeout=12)
 
     def process_one(self, config) -> bool:
+        has_remote_asr = bool(
+            getattr(config, "external_ai_enabled", False)
+            and getattr(config, "external_asr_url", None)
+        )
         if (
             not config.automatic_processing_enabled
             or not (
                 config.family_analyzer_path
                 or getattr(config, "family_timing_python", None)
+                or has_remote_asr
             )
             or not config.rip_output_root
             or self.pipeline.is_paused()
@@ -329,24 +368,36 @@ class FamilyScanWorker:
                 return True
         return False
 
-    def _try_item(self, config, job_id: str, fingerprint: str, media_id: str) -> bool:
+    def _try_item(self, config, job_id: str, fingerprint: str, media_id: str) -> bool:  # noqa: C901
         try:
             item = self.pipeline.get(media_id)
         except PipelineQueueError:
             self.jobs.settle_family_scan(job_id, media_id, "skipped")
             return False
-        if item.stage != "transcode" or item.state not in {"queued", "review_required"}:
-            if item.stage == "organize" or item.state == "completed":
+        is_retained_archive = False
+        if item.stage == "organize" and item.state == "completed":
+            try:
+                organized = _read_artifact(item.artifact, "organize")
+                archived_raw = organized.get("archived_source_path")
+                is_retained_archive = isinstance(archived_raw, str) and bool(
+                    archived_raw.strip()
+                )
+            except (OSError, FamilyFilterError, PipelineQueueError, ValueError):
+                is_retained_archive = False
+            if not is_retained_archive:
                 self.jobs.settle_family_scan(job_id, media_id, "skipped")
+                return False
+        elif item.stage != "transcode" or item.state not in {"queued", "review_required"}:
             return False
-        try:
-            identified = _read_artifact(item.artifact, "identify")
-        except (OSError, FamilyFilterError, PipelineQueueError, ValueError):
-            self.jobs.settle_family_scan(job_id, media_id, "failed")
-            return False
-        if identified.get("family_main_feature") is not True:
-            self.jobs.settle_family_scan(job_id, media_id, "skipped")
-            return False
+        if not is_retained_archive:
+            try:
+                identified = _read_artifact(item.artifact, "identify")
+            except (OSError, FamilyFilterError, PipelineQueueError, ValueError):
+                self.jobs.settle_family_scan(job_id, media_id, "failed")
+                return False
+            if identified.get("family_main_feature") is not True:
+                self.jobs.settle_family_scan(job_id, media_id, "skipped")
+                return False
         if not config.family_analyzer_path and not self._builtin_available(config):
             return False
         if not self.jobs.claim_family_scan(
@@ -366,7 +417,11 @@ class FamilyScanWorker:
         self, config, item: QueuedPipelineItem, job_id: str, fingerprint: str
     ) -> None:
         source = _verified_source(
-            self.pipeline, item, fingerprint, config.rip_output_root
+            self.pipeline,
+            item,
+            fingerprint,
+            config.rip_output_root,
+            deletion_staging_root=getattr(config, "deletion_staging_root", None),
         )
         root = (
             config.cache_dir.parent
@@ -393,12 +448,32 @@ class FamilyScanWorker:
         if monotonic() < self.next_setup_check:
             return False
         try:
-            timing_command(config.family_timing_python, config.family_crisper_snapshot)
-            identity = config.family_timing_python, config.family_crisper_snapshot
-            if identity != self.timing_setup:
-                check_timing_runtime(*identity)
-                self.timing_setup = identity
-            with LocalVision() as vision:
+            external_enabled = bool(getattr(config, "external_ai_enabled", False))
+            remote_asr = (
+                getattr(config, "external_asr_url", None) if external_enabled else None
+            )
+            remote_ollama = (
+                getattr(config, "external_ollama_url", None)
+                if external_enabled
+                else None
+            )
+            if remote_asr:
+                from mkv_episode_matcher.core.external_ai import (
+                    probe_external_asr_server,
+                )
+
+                probe = probe_external_asr_server(remote_asr)
+                if not probe.get("reachable"):
+                    raise FamilyFilterError("External ASR server is unreachable")
+            else:
+                timing_command(
+                    config.family_timing_python, config.family_crisper_snapshot
+                )
+                identity = config.family_timing_python, config.family_crisper_snapshot
+                if identity != self.timing_setup:
+                    check_timing_runtime(*identity)
+                    self.timing_setup = identity
+            with LocalVision(base_url=remote_ollama) as vision:
                 vision.check()
         except FamilyFilterError:
             self.next_setup_check = monotonic() + 15

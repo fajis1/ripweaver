@@ -250,6 +250,7 @@ interface JobDashboard {
   automatic_eject_after_rip: boolean;
   automatic_family_scan?: boolean;
   family_analyzer_configured?: boolean;
+  waiting_family_scan_count?: number;
   watcher_attached: boolean;
   jobs: OrchestrationJob[];
 }
@@ -3998,16 +3999,26 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
   const familyPlanningEnabled = Boolean(
     jobDashboard?.automatic_family_scan ?? automaticFamilyScan
   );
+  const waitingFamilyScanCount = jobDashboard?.waiting_family_scan_count ?? 0;
 
   const toggleFamilyPlanning = async () => {
+    const nextValue = !familyPlanningEnabled;
+    if (
+      !nextValue
+      && waitingFamilyScanCount > 0
+      && !window.confirm(
+        `Disable Family Planning and release ${waitingFamilyScanCount} waiting ${waitingFamilyScanCount === 1 ? 'movie' : 'movies'} straight to normal transcoding without applying any Family edits?`,
+      )
+    ) {
+      return;
+    }
     setTogglingFamilyPlanning(true);
     setError('');
     try {
-      const nextValue = !familyPlanningEnabled;
       const response = await fetch('/rip/family-scan/default', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: nextValue }),
+        body: JSON.stringify({ enabled: nextValue, release_waiting: !nextValue }),
       });
       const payload = await responsePayload(response);
       if (!response.ok) {
@@ -4024,6 +4035,10 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
           ? {
               ...current,
               automatic_family_scan: enabled,
+              waiting_family_scan_count:
+                typeof payload.waiting_family_scan_count === 'number'
+                  ? payload.waiting_family_scan_count
+                  : current.waiting_family_scan_count,
               family_analyzer_configured:
                 typeof payload.family_analyzer_configured === 'boolean'
                   ? payload.family_analyzer_configured
@@ -4031,6 +4046,11 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
             }
           : current
       );
+      if (Array.isArray(payload.released_media_ids) && payload.released_media_ids.length > 0) {
+        setReviewNotice(
+          `Family Planning turned off. Released ${payload.released_media_ids.length} waiting ${payload.released_media_ids.length === 1 ? 'movie' : 'movies'} straight to normal transcoding without Family edits.`,
+        );
+      }
     } catch (requestError) {
       setError(
         requestError instanceof Error
@@ -4084,7 +4104,9 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
             >
               {togglingFamilyPlanning
                 ? 'Family Planning…'
-                : `Family Planning: ${familyPlanningEnabled ? 'ON' : 'OFF'}`}
+                : familyPlanningEnabled && waitingFamilyScanCount > 0
+                  ? `Family Planning: ON (${waitingFamilyScanCount} waiting)`
+                  : `Family Planning: ${familyPlanningEnabled ? 'ON' : 'OFF'}`}
             </button>
             <span className={`mr-1 text-sm font-semibold ${pipelineQueue.paused ? 'text-amber-200' : 'text-green-200'}`}>
               {pipelineQueue.paused && pipelineQueue.startup_resume_in_seconds

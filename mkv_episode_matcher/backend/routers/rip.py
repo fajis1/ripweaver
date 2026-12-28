@@ -775,6 +775,7 @@ class OrchestrationJobListResponse(BaseModel):
     automatic_eject_after_rip: bool
     automatic_family_scan: bool = False
     family_analyzer_configured: bool = False
+    waiting_family_scan_count: int = 0
     watcher_attached: bool
     jobs: list[OrchestrationJobResponse]
 
@@ -4474,6 +4475,7 @@ class FamilyScanPreferenceRequest(BaseModel):
 
 class DefaultFamilyScanRequest(BaseModel):
     enabled: bool
+    release_waiting: bool = False
 
 
 @router.post("/family-scan/default")
@@ -4486,6 +4488,18 @@ def set_default_family_scan(request: DefaultFamilyScanRequest) -> dict[str, obje
         update={"automatic_family_scan": bool(request.enabled)}
     )
     manager.save(updated)
+    released_media_ids: list[str] = []
+    waiting_count = 0
+    jobs_db = updated.cache_dir.parent / "orchestration" / "jobs.sqlite3"
+    if jobs_db.is_file():
+        job_store = get_orchestration_store()
+        if not request.enabled and request.release_waiting:
+            released_media_ids = job_store.release_waiting_family_scans()
+            if released_media_ids:
+                get_pipeline_queue_store().set_paused(False)
+        waiting_count = len(
+            job_store.pending_family_media_ids(default=bool(updated.automatic_family_scan))
+        )
     return {
         "automatic_family_scan": bool(updated.automatic_family_scan),
         "family_analyzer_configured": bool(
@@ -4496,6 +4510,8 @@ def set_default_family_scan(request: DefaultFamilyScanRequest) -> dict[str, obje
                 and getattr(updated, "external_asr_url", None)
             )
         ),
+        "waiting_family_scan_count": waiting_count,
+        "released_media_ids": released_media_ids,
     }
 
 
@@ -4783,6 +4799,11 @@ def list_rip_jobs(
             or (
                 getattr(config, "external_ai_enabled", False)
                 and getattr(config, "external_asr_url", None)
+            )
+        ),
+        "waiting_family_scan_count": len(
+            store.pending_family_media_ids(
+                default=getattr(config, "automatic_family_scan", False)
             )
         ),
         "watcher_attached": False,
