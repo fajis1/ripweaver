@@ -1877,6 +1877,16 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                 : ' Choose what RipWeaver should do before matching it.'}
         </div>
         <div className="mt-3 flex flex-wrap gap-2">
+          {item.staged_source_available && (
+            <button
+              type="button"
+              className="btn btn-primary text-xs"
+              disabled={controlling || openingReviewId === item.media_id}
+              onClick={() => void playReview(item.media_id)}
+            >
+              {openingReviewId === item.media_id ? 'Opening video…' : '▶ Play video'}
+            </button>
+          )}
           <button type="button" className="btn btn-secondary text-xs" disabled={controlling || ignored} onClick={() => setShortTitleDisposition(item, 'ignore_matching')}>Keep file · ignore matching</button>
           <button type="button" className="btn btn-secondary text-xs" disabled={controlling || included} onClick={() => setShortTitleDisposition(item, 'match_normally')}>Use for matching</button>
           <button type="button" className="btn text-xs border border-amber-400/50 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25" disabled={controlling || markedForDeletion} onClick={() => setShortTitleDisposition(item, 'mark_for_deletion')}>Mark for deletion review</button>
