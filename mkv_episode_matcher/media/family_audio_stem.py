@@ -846,14 +846,18 @@ class LocalAudioSeparator:
                 out_files = sep.separate(str(in_wav))
                 voc_path = None
                 inst_path = None
+                from mkv_episode_matcher.media.family_sep_worker import (
+                    _classify_stem_name,
+                )
+
                 for raw in out_files:
                     candidate = Path(raw)
                     if not candidate.is_absolute():
                         candidate = tmp_dir / candidate
-                    low = candidate.name.lower()
-                    if "vocal" in low:
+                    label = _classify_stem_name(candidate.name)
+                    if label == "vocals":
                         voc_path = candidate
-                    elif "instrumental" in low or "no_vocals" in low:
+                    elif label == "instrumental":
                         inst_path = candidate
                 if voc_path is None or inst_path is None:
                     raise FamilyFilterError(

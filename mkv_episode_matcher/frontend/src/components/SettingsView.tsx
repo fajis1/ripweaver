@@ -1166,11 +1166,17 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                 <span className="text-xs text-[var(--text-muted)]">External Separator Model ID</span>
                                 <input
                                     type="text"
+                                    list="external-audio-sep-models"
                                     placeholder="bs-roformer-v1"
                                     value={config.external_audio_sep_model || 'bs-roformer-v1'}
                                     onChange={(event) => handleChange('external_audio_sep_model', event.target.value)}
                                     className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
                                 />
+                                <datalist id="external-audio-sep-models">
+                                    <option value="bs-roformer-v1">Highest quality · 1.0 GB VRAM · ~7.4s/10s warm</option>
+                                    <option value="mel-band-roformer-vocals">Fast · 1.5 GB VRAM · ~2.3s/10s warm (4.4× RT)</option>
+                                    <option value="mdx-voc-ft">Fastest · 2.5 GB VRAM · ~1.8s/10s warm (5.6× RT)</option>
+                                </datalist>
                             </label>
                         </div>
                         <div className="flex flex-wrap items-center gap-2">

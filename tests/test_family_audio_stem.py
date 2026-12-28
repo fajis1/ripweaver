@@ -710,3 +710,13 @@ def test_build_default_separator_honors_backend_modes(tmp_path):
     })
     sep_remote = build_default_separator(cfg_remote_only)
     assert isinstance(sep_remote, RemoteStemSeparator)
+
+
+def test_pick_stems_prefers_parenthetical_tags_over_model_name(tmp_path):
+    from mkv_episode_matcher.media.family_sep_worker import _pick_stems
+
+    inst = tmp_path / "c0000_(Instrumental)_vocals_mel_band_roformer.wav"
+    voc = tmp_path / "c0000_(Vocals)_vocals_mel_band_roformer.wav"
+    got_voc, got_inst = _pick_stems([inst.name, voc.name], tmp_path)
+    assert got_voc == voc
+    assert got_inst == inst

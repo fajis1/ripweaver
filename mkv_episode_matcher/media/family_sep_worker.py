@@ -102,6 +102,21 @@ def _build_separator(
     return sep, resolved_backend, providers
 
 
+def _classify_stem_name(name: str) -> str | None:
+    low = name.lower()
+    # Check explicit parenthetical stem tags first so model names containing
+    # "vocals" (e.g. vocals_mel_band_roformer) never shadow the true stem label.
+    if "(instrumental)" in low or "(no_vocals)" in low or "(other)" in low:
+        return "instrumental"
+    if "(vocals)" in low or "(vocal)" in low:
+        return "vocals"
+    if "instrumental" in low or "no_vocals" in low:
+        return "instrumental"
+    if "vocal" in low:
+        return "vocals"
+    return None
+
+
 def _pick_stems(out_files: list[str], output_dir: Path) -> tuple[Path, Path]:
     voc_path: Path | None = None
     inst_path: Path | None = None
@@ -109,10 +124,10 @@ def _pick_stems(out_files: list[str], output_dir: Path) -> tuple[Path, Path]:
         candidate = Path(raw)
         if not candidate.is_absolute():
             candidate = output_dir / candidate
-        low = candidate.name.lower()
-        if "vocal" in low:
+        label = _classify_stem_name(candidate.name)
+        if label == "vocals":
             voc_path = candidate
-        elif "instrumental" in low or "no_vocals" in low:
+        elif label == "instrumental":
             inst_path = candidate
     if voc_path is None or inst_path is None:
         raise RuntimeError("audio-separator did not emit vocals and instrumental stems")
