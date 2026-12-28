@@ -55,6 +55,16 @@ TheDiscDB data, software, and service are not relicensed by RipWeaver, and the
 project does not endorse RipWeaver. RipWeaver does not incorporate code from
 MKV-Auto's AGPL-3.0 release.
 
+## Rescript
+
+RipWeaver's Family Review text-based timeline editing workflow (clickable word
+ranges, uncertain-first edit review, before/after clip preview, and manual
+range cuts) is adapted from Rescript: <https://github.com/wassgha/rescript>
+
+MIT License
+
+Copyright (c) 2026 Rescript contributors
+
 ## Bundled dependencies
 
 The executable build includes Python and JavaScript dependencies under their

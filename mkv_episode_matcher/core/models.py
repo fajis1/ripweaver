@@ -100,6 +100,7 @@ class Config(BaseModel):
     deletion_staging_root: Path | None = None
     retained_source_ttl_days: int = 30
     short_title_review_seconds: int = 150
+    auto_delete_short_rip_seconds: int = 60
     retained_source_cleanup_postponed_until: str | None = None
     jellyfin_tv_root: Path | None = None
     jellyfin_movie_root: Path | None = None
@@ -121,12 +122,25 @@ class Config(BaseModel):
         default_factory=lambda: ["gemini-3.5-flash", "gemini-2.5-flash"]
     )
     automatic_processing_enabled: bool = False
+    downstream_processing_enabled: bool = True
     automatic_eject_after_rip: bool = False
+    automatic_family_scan: bool = False
+    family_analyzer_path: Path | None = None
+    family_timing_python: Path | None = None
+    family_crisper_snapshot: Path | None = None
     automatic_gemini_ambiguity_fallback: bool = False
+    automatic_ai_extra_titles: bool = Field(
+        default=False,
+        description=(
+            "Allow Gemini to propose descriptive titles for unidentified extras; "
+            "otherwise require manual feature naming"
+        ),
+    )
     automatic_organization_enabled: bool = False
     thediscdb_lookup_enabled: bool = False
-    ripweaver_catalogue_enabled: bool = False
+    ripweaver_catalogue_enabled: bool = True
     ripweaver_catalogue_contributions_enabled: bool = False
+    ripweaver_family_plan_sharing_enabled: bool = False
     ripweaver_catalogue_url: str = "https://api.ripweaver.com"
 
     # OpenSubtitles settings
@@ -141,6 +155,49 @@ class Config(BaseModel):
     )
     asr_model_name: str = "small"
     sub_provider: Literal["opensubtitles", "local"] = "opensubtitles"
+
+    # Optional trusted external GPU / AI server settings (non-secret URLs/IDs only)
+    external_ai_enabled: bool = False
+    external_ai_fallback_local: bool = True
+    external_asr_url: str | None = None
+    external_asr_matching_model: str = "whisper-small"
+    external_asr_family_model: str = "crisperwhisper-2-small"
+    external_asr_align_enabled: bool = True
+    external_ollama_url: str | None = None
+    external_llm_url: str | None = None
+    external_llm_model: str | None = None
+
+    @field_validator("external_asr_url", "external_ollama_url", "external_llm_url")
+    @classmethod
+    def validate_external_urls(cls, value: str | None) -> str | None:
+        if value is None or not str(value).strip():
+            return None
+        from mkv_episode_matcher.core.external_ai import (
+            ExternalAIError,
+            validate_trusted_ai_url,
+        )
+
+        try:
+            return validate_trusted_ai_url(str(value))
+        except ExternalAIError as exc:
+            raise ValueError(str(exc)) from exc
+
+    @field_validator(
+        "external_asr_matching_model", "external_asr_family_model", "external_llm_model"
+    )
+    @classmethod
+    def validate_external_models(cls, value: str | None) -> str | None:
+        if value is None or not str(value).strip():
+            return None
+        from mkv_episode_matcher.core.external_ai import (
+            ExternalAIError,
+            validate_external_model_id,
+        )
+
+        try:
+            return validate_external_model_id(str(value))
+        except ExternalAIError as exc:
+            raise ValueError(str(exc)) from exc
 
     @model_validator(mode="before")
     @classmethod
@@ -213,6 +270,13 @@ class Config(BaseModel):
     def validate_short_title_review_seconds(cls, value: int) -> int:
         if isinstance(value, bool) or not 0 <= value <= 3600:
             raise ValueError("Short-title review cutoff must be 0 to 3600 seconds")
+        return value
+
+    @field_validator("auto_delete_short_rip_seconds", mode="before")
+    @classmethod
+    def validate_auto_delete_short_rip_seconds(cls, value: int) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 600:
+            raise ValueError("Auto-delete short-rip cutoff must be 0 to 600 seconds")
         return value
 
     @field_validator("retained_source_cleanup_postponed_until")

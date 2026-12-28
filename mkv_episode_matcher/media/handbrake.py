@@ -6,6 +6,9 @@ import json
 import re
 import shutil
 import subprocess
+import threading
+import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -794,13 +797,116 @@ def _new_log_paths(run_dir: Path, job: HandBrakeJob) -> tuple[Path, Path]:
     return event_log, process_log
 
 
+_HB_PROGRESS_RE = re.compile(r'"Progress"\s*:\s*([0-9]+(?:\.[0-9]+)?)')
+
+
+def parse_handbrake_json_progress(line: str) -> float | None:
+    """Parse HandBrakeCLI --json progress fraction clamped to [0.0, 1.0]."""
+    match = _HB_PROGRESS_RE.search(line)
+    if match is None:
+        return None
+    try:
+        value = float(match.group(1))
+    except ValueError:
+        return None
+    if not 0.0 <= value <= 1.0:
+        return None
+    return value
+
+
+def _record_handbrake_timeout(event_log: Path, job: HandBrakeJob) -> None:
+    _write_event(
+        event_log,
+        {
+            "at": datetime.now(UTC).isoformat(),
+            "event": "timed-out",
+            "media_id": job.media_id,
+        },
+    )
+
+
+def _stream_handbrake_process(
+    command: tuple[str, ...],
+    event_log: Path,
+    job: HandBrakeJob,
+    *,
+    timeout_seconds: int,
+    progress_callback: Callable[[float], None],
+) -> subprocess.CompletedProcess[str]:
+    deadline = time.monotonic() + timeout_seconds
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+    try:
+        proc = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError as exc:
+        raise HandBrakeError(
+            f"HandBrake could not be started: {type(exc).__name__}"
+        ) from exc
+
+    def _drain_stderr() -> None:
+        if proc.stderr is not None:
+            stderr_chunks.extend(proc.stderr)
+
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stderr_thread.start()
+    last_emit = 0.0
+    last_frac = -1.0
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            stdout_chunks.append(line)
+            if time.monotonic() > deadline:
+                proc.kill()
+                proc.wait(timeout=10)
+                _record_handbrake_timeout(event_log, job)
+                raise HandBrakeError("HandBrake transcode timed out")
+            frac = parse_handbrake_json_progress(line)
+            if frac is None:
+                continue
+            now = time.monotonic()
+            if (now - last_emit) >= 0.25 or (frac - last_frac) >= 0.005:
+                progress_callback(frac)
+                last_emit = now
+                last_frac = frac
+        proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired as exc:
+        proc.kill()
+        proc.wait(timeout=10)
+        _record_handbrake_timeout(event_log, job)
+        raise HandBrakeError("HandBrake transcode timed out") from exc
+    finally:
+        stderr_thread.join(timeout=2)
+    return subprocess.CompletedProcess(
+        command,
+        proc.returncode,
+        "".join(stdout_chunks),
+        "".join(stderr_chunks),
+    )
+
+
 def _run_handbrake_process(
     command: tuple[str, ...],
     event_log: Path,
     job: HandBrakeJob,
     *,
     timeout_seconds: int,
+    progress_callback: Callable[[float], None] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    if progress_callback is not None:
+        return _stream_handbrake_process(
+            command,
+            event_log,
+            job,
+            timeout_seconds=timeout_seconds,
+            progress_callback=progress_callback,
+        )
     try:
         return subprocess.run(
             command,
@@ -812,14 +918,7 @@ def _run_handbrake_process(
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        _write_event(
-            event_log,
-            {
-                "at": datetime.now(UTC).isoformat(),
-                "event": "timed-out",
-                "media_id": job.media_id,
-            },
-        )
+        _record_handbrake_timeout(event_log, job)
         raise HandBrakeError("HandBrake transcode timed out") from exc
     except OSError as exc:
         raise HandBrakeError(
@@ -1153,6 +1252,7 @@ def execute_handbrake_job(
     *,
     confirm_transcode: bool = False,
     timeout_seconds: int = 21600,
+    progress_callback: Callable[[float], None] | None = None,
 ) -> HandBrakeResult:
     """Execute one explicitly approved job and promote only verified output."""
 
@@ -1263,6 +1363,7 @@ def execute_handbrake_job(
         event_log,
         effective_job,
         timeout_seconds=timeout_seconds,
+        progress_callback=progress_callback,
     )
 
     process_log.write_text(

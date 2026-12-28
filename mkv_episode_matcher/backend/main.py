@@ -15,16 +15,22 @@ from mkv_episode_matcher.backend.dependencies import (
     get_catalogue_contribution_store,
     get_drive_watcher,
     get_engine,
+    get_family_plan_store,
     get_orchestration_store,
     get_pipeline_contract_root,
     get_pipeline_queue_store,
     start_windows_drive_events,
     stop_windows_drive_events,
 )
-from mkv_episode_matcher.backend.downstream_worker import DownstreamWorker
+from mkv_episode_matcher.backend.downstream_worker import (
+    DownstreamWorker,
+    downstream_processing_enabled,
+)
+from mkv_episode_matcher.backend.family_scan import FamilyScanWorker
 from mkv_episode_matcher.backend.routers import (
     acquisition,
     catalogue,
+    family,
     match,
     rip,
     scan,
@@ -52,6 +58,7 @@ from mkv_episode_matcher.pipeline_queue import (
 )
 
 _downstream_worker: DownstreamWorker | None = None
+_family_scan_worker: FamilyScanWorker | None = None
 _catalogue_contribution_worker: CatalogueContributionWorker | None = None
 _transcode_sweeper_thread: threading.Thread | None = None
 UVICORN_GRACEFUL_SHUTDOWN_SECONDS = 15
@@ -86,11 +93,9 @@ def _authorization_required(_item):
 
 
 def _automatic_downstream_enabled(config) -> bool:
-    """Keep exact-plan review sessions free of unattended media work."""
+    """Allow approved queue work independently from unattended disc acquisition."""
 
-    return bool(
-        config.automatic_processing_enabled and not automatic_rip_startup_held()
-    )
+    return downstream_processing_enabled(config)
 
 
 def _start_automatic_transcode_sweeper() -> threading.Thread:
@@ -147,7 +152,9 @@ def _start_catalogue_contribution_worker() -> None:
         logger.info("Automatic catalogue contribution worker remained held")
         return
     _catalogue_contribution_worker = CatalogueContributionWorker(
-        get_catalogue_contribution_store(), get_pipeline_queue_store()
+        get_catalogue_contribution_store(),
+        get_pipeline_queue_store(),
+        family_plan_store=get_family_plan_store(),
     )
     _catalogue_contribution_worker.start()
 
@@ -240,6 +247,7 @@ app.include_router(system.router)
 app.include_router(catalogue.router)
 app.include_router(rip.router)
 app.include_router(acquisition.router)
+app.include_router(family.router)
 app.include_router(triage.router)
 
 
@@ -284,6 +292,23 @@ if static_dir.exists():
         return FileResponse(static_dir / "index.html")
 
 
+def _reconcile_downstream_at_startup(pipeline_store) -> None:
+    """Hold interrupted route claims before the downstream worker can resume."""
+
+    reconciled_pipeline = pipeline_store.reconcile_incomplete()
+    reconciled_routes = pipeline_store.routing_reconcile_interrupted()
+    if reconciled_pipeline:
+        logger.warning(
+            "Requeued {} interrupted downstream item(s) at their current stage",
+            len(reconciled_pipeline),
+        )
+    if reconciled_routes:
+        logger.warning(
+            "Held {} interrupted title route claim(s) for review",
+            reconciled_routes,
+        )
+
+
 @app.on_event("startup")
 async def startup_event():
     global _catalogue_contribution_worker
@@ -320,12 +345,11 @@ async def startup_event():
     # Interrupted running items return to their stage queue. Normal startup
     # then applies a one-minute safety grace period before processing resumes.
     pipeline_store = get_pipeline_queue_store()
-    reconciled_pipeline = pipeline_store.reconcile_incomplete()
-    if reconciled_pipeline:
-        logger.warning(
-            "Requeued {} interrupted downstream item(s) at their current stage",
-            len(reconciled_pipeline),
-        )
+    _reconcile_downstream_at_startup(pipeline_store)
+    get_orchestration_store().reconcile_family_scans()
+    global _family_scan_worker
+    _family_scan_worker = FamilyScanWorker(get_orchestration_store(), pipeline_store)
+    _family_scan_worker.start()
     _arm_startup_queue_resume(config, pipeline_store)
     if start_windows_drive_events():
         logger.info("Windows optical-drive event watcher attached")
@@ -387,6 +411,7 @@ async def startup_event():
                             config.automatic_organization_enabled
                         ),
                         disc_match_history=pipeline_queue_store,
+                        routing_store=pipeline_queue_store,
                     ),
                     "transcode": _authorization_required,
                     "organize": (
@@ -411,8 +436,11 @@ async def startup_event():
 
 @app.on_event("shutdown")
 async def shutdown_event():
-    global _catalogue_contribution_worker, _downstream_worker, _transcode_sweeper_thread
+    global _catalogue_contribution_worker, _downstream_worker, _family_scan_worker, _transcode_sweeper_thread
     cancel_startup_queue_resume()
+    if _family_scan_worker is not None:
+        _family_scan_worker.stop()
+        _family_scan_worker = None
     if _catalogue_contribution_worker is not None:
         _catalogue_contribution_worker.stop()
         _catalogue_contribution_worker = None

@@ -1,5 +1,24 @@
 # Codex Repository Guide
 
+## STOP: Active Test Source Location
+
+**All RipWeaver development, fixes, tests, and plan-status updates for the
+current live test must be made in the `ripweaver-test` worktree containing this
+file** (`branch: codex/windows-drive-provisional-fallback`, `v1.4.x`, checkpoint
+channel `-Channel test` → `origin/wip/test`). The desktop test launcher starts
+this source tree with `uv run mkv-match serve`; the installed EXE is older and
+is not this test instance. The separate `mkv-episode-matcher` checkout is stale
+legacy `main` (`v1.3.6`, missing `Media Triage` and `v1.4.x` work). Do not
+treat a change or passing test in that checkout as a change to the active test
+application.
+
+**Mandatory pre-edit gate:** Before editing or testing, print and verify:
+`git rev-parse --show-toplevel; git branch --show-current; git describe --tags --abbrev=0`
+and `git status --short`. Preserve existing uncommitted work; review and port
+changes selectively instead of copying whole files or resetting either checkout.
+Do not switch the launcher to the EXE or another checkout as a substitute for
+applying fixes here.
+
 This file applies to the entire repository. Read it before inspecting, testing,
 or changing the project.
 
@@ -22,6 +41,16 @@ These rules are non-negotiable:
   rip manifests, parallel-across-drives is now the default: use one worker per
   physical drive, keep titles sequential within a drive, bound CPU-heavy stages,
   and isolate drive-specific failures so unaffected drive pipelines continue.
+- The owner explicitly authorized automatic post-rip deletion of newly ripped
+  staged MKVs shorter than `auto_delete_short_rip_seconds` (default 60 seconds,
+  including 0-second menu clips) on 2026-12-27. This applies strictly to
+  verified rip staging MKVs inside the configured rip output root and must never
+  touch Media Triage (`triage-`) files, media-library files, or titles with an
+  explicit `include` disposition. Failure, truncation, or absence of titles
+  shorter than `auto_delete_short_rip_seconds` (default 60 seconds, including
+  0-second menu clips) must not fail a single-open batch or per-title rip as
+  long as every title at or above that threshold (and every unknown-duration
+  title) verifies cleanly.
 - TV staging must preserve matcher context:
   `TV Shows/<Canonical Series>/Season XX/<isolated disc/title staging>`.
   The matcher must search ancestor folders for season context. A box-set volume

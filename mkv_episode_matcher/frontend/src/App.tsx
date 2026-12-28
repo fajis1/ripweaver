@@ -5,6 +5,7 @@ import FileReviewGrid from './components/FileReviewGrid';
 import SettingsView from './components/SettingsView';
 import OnboardingModal from './components/OnboardingModal';
 import RipPipelineView from './components/RipPipelineView';
+import FamilyEditorView from './components/FamilyEditorView';
 import RecentActivityView from './components/RecentActivityView';
 import LogsView from './components/LogsView';
 import SystemCleanupView from './components/SystemCleanupView';
@@ -50,6 +51,7 @@ function App() {
   // Disc processing is the primary workflow. The legacy folder matcher remains
   // available from the Library Scan navigation item.
   const [currentView, setCurrentView] = useState('rip-pipeline');
+  const [focusQueueMediaId, setFocusQueueMediaId] = useState<string | null>(null);
   const [workflowState, setWorkflowState] = useState<WorkflowState>('IDLE');
   const [scannedFiles, setScannedFiles] = useState<ScannedFile[]>([]);
   const [jobId, setJobId] = useState<string | null>(null);
@@ -60,6 +62,17 @@ function App() {
   const [activityLog, setActivityLog] = useState<{ time: string, message: string, type: 'info' | 'success' | 'warning' }[]>([]);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [libraryMode, setLibraryMode] = useState<'standard' | 'repair'>('standard');
+  const [settingsDirty, setSettingsDirty] = useState(false);
+
+  const navigate = (view: string) => {
+    if (
+      currentView === 'settings'
+      && view !== 'settings'
+      && settingsDirty
+      && !window.confirm('You have unsaved Settings changes. Leave without saving them?')
+    ) return;
+    setCurrentView(view);
+  };
 
   // Check if onboarding is needed
   useEffect(() => {
@@ -120,7 +133,7 @@ function App() {
 
   // Handlers
   const handleFolderSelect = async (path: string) => {
-    if (systemStatus.status !== 'ready') {
+    if (systemStatus.status !== 'ready' && systemStatus.status !== 'idle') {
       alert('Please wait for the system to initialize.');
       return;
     }
@@ -325,11 +338,27 @@ function App() {
   // Render content based on view
   const renderContent = () => {
     if (currentView === 'rip-pipeline') {
-      return <RipPipelineView onOpenSettings={() => setCurrentView('settings')} />;
+      return (
+        <RipPipelineView
+          onOpenSettings={() => setCurrentView('settings')}
+          onOpenQueue={(mediaId?: string) => {
+            setFocusQueueMediaId(mediaId ?? null);
+            setCurrentView('pipeline-queue');
+          }}
+        />
+      );
     }
 
     if (currentView === 'pipeline-queue') {
-      return <RipPipelineView queueOnly onOpenSettings={() => setCurrentView('settings')} onOpenDashboard={() => setCurrentView('rip-pipeline')} />;
+      return (
+        <RipPipelineView
+          queueOnly
+          focusMediaId={focusQueueMediaId}
+          onFocusMediaHandled={() => setFocusQueueMediaId(null)}
+          onOpenSettings={() => setCurrentView('settings')}
+          onOpenDashboard={() => setCurrentView('rip-pipeline')}
+        />
+      );
     }
 
     if (currentView === 'pipeline-errors') {
@@ -337,7 +366,7 @@ function App() {
     }
 
     if (currentView === 'settings') {
-      return <SettingsView />;
+      return <SettingsView onDirtyChange={setSettingsDirty} />;
     }
 
     if (currentView === 'setup-health') {
@@ -350,6 +379,10 @@ function App() {
 
     if (currentView === 'media-triage') {
       return <MediaTriageView onNavigateToQueue={() => setCurrentView("pipeline-queue")} />;
+    }
+
+    if (currentView === 'family-editor') {
+      return <FamilyEditorView />;
     }
 
     if (currentView === 'logs') {
@@ -697,7 +730,7 @@ function App() {
         />
       )}
       {!showOnboarding && <ExpiredSourceCleanupModal />}
-      <Layout currentView={currentView} onNavigate={setCurrentView} systemStatus={systemStatus}>
+      <Layout currentView={currentView} onNavigate={navigate} systemStatus={systemStatus}>
         {renderContent()}
       </Layout>
     </>

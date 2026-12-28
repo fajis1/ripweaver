@@ -23,6 +23,11 @@ from mkv_episode_matcher.core.tv_identification_policy import (
     identification_order_for_assignment,
 )
 from mkv_episode_matcher.disc.content_policy import identification_order
+from mkv_episode_matcher.disc.routing import (
+    DiscAssessment,
+    RoutingError,
+    assessment_from_contract,
+)
 from mkv_episode_matcher.media.handbrake import (
     HandBrakeError,
     HandBrakeJob,
@@ -46,6 +51,7 @@ from mkv_episode_matcher.media.organizer import (
 from mkv_episode_matcher.pipeline_queue import (
     PipelineArtifact,
     PipelineQueueError,
+    PipelineQueueStore,
     PipelineReviewRequiredError,
     QueuedPipelineItem,
     StageOutcome,
@@ -66,6 +72,19 @@ def _special_feature_uses_tv_library(
 ) -> bool:
     if assignment.get("library_kind") == "tv":
         return True
+    if (
+        assignment.get("library_kind") == "movie"
+        and context.get("routing_assessment") is not None
+    ):
+        return False
+    if context.get("routing_assessment") is not None:
+        try:
+            composition = DiscAssessment.from_dict(
+                context["routing_assessment"]
+            ).composition
+        except RoutingError as exc:
+            raise PipelineReviewRequiredError("routing_assessment_review") from exc
+        return composition in {"tv", "tv_with_extras"}
     series_name = context.get("series_name")
     return (
         assignment.get("media_kind", "extra") != "movie"
@@ -216,6 +235,7 @@ class IdentifyStageAdapter:
         movie_library_root: Path | None = None,
         allow_version_coexistence: bool = False,
         disc_match_history: DiscMatchHistory | None = None,
+        routing_store: PipelineQueueStore | None = None,
     ):
         self.engine = engine
         self.contract_root = contract_root.resolve()
@@ -227,6 +247,7 @@ class IdentifyStageAdapter:
         )
         self.allow_version_coexistence = allow_version_coexistence
         self.disc_match_history = disc_match_history
+        self.routing_store = routing_store
 
     def _identified_outcome(
         self, item: QueuedPipelineItem, payload: dict[str, Any]
@@ -273,6 +294,34 @@ class IdentifyStageAdapter:
         context = payload.get("media_context")
         if not isinstance(context, dict) or not context.get("series_name"):
             raise PipelineReviewRequiredError("missing_series_context")
+        try:
+            routing = assessment_from_contract(payload)
+            if routing is not None and self.routing_store is not None:
+                saved = self.routing_store.routing_at(
+                    routing.inventory_fingerprint, routing.revision
+                )
+                if saved is None or saved.digest != routing.digest:
+                    raise RoutingError("Routing contract revision is unavailable")
+                latest = self.routing_store.routing_latest(
+                    routing.inventory_fingerprint
+                )
+                if latest is None or latest.title_indexes != routing.title_indexes:
+                    raise RoutingError("Routing inventory changed")
+                title_index = payload["title_index"]
+                saved_role = next(
+                    item.role
+                    for item in routing.title_roles()
+                    if item.title_index == title_index
+                )
+                latest_role = next(
+                    item.role
+                    for item in latest.title_roles()
+                    if item.title_index == title_index
+                )
+                if saved_role != latest_role:
+                    raise RoutingError("Routing title evidence changed")
+        except RoutingError as exc:
+            raise PipelineReviewRequiredError("routing_assessment_review") from exc
         episode_assignments = context.get("episode_assignments")
         if isinstance(episode_assignments, list) and episode_assignments:
             automatic_all_season = ".all-season-" in item.artifact.contract_path.name
@@ -290,7 +339,13 @@ class IdentifyStageAdapter:
                     entry
                     for entry in episode_assignments
                     if isinstance(entry, dict)
-                    and entry.get("title_index") == title_index
+                    and (
+                        (
+                            title_index is not None
+                            and entry.get("title_index") == title_index
+                        )
+                        or entry.get("media_id") == item.media_id
+                    )
                 ),
                 None,
             )
@@ -394,7 +449,38 @@ class IdentifyStageAdapter:
                 or assignment.get("fallback_name_policy") != "none"
             ):
                 raise PipelineReviewRequiredError("special_feature_evidence_required")
+            if (
+                routing is not None
+                and assignment.get("provisional_match") is True
+                and assignment.get("user_reviewed_name") is not True
+            ):
+                raise PipelineReviewRequiredError(
+                    "provisional_content_identity_review_required"
+                )
             media_kind = assignment.get("media_kind", "extra")
+            if (
+                routing is not None
+                and media_kind == "extra"
+                and assignment.get("identification_method")
+                == "gemini-descriptive-extra"
+            ):
+                from mkv_episode_matcher.disc.movie_extras_identity import (
+                    MovieExtrasIdentityError,
+                    descriptive_extra_identity_is_accepted,
+                )
+
+                try:
+                    accepted_description = descriptive_extra_identity_is_accepted(
+                        payload, assignment, routing
+                    )
+                except MovieExtrasIdentityError as exc:
+                    raise PipelineReviewRequiredError(
+                        "descriptive_extra_identity_review_required"
+                    ) from exc
+                if not accepted_description:
+                    raise PipelineReviewRequiredError(
+                        "descriptive_extra_identity_review_required"
+                    )
             tv_library = _special_feature_uses_tv_library(context, assignment)
             library_title = _safe_feature_component(
                 context.get("special_feature_library_title")
@@ -402,12 +488,30 @@ class IdentifyStageAdapter:
             year = context.get("special_feature_library_year")
             feature_title = _safe_feature_component(assignment.get("matched_title"))
             if media_kind == "movie":
-                movie_name = (
-                    f"{feature_title} ({year})"
-                    if isinstance(year, int) and not isinstance(year, bool)
-                    else feature_title
+                part_match = re.search(
+                    r"(\s+-\s+(?:pt|part|cd|disc)\s*\d+)$",
+                    feature_title,
+                    flags=re.IGNORECASE,
                 )
-                relative = Path(movie_name) / f"{movie_name}.mkv"
+                if part_match:
+                    base = feature_title[: part_match.start()].strip()
+                    part_suffix = part_match.group(1)
+                else:
+                    base = feature_title.strip()
+                    part_suffix = ""
+
+                if (
+                    isinstance(year, int)
+                    and not isinstance(year, bool)
+                    and f"({year})" not in base
+                ):
+                    movie_base = f"{base} ({year})"
+                else:
+                    movie_base = base
+
+                movie_name = f"{movie_base}{part_suffix}"
+                movie_folder = movie_base
+                relative = Path(movie_folder) / f"{movie_name}.mkv"
                 identification = [
                     assignment.get("identification_method")
                     or "gemini-descriptive-movie"
@@ -438,6 +542,11 @@ class IdentifyStageAdapter:
                     "confidence": assignment.get("gemini_confidence", 1.0),
                     "episode_id": None,
                     "library_kind": "tv" if tv_library else "movie",
+                    "family_main_feature": (
+                        media_kind == "movie"
+                        and not tv_library
+                        and not bool(assignment.get("provisional_match"))
+                    ),
                     "library_relative": relative.as_posix(),
                     "identification_order": identification,
                     "handbrake_profile_id": context.get("handbrake_profile_id"),
@@ -451,16 +560,32 @@ class IdentifyStageAdapter:
                     "gemini_confidence": assignment.get("gemini_confidence"),
                 },
             )
-        hint = context.get("content_hint")
-        strategy_order = (
-            ("tv", "movie", "extras") if hint is None else identification_order(hint)
-        )
-        if strategy_order[0] == "extras":
-            raise PipelineReviewRequiredError("special_feature_evidence_required")
-        if strategy_order[0] != "tv":
-            raise PipelineReviewRequiredError(
-                f"{strategy_order[0].replace('-', '_')}_identification_required"
+        if routing is not None:
+            strategy_order = ("tv",)
+            title_role = next(
+                item.role
+                for item in routing.title_roles()
+                if item.title_index == payload["title_index"]
             )
+            if title_role == "extra":
+                raise PipelineReviewRequiredError("special_feature_evidence_required")
+            if title_role == "movie":
+                raise PipelineReviewRequiredError("movie_identification_required")
+            if title_role != "tv":
+                raise PipelineReviewRequiredError("content_classification_required")
+        else:
+            hint = context.get("content_hint")
+            strategy_order = (
+                ("tv", "movie", "extras")
+                if hint is None
+                else identification_order(hint)
+            )
+            if strategy_order[0] == "extras":
+                raise PipelineReviewRequiredError("special_feature_evidence_required")
+            if strategy_order[0] != "tv":
+                raise PipelineReviewRequiredError(
+                    f"{strategy_order[0].replace('-', '_')}_identification_required"
+                )
         season = context.get("season")
         if not isinstance(season, int) or isinstance(season, bool):
             if has_catalogue_help:
@@ -676,6 +801,7 @@ class TranscodeStageAdapter:
         movie_library_root: Path | None = None,
         allow_version_coexistence: bool = False,
         timeout_seconds: int = 21600,
+        retain_original_media_ids: frozenset[str] = frozenset(),
     ):
         self.handbrake = handbrake.resolve()
         self.ffprobe = ffprobe.resolve()
@@ -694,6 +820,7 @@ class TranscodeStageAdapter:
         )
         self.allow_version_coexistence = allow_version_coexistence
         self.timeout_seconds = timeout_seconds
+        self.retain_original_media_ids = retain_original_media_ids
 
     def _preflight_library_collision(
         self, payload: dict[str, Any], relative: PurePosixPath
@@ -875,6 +1002,9 @@ class TranscodeStageAdapter:
                 "encoded_size_bytes": result.output_bytes,
                 "original_source_path": str(source),
                 "original_source_size_bytes": source.stat().st_size,
+                "retain_family_original": (
+                    item.media_id in self.retain_original_media_ids
+                ),
                 "library_relative": relative.as_posix(),
                 "episode_id": payload.get("episode_id"),
                 "library_kind": payload.get("library_kind"),
@@ -936,7 +1066,9 @@ class OrganizeStageAdapter:
             raise PipelineQueueError("Library root is unavailable")
         try:
             resolution_label = jellyfin_resolution_label(
-                payload.get("encoded_height"), payload.get("encoded_field_order")
+                payload.get("encoded_height"),
+                payload.get("encoded_field_order"),
+                width=payload.get("encoded_width"),
             )
             relative = add_jellyfin_version_label(relative, resolution_label)
         except OrganizationPlanError as exc:
@@ -962,10 +1094,14 @@ class OrganizeStageAdapter:
         original_source = None
         original_size = None
         original_source_unavailable = False
-        if self.deletion_staging_root is not None and {
-            "original_source_path",
-            "original_source_size_bytes",
-        }.issubset(payload):
+        if (
+            self.deletion_staging_root is not None
+            and payload.get("retain_family_original") is not True
+            and {
+                "original_source_path",
+                "original_source_size_bytes",
+            }.issubset(payload)
+        ):
             try:
                 original_source = Path(str(payload["original_source_path"])).resolve()
                 original_size = int(payload["original_source_size_bytes"])

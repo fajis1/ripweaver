@@ -1,13 +1,16 @@
 import hashlib
 import json
+import shlex
 import shutil
 import string
+import sys
 import threading
 import time
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from loguru import logger
+from pydantic import BaseModel
 
 from mkv_episode_matcher import __version__
 from mkv_episode_matcher.backend.control_access import require_local_control
@@ -54,7 +57,11 @@ def _find_executable(
     for name in names:
         discovered = shutil.which(name)
         if discovered:
-            return str(Path(discovered).resolve())
+            path = Path(discovered)
+            if path.is_file():
+                if path.is_symlink() and "winget" in str(path).casefold():
+                    return str(path.absolute())
+                return str(path.resolve())
     for candidate in candidates:
         if candidate.is_file():
             return str(candidate.resolve())
@@ -66,7 +73,15 @@ def _find_portable_executable(
 ) -> str | None:
     """Find one exact portable executable in bounded download-folder roots."""
 
-    queue = [(root, 0) for root in roots if root.is_dir()]
+    queue: list[tuple[Path, int]] = []
+    for root in roots:
+        try:
+            if root.is_dir():
+                queue.append((root, 0))
+        except OSError:
+            # A disconnected or malformed Windows volume must not make the
+            # read-only health check fail.
+            continue
     visited: set[Path] = set()
     inspected = 0
     while queue and inspected < max_dirs:
@@ -107,14 +122,31 @@ def _portable_download_roots() -> tuple[Path, ...]:
 
 
 @router.get("/tools/discover")
-def discover_tools():
+def discover_tools(*, config=None):
     """Locate supported executables without invoking external programs."""
 
     program_files = Path("C:/Program Files")
     program_files_x86 = Path("C:/Program Files (x86)")
+    configured = {}
+    if config is not None:
+        for field in (
+            "makemkv_path",
+            "handbrake_path",
+            "ffmpeg_path",
+            "ffprobe_path",
+            "tesseract_path",
+        ):
+            candidate = getattr(config, field, None)
+            try:
+                if isinstance(candidate, Path) and candidate.is_file():
+                    configured[field] = str(candidate.resolve())
+            except OSError:
+                continue
+    portable_roots = () if config is not None else _portable_download_roots()
     return {
         "tools": {
-            "makemkv_path": _find_executable(
+            "makemkv_path": configured.get("makemkv_path")
+            or _find_executable(
                 ("makemkvcon64.exe", "makemkvcon.exe"),
                 (
                     program_files_x86 / "MakeMKV" / "makemkvcon64.exe",
@@ -125,19 +157,19 @@ def discover_tools():
                 "DiscImageCreator.exe",
                 "DiscImageCreator",
             ))
-            or _find_portable_executable(
-                "DiscImageCreator.exe", _portable_download_roots()
-            ),
-            "handbrake_path": _find_executable(
+            or _find_portable_executable("DiscImageCreator.exe", portable_roots),
+            "handbrake_path": configured.get("handbrake_path")
+            or _find_executable(
                 ("HandBrakeCLI.exe", "HandBrakeCLI"),
                 (program_files / "HandBrake" / "HandBrakeCLI.exe",),
             )
-            or _find_portable_executable(
-                "HandBrakeCLI.exe", _portable_download_roots()
-            ),
-            "ffmpeg_path": _find_executable(("ffmpeg.exe", "ffmpeg")),
-            "ffprobe_path": _find_executable(("ffprobe.exe", "ffprobe")),
-            "tesseract_path": _find_executable(
+            or _find_portable_executable("HandBrakeCLI.exe", portable_roots),
+            "ffmpeg_path": configured.get("ffmpeg_path")
+            or _find_executable(("ffmpeg.exe", "ffmpeg")),
+            "ffprobe_path": configured.get("ffprobe_path")
+            or _find_executable(("ffprobe.exe", "ffprobe")),
+            "tesseract_path": configured.get("tesseract_path")
+            or _find_executable(
                 ("tesseract.exe", "tesseract"),
                 (program_files / "Tesseract-OCR" / "tesseract.exe",),
             ),
@@ -224,6 +256,25 @@ def _validate_executable_paths(config) -> dict[str, str]:
         "tesseract_path": {"tesseract.exe", "tesseract"},
     }
     errors = {}
+    analyzer = config.family_analyzer_path
+    if analyzer is not None and (
+        not analyzer.is_absolute()
+        or not analyzer.is_file()
+        or (sys.platform == "win32" and analyzer.suffix.lower() != ".exe")
+    ):
+        errors["family_analyzer_path"] = (
+            "Select an existing local analyzer executable by absolute path."
+        )
+    if config.family_timing_python is not None:
+        from mkv_episode_matcher.media.family_filter import FamilyFilterError
+        from mkv_episode_matcher.media.family_local_analysis import timing_command
+
+        try:
+            timing_command(config.family_timing_python, config.family_crisper_snapshot)
+        except FamilyFilterError:
+            errors["family_timing_python"] = (
+                "Select the Python executable in the timing runtime."
+            )
     for field, names in expected_names.items():
         path = getattr(config, field)
         if path is None:
@@ -261,7 +312,113 @@ def get_config():
     return _public_config(manager.load())
 
 
-@router.post("/config")
+@router.post("/gemini/models/refresh", dependencies=[Depends(require_local_control)])
+def refresh_gemini_models():
+    from mkv_episode_matcher.core.environment import load_environment_settings
+    from mkv_episode_matcher.media.gemini_catalog import (
+        GeminiCatalogError,
+        list_gemini_models,
+    )
+
+    settings = load_environment_settings()
+    api_key = settings.gemini_primary_api_key or settings.gemini_paid_api_key
+    try:
+        return {"models": list_gemini_models(api_key)}
+    except GeminiCatalogError as exc:
+        raise HTTPException(
+            status_code=502 if api_key else 409, detail=str(exc)
+        ) from None
+
+
+@router.get("/family/setup", dependencies=[Depends(require_local_control)])
+def get_family_setup():
+    from mkv_episode_matcher.media.family_setup import detected_timing_tools
+    from mkv_episode_matcher.media.family_vision import VISION_MODEL
+
+    if getattr(sys, "frozen", False):
+        launcher = (
+            "& '" + sys.executable.replace("'", "''") + "'"
+            if sys.platform == "win32"
+            else shlex.quote(sys.executable)
+        )
+    else:
+        launcher = "uv run --no-sync mkv-match"
+    return {
+        "detected": detected_timing_tools(),
+        "timing_install_command": f"{launcher} family-filter install-timing --confirm-install",
+        "vision_install_command": f"ollama pull {VISION_MODEL}",
+    }
+
+
+class FamilySetupCheck(BaseModel):
+    timing_python: Path | None = None
+    crisper_snapshot: Path | None = None
+
+
+@router.post("/family/setup/check", dependencies=[Depends(require_local_control)])
+def check_family_setup(request: FamilySetupCheck):
+    from mkv_episode_matcher.media.family_filter import FamilyFilterError
+    from mkv_episode_matcher.media.family_setup import (
+        check_timing_runtime,
+        check_vision_runtime,
+    )
+
+    status = {"timing": "Choose an isolated timing runtime.", "vision": ""}
+    if request.timing_python:
+        try:
+            check_timing_runtime(request.timing_python, request.crisper_snapshot)
+            status["timing"] = "CrisperWhisper and Nyra are available offline."
+        except FamilyFilterError:
+            status["timing"] = (
+                "Timing packages or model weights are missing. Complete timing setup first."
+            )
+    try:
+        check_vision_runtime()
+        status["vision"] = "The local Qwen vision model is ready."
+    except FamilyFilterError as exc:
+        status["vision"] = str(exc)
+    return status
+
+
+class ExternalAICheckRequest(BaseModel):
+    external_asr_url: str | None = None
+    external_ollama_url: str | None = None
+    external_llm_url: str | None = None
+
+
+@router.post("/external-ai/check", dependencies=[Depends(require_local_control)])
+def check_external_ai_servers(request: ExternalAICheckRequest):
+    """Run non-waking health and model-list probes against trusted external AI URLs."""
+    from mkv_episode_matcher.core.external_ai import (
+        probe_external_asr_server,
+        probe_external_ollama,
+        probe_external_openai_llm,
+        validate_trusted_ai_url,
+    )
+
+    result: dict[str, dict | None] = {"asr": None, "ollama": None, "llm": None}
+    for key, raw, prober in (
+        ("asr", request.external_asr_url, probe_external_asr_server),
+        ("ollama", request.external_ollama_url, probe_external_ollama),
+        ("llm", request.external_llm_url, probe_external_openai_llm),
+    ):
+        if raw is None or not raw.strip():
+            continue
+        try:
+            url = validate_trusted_ai_url(raw)
+        except ValueError as exc:
+            result[key] = {
+                "reachable": False,
+                "models": [],
+                "error": str(exc),
+            }
+            continue
+        if url:
+            result[key] = prober(url)
+    return result
+
+
+@router.post("/config", dependencies=[Depends(require_local_control)])
 def update_config(config_data: dict):
     """Update non-secret configuration and locally store submitted credentials."""
     from mkv_episode_matcher.core.config_manager import (
@@ -305,6 +462,9 @@ def update_config(config_data: dict):
         for credential, value in credential_updates.items():
             store_credential(credential, value)
         manager.save(new_config)
+        from mkv_episode_matcher.core.providers.asr import clear_asr_provider_cache
+
+        clear_asr_provider_cache()
         return {
             "status": "success",
             "config": _public_config(manager.load()),
@@ -347,7 +507,7 @@ def get_system_health():
     from mkv_episode_matcher.core.credentials import credential_is_configured
 
     config = get_config_manager().load()
-    discovered = discover_tools()["tools"]
+    discovered = discover_tools(config=config)["tools"]
     return build_system_health(
         config,
         discovered=discovered,
@@ -373,7 +533,7 @@ def export_support_bundle() -> Response:
     try:
         system_health = build_system_health(
             config,
-            discovered=discover_tools()["tools"],
+            discovered=discover_tools(config=config)["tools"],
             credential_is_configured=credential_is_configured,
         )
     except Exception as error:

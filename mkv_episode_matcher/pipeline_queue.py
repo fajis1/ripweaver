@@ -8,7 +8,7 @@ import re
 import sqlite3
 import threading
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from uuid import uuid4
@@ -21,6 +21,13 @@ from mkv_episode_matcher.disc.ripper import (
     resolve_final_output,
     resolve_job_output,
 )
+from mkv_episode_matcher.disc.routing import (
+    DiscAssessment,
+    RouteAttempt,
+    RoutingError,
+    assessment_from_contract,
+)
+from mkv_episode_matcher.disc.routing_controller import next_route
 from mkv_episode_matcher.pipeline import PipelineArtifact
 
 
@@ -30,6 +37,7 @@ class PipelineQueueError(RuntimeError):
 
 DOWNSTREAM_STAGES = ("identify", "transcode", "organize")
 DEFAULT_SHORT_TITLE_REVIEW_SECONDS = 150
+DEFAULT_AUTO_DELETE_SHORT_RIP_SECONDS = 60
 _MEDIA_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _RIP_BASENAME = re.compile(
@@ -257,6 +265,7 @@ def enqueue_verified_rip_results(  # noqa: C901
     expected_title_indexes_by_disc: Mapping[str, tuple[int, ...]] | None = None,
     repair_recovered_identity: bool = False,
     short_title_review_seconds: int = DEFAULT_SHORT_TITLE_REVIEW_SECONDS,
+    auto_delete_short_rip_seconds: int = 0,
 ) -> tuple[QueuedPipelineItem, ...]:
     """Convert exact verified rip results into private downstream contracts."""
 
@@ -266,6 +275,12 @@ def enqueue_verified_rip_results(  # noqa: C901
         or not 0 <= short_title_review_seconds <= 3600
     ):
         raise PipelineQueueError("Short-title review cutoff is invalid")
+    if (
+        isinstance(auto_delete_short_rip_seconds, bool)
+        or not isinstance(auto_delete_short_rip_seconds, int)
+        or not 0 <= auto_delete_short_rip_seconds <= 600
+    ):
+        raise PipelineQueueError("Auto-delete short-rip cutoff is invalid")
 
     output_root = output_root.resolve()
     contract_root = contract_root.resolve()
@@ -312,6 +327,30 @@ def enqueue_verified_rip_results(  # noqa: C901
     queued: list[QueuedPipelineItem] = []
     for job in jobs:
         result = results_by_id[job.job_id]
+        if result.output_count == 0 and result.output_bytes == 0:
+            identity_override = (identity_overrides or {}).get(job.job_id)
+            basename_match = _RIP_BASENAME.fullmatch(job.output_basename or "")
+            skip_fp: str | None = None
+            skip_idx: int | None = None
+            if identity_override is not None:
+                skip_fp, skip_idx = identity_override
+            elif basename_match is not None:
+                skip_fp = basename_match.group(1)
+                skip_idx = int(basename_match.group(2))
+            if isinstance(skip_fp, str) and isinstance(skip_idx, int):
+                reviewed_skip = store.title_dispositions(skip_fp).get(skip_idx)
+                if (reviewed_skip or {}).get("disposition") != "include":
+                    skip_reason = (
+                        "short_title_auto_deleted"
+                        if (
+                            auto_delete_short_rip_seconds > 0
+                            and job.duration_seconds is not None
+                            and 0 <= job.duration_seconds < auto_delete_short_rip_seconds
+                        )
+                        else "likely_disc_menu"
+                    )
+                    store.remember_title_skip(skip_fp, skip_idx, reason=skip_reason)
+            continue
         source = resolve_final_output(output_root, job)
         if source is None:
             if job.output_basename is None:
@@ -365,6 +404,12 @@ def enqueue_verified_rip_results(  # noqa: C901
                     context.downstream_skip_title_indexes
                 ),
             }
+            if context.routing_assessment is not None:
+                context_payload.update(
+                    routing_assessment=context.routing_assessment,
+                    routing_assessment_digest=context.routing_assessment_digest,
+                    routing_assessment_revision=context.routing_assessment_revision,
+                )
         basename_match = _RIP_BASENAME.fullmatch(job.output_basename or "")
         queue_media_id = (media_id_overrides or {}).get(job.job_id)
         if queue_media_id is None:
@@ -414,6 +459,39 @@ def enqueue_verified_rip_results(  # noqa: C901
                 *payload.get("disc_expected_title_indexes", []),
                 title_index,
             })
+        auto_delete_short = (
+            auto_delete_short_rip_seconds > 0
+            and not queue_media_id.startswith("triage-")
+            and job.duration_seconds is not None
+            and 0 <= job.duration_seconds < auto_delete_short_rip_seconds
+            and (reviewed_disposition or {}).get("disposition") != "include"
+        )
+        if auto_delete_short:
+            try:
+                resolved_root = output_root.resolve()
+                resolved_source = source.resolve()
+                if (
+                    not source.is_symlink()
+                    and resolved_source.is_relative_to(resolved_root)
+                    and source.suffix.casefold() == ".mkv"
+                ):
+                    source.unlink(missing_ok=True)
+            except OSError as exc:
+                raise PipelineQueueError(
+                    "Short staged rip could not be removed safely"
+                ) from exc
+            if isinstance(fingerprint, str) and isinstance(title_index, int):
+                store.remember_title_skip(
+                    fingerprint, title_index, reason="short_title_auto_deleted"
+                )
+            continue
+        if context_payload is not None and "routing_assessment" in context_payload:
+            try:
+                assessment_from_contract(payload)
+            except RoutingError as exc:
+                raise PipelineQueueError(
+                    "Verified rip routing binding is invalid"
+                ) from exc
         serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
         contract = contract_root / f"{queue_media_id}.verified-rip.json"
         if contract.exists():
@@ -474,7 +552,7 @@ def enqueue_verified_rip_results(  # noqa: C901
                 short_title = (
                     short_title_review_seconds > 0
                     and job.duration_seconds is not None
-                    and 0 < job.duration_seconds < short_title_review_seconds
+                    and 0 <= job.duration_seconds < short_title_review_seconds
                     and (reviewed_disposition or {}).get("disposition") != "include"
                 )
                 queued.append(
@@ -611,6 +689,21 @@ class PipelineQueueStore:
                     required_title_indexes_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS disc_routing_revisions (
+                    disc_fingerprint TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    assessment_json TEXT NOT NULL,
+                    assessment_sha256 TEXT NOT NULL,
+                    PRIMARY KEY (disc_fingerprint, revision)
+                );
+                CREATE TABLE IF NOT EXISTS disc_route_attempts (
+                    disc_fingerprint TEXT NOT NULL,
+                    title_index INTEGER NOT NULL,
+                    revision INTEGER NOT NULL,
+                    route TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    PRIMARY KEY (disc_fingerprint, title_index, revision, route)
+                );
                 """
             )
             matching_columns = {
@@ -695,6 +788,301 @@ class PipelineQueueStore:
                 "SELECT media_id, classification FROM silent_video_reviews"
             ).fetchall()
         return {row["media_id"]: row["classification"] for row in rows}
+
+    @staticmethod
+    def _decode_routing_assessment(row: sqlite3.Row) -> DiscAssessment:
+        try:
+            assessment = DiscAssessment.from_dict(json.loads(row["assessment_json"]))
+        except (ValueError, TypeError) as exc:
+            raise RoutingError("Stored routing assessment is invalid") from exc
+        if (
+            assessment.digest != row["assessment_sha256"]
+            or assessment.inventory_fingerprint != row["disc_fingerprint"]
+            or assessment.revision != row["revision"]
+        ):
+            raise RoutingError("Stored routing identity is invalid")
+        return assessment
+
+    def _latest_routing_in(
+        self, connection: sqlite3.Connection, fingerprint: str
+    ) -> DiscAssessment | None:
+        row = connection.execute(
+            "SELECT * FROM disc_routing_revisions WHERE disc_fingerprint = ? "
+            "ORDER BY revision DESC LIMIT 1",
+            (fingerprint,),
+        ).fetchone()
+        return self._decode_routing_assessment(row) if row is not None else None
+
+    def routing_latest(self, fingerprint: str) -> DiscAssessment | None:
+        if re.fullmatch(r"[0-9a-f]{16}", fingerprint) is None:
+            raise RoutingError("Routing fingerprint is invalid")
+        with self._connect() as connection:
+            return self._latest_routing_in(connection, fingerprint)
+
+    def routing_at(self, fingerprint: str, revision: int) -> DiscAssessment | None:
+        if re.fullmatch(r"[0-9a-f]{16}", fingerprint) is None:
+            raise RoutingError("Routing fingerprint is invalid")
+        if type(revision) is not int or revision < 1:
+            raise RoutingError("Routing revision is invalid")
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM disc_routing_revisions WHERE disc_fingerprint = ? "
+                "AND revision = ?",
+                (fingerprint, revision),
+            ).fetchone()
+            return self._decode_routing_assessment(row) if row is not None else None
+
+    def routing_append(
+        self, assessment: DiscAssessment, *, expected_revision: int
+    ) -> DiscAssessment:
+        """Append one exact revision; retrying the same write is idempotent."""
+
+        if (
+            type(expected_revision) is not int
+            or expected_revision < 0
+            or assessment.revision != expected_revision + 1
+        ):
+            raise RoutingError("Routing expected revision is invalid")
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            latest = self._latest_routing_in(
+                connection, assessment.inventory_fingerprint
+            )
+            if latest is not None and latest.revision == assessment.revision:
+                if latest.digest == assessment.digest:
+                    connection.commit()
+                    return latest
+                raise RoutingError("Routing revision is stale")
+            if (latest.revision if latest else 0) != expected_revision:
+                raise RoutingError("Routing revision is stale")
+            if latest and latest.title_indexes != assessment.title_indexes:
+                raise RoutingError("Routing inventory changed")
+            if latest and not {
+                item for item in latest.evidence if item.source == "content"
+            }.issubset(assessment.evidence):
+                raise RoutingError("Routing content evidence cannot be revoked")
+            connection.execute(
+                "INSERT INTO disc_routing_revisions VALUES (?, ?, ?, ?)",
+                (
+                    assessment.inventory_fingerprint,
+                    assessment.revision,
+                    assessment.to_json(),
+                    assessment.digest,
+                ),
+            )
+            connection.commit()
+        return assessment
+
+    def routing_save_observation(self, observed: DiscAssessment) -> DiscAssessment:
+        """Refresh structural evidence without discarding accepted content evidence."""
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            latest = self._latest_routing_in(connection, observed.inventory_fingerprint)
+            if latest is not None:
+                if latest.title_indexes != observed.title_indexes:
+                    raise RoutingError("Routing inventory changed")
+                retained = tuple(
+                    item
+                    for item in latest.evidence
+                    if item.source == "content" and item not in observed.evidence
+                )
+                observed = replace(observed, evidence=observed.evidence + retained)
+                if replace(observed, revision=latest.revision).digest == latest.digest:
+                    connection.commit()
+                    return latest
+            revision = latest.revision + 1 if latest else 1
+            saved = replace(observed, revision=revision)
+            connection.execute(
+                "INSERT INTO disc_routing_revisions VALUES (?, ?, ?, ?)",
+                (
+                    saved.inventory_fingerprint,
+                    saved.revision,
+                    saved.to_json(),
+                    saved.digest,
+                ),
+            )
+            connection.commit()
+        return saved
+
+    def routing_attempts(
+        self, fingerprint: str, title_index: int
+    ) -> tuple[RouteAttempt, ...]:
+        if re.fullmatch(r"[0-9a-f]{16}", fingerprint) is None:
+            raise RoutingError("Routing fingerprint is invalid")
+        if type(title_index) is not int or title_index < 0:
+            raise RoutingError("Route attempt title index is invalid")
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT title_index, revision, route, outcome FROM disc_route_attempts "
+                "WHERE disc_fingerprint = ? AND title_index = ? "
+                "ORDER BY revision, route",
+                (fingerprint, title_index),
+            ).fetchall()
+        return tuple(RouteAttempt(**dict(row)) for row in rows)
+
+    def routing_claim_next(
+        self,
+        assessment: DiscAssessment,
+        title_index: int,
+        *,
+        media_id: str | None = None,
+        expected_review_code: str | None = None,
+    ) -> str | None:
+        """Choose and reserve one route, optionally bound to a held queue item."""
+
+        if title_index not in assessment.title_indexes:
+            raise RoutingError("Route title is outside the inventory")
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if media_id is not None:
+                row = connection.execute(
+                    "SELECT stage, state, review_code FROM pipeline_items WHERE media_id = ?",
+                    (self._check_media_id(media_id),),
+                ).fetchone()
+                if (
+                    row is None
+                    or row["stage"] != "identify"
+                    or row["state"] != "review_required"
+                    or row["review_code"] != expected_review_code
+                ):
+                    raise RoutingError("Routing queue state changed before claim")
+            latest = self._latest_routing_in(
+                connection, assessment.inventory_fingerprint
+            )
+            if latest is None or latest.digest != assessment.digest:
+                raise RoutingError("Routing claim assessment is stale")
+            rows = connection.execute(
+                "SELECT title_index, revision, route, outcome FROM disc_route_attempts "
+                "WHERE disc_fingerprint = ? AND title_index = ?",
+                (assessment.inventory_fingerprint, title_index),
+            ).fetchall()
+            route = next_route(
+                assessment,
+                title_index=title_index,
+                attempts=tuple(RouteAttempt(**dict(row)) for row in rows),
+            )
+            if route is not None:
+                connection.execute(
+                    "INSERT INTO disc_route_attempts VALUES (?, ?, ?, ?, 'running')",
+                    (
+                        assessment.inventory_fingerprint,
+                        title_index,
+                        assessment.revision,
+                        route,
+                    ),
+                )
+            connection.commit()
+        return route
+
+    def routing_claim(
+        self, assessment: DiscAssessment, title_index: int, route: str
+    ) -> bool:
+        """Reserve one route once for the latest assessment revision."""
+
+        RouteAttempt(title_index, assessment.revision, route, "running")
+        if title_index not in assessment.title_indexes:
+            raise RoutingError("Route title is outside the inventory")
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            latest = self._latest_routing_in(
+                connection, assessment.inventory_fingerprint
+            )
+            if latest is None or latest.digest != assessment.digest:
+                raise RoutingError("Routing claim assessment is stale")
+            existing = connection.execute(
+                "SELECT revision, route, outcome FROM disc_route_attempts WHERE disc_fingerprint = ? "
+                "AND title_index = ?",
+                (assessment.inventory_fingerprint, title_index),
+            ).fetchall()
+            if any(row["outcome"] in {"running", "matched"} for row in existing):
+                connection.commit()
+                return False
+            current = [
+                row for row in existing if row["revision"] == assessment.revision
+            ]
+            if any(row["outcome"] == "service_failed" for row in current):
+                connection.commit()
+                return False
+            if any(
+                row["route"] == route and row["outcome"] != "interrupted"
+                for row in current
+            ):
+                connection.commit()
+                return False
+            if any(
+                row["route"] == route and row["outcome"] == "interrupted"
+                for row in current
+            ):
+                # An interrupted attempt needs reviewed evidence or a new
+                # assessment revision; never silently repeat the same route.
+                connection.commit()
+                return False
+            connection.execute(
+                "INSERT INTO disc_route_attempts VALUES (?, ?, ?, ?, 'running')",
+                (
+                    assessment.inventory_fingerprint,
+                    title_index,
+                    assessment.revision,
+                    route,
+                ),
+            )
+            connection.commit()
+        return True
+
+    def routing_settle(
+        self, assessment: DiscAssessment, title_index: int, route: str, outcome: str
+    ) -> RouteAttempt:
+        """Settle only a claimed route; never replace a conflicting outcome."""
+
+        attempt = RouteAttempt(title_index, assessment.revision, route, outcome)
+        if outcome == "running":
+            raise RoutingError("A route cannot settle as running")
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            latest = self._latest_routing_in(
+                connection, assessment.inventory_fingerprint
+            )
+            if latest is None or latest.digest != assessment.digest:
+                raise RoutingError("Routing settlement assessment is stale")
+            row = connection.execute(
+                "SELECT outcome FROM disc_route_attempts WHERE disc_fingerprint = ? "
+                "AND title_index = ? AND revision = ? AND route = ?",
+                (
+                    assessment.inventory_fingerprint,
+                    title_index,
+                    assessment.revision,
+                    route,
+                ),
+            ).fetchone()
+            if row is None or row["outcome"] not in {"running", outcome}:
+                raise RoutingError("Route claim or outcome is inconsistent")
+            if row["outcome"] == "running":
+                connection.execute(
+                    "UPDATE disc_route_attempts SET outcome = ? WHERE disc_fingerprint = ? "
+                    "AND title_index = ? AND revision = ? AND route = ?",
+                    (
+                        outcome,
+                        assessment.inventory_fingerprint,
+                        title_index,
+                        assessment.revision,
+                        route,
+                    ),
+                )
+            connection.commit()
+        return attempt
+
+    def routing_reconcile_interrupted(self) -> int:
+        """Hold unfinished route claims after restart; never launch a retry."""
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            changed = connection.execute(
+                "UPDATE disc_route_attempts SET outcome = 'interrupted' "
+                "WHERE outcome = 'running'"
+            ).rowcount
+            connection.commit()
+        return int(changed)
 
     def title_dispositions(self, disc_fingerprint: str) -> dict[int, dict[str, str]]:
         """Return explicit future-rip decisions for one exact disc identity."""
@@ -821,6 +1209,17 @@ class PipelineQueueStore:
             raise PipelineQueueError("Disc recovery scope is invalid")
         return tuple(sorted(set(values)))
 
+    def clear_disc_recovery_scope(self, disc_fingerprint: str) -> None:
+        """Remove recovery-only scope when a new acquisition is prepared."""
+
+        if re.fullmatch(r"[0-9a-f]{16}", disc_fingerprint) is None:
+            raise PipelineQueueError("Disc fingerprint is invalid")
+        with self._connect() as connection:
+            connection.execute(
+                "DELETE FROM disc_recovery_scopes WHERE disc_fingerprint = ?",
+                (disc_fingerprint,),
+            )
+
     def list_title_dispositions(self) -> tuple[dict[str, str | int], ...]:
         """Return every path-free future-rip decision for local presentation."""
 
@@ -863,6 +1262,7 @@ class PipelineQueueStore:
             "repeated_read_failure",
             "automatic_non_episode",
             "reviewed_short_title",
+            "short_title_auto_deleted",
         }:
             raise PipelineQueueError("Future-rip skip reason is invalid")
         with self._connect() as connection:
@@ -1347,6 +1747,13 @@ class PipelineQueueStore:
             raise PipelineQueueError("Disc fingerprint is invalid")
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            active_route = connection.execute(
+                "SELECT 1 FROM disc_route_attempts WHERE disc_fingerprint = ? "
+                "AND outcome = 'running' LIMIT 1",
+                (disc_fingerprint,),
+            ).fetchone()
+            if active_route is not None:
+                raise PipelineQueueError("A route for this disc is currently running")
             rows = connection.execute(
                 "SELECT media_id, state, rip_artifact_path FROM pipeline_items"
             ).fetchall()
@@ -1391,6 +1798,14 @@ class PipelineQueueStore:
             )
             connection.execute(
                 "DELETE FROM disc_recovery_scopes WHERE disc_fingerprint = ?",
+                (disc_fingerprint,),
+            )
+            connection.execute(
+                "DELETE FROM disc_route_attempts WHERE disc_fingerprint = ?",
+                (disc_fingerprint,),
+            )
+            connection.execute(
+                "DELETE FROM disc_routing_revisions WHERE disc_fingerprint = ?",
                 (disc_fingerprint,),
             )
             connection.commit()
@@ -2393,7 +2808,8 @@ class PipelineQueueStore:
                 checked,
             ).fetchall()
             if len(rows) != len(checked) or any(
-                row["state"] not in {"failed", "review_required", "queued"} for row in rows
+                row["state"] not in {"failed", "review_required", "queued"}
+                for row in rows
             ):
                 connection.rollback()
                 raise PipelineQueueError(
@@ -2865,6 +3281,7 @@ class PipelineQueueStore:
             "gemini_network_failed",
             "gemini_response_invalid",
             "gemini_descriptive_review_required",
+            "descriptive_extra_identity_review_required",
             "special_feature_manual_assignment_required",
             "special_feature_evidence_required",
             "all_season_analysis_running",
@@ -2874,6 +3291,7 @@ class PipelineQueueStore:
             "all_season_catalog_unavailable",
             "all_season_sequence_review_required",
             "independent_episode_evidence_required",
+            "tv_title_no_match",
             "whole_disc_coherence_review_required",
             "visual_content_review_required",
             "gemini_series_resolution_uncertain",
@@ -2893,6 +3311,8 @@ class PipelineQueueStore:
                 or row["review_code"]
                 not in {
                     "episode_match_review",
+                    "content_classification_required",
+                    "movie_identification_required",
                     "special_feature_evidence_required",
                     "gemini_evidence_required",
                     "gemini_analysis_running",
@@ -2908,6 +3328,8 @@ class PipelineQueueStore:
                     "gemini_network_failed",
                     "gemini_response_invalid",
                     "gemini_descriptive_review_required",
+                    "provisional_content_identity_review_required",
+                    "descriptive_extra_identity_review_required",
                     "special_feature_manual_assignment_required",
                     "missing_season_context",
                     "unmatched_disc_analysis_required",
@@ -2918,6 +3340,7 @@ class PipelineQueueStore:
                     "all_season_catalog_unavailable",
                     "all_season_sequence_review_required",
                     "independent_episode_evidence_required",
+                    "tv_title_no_match",
                     "whole_disc_coherence_review_required",
                     "visual_content_review_required",
                     "gemini_series_resolution_uncertain",
@@ -2965,6 +3388,8 @@ class PipelineQueueStore:
                     "gemini_analysis_interrupted",
                     "gemini_analysis_failed",
                     "gemini_descriptive_review_required",
+                    "provisional_content_identity_review_required",
+                    "descriptive_extra_identity_review_required",
                     "special_feature_manual_assignment_required",
                     "missing_season_context",
                     "episode_match_review",
@@ -2976,6 +3401,7 @@ class PipelineQueueStore:
                     "all_season_catalog_unavailable",
                     "all_season_sequence_review_required",
                     "independent_episode_evidence_required",
+                    "tv_title_no_match",
                     "whole_disc_coherence_review_required",
                     "gemini_series_resolution_uncertain",
                     "catalogue_candidate_help_available",
@@ -3005,6 +3431,51 @@ class PipelineQueueStore:
                 event_type="reviewed_identification_input_applied",
                 stage="identify",
                 state="queued",
+                details={},
+            )
+            connection.commit()
+        return self.get(media_id)
+
+    def rebind_reviewed_identification_context(
+        self, media_id: str, artifact: PipelineArtifact
+    ) -> QueuedPipelineItem:
+        """Replace one held identify contract without releasing the review hold."""
+
+        _validate_artifact(artifact, "rip")
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT state, stage FROM pipeline_items WHERE media_id = ?",
+                (self._check_media_id(media_id),),
+            ).fetchone()
+            if (
+                row is None
+                or row["state"] != "review_required"
+                or row["stage"] != "identify"
+            ):
+                connection.rollback()
+                raise PipelineQueueError(
+                    "Only a review-held identify item can rebind its context"
+                )
+            connection.execute(
+                """
+                UPDATE pipeline_items SET artifact_path = ?, artifact_sha256 = ?,
+                    artifact_count = ?, updated_at = ? WHERE media_id = ?
+                """,
+                (
+                    str(artifact.contract_path.resolve()),
+                    artifact.contract_sha256,
+                    artifact.item_count,
+                    self._now(),
+                    media_id,
+                ),
+            )
+            self._append_event(
+                connection,
+                media_id=media_id,
+                event_type="identification_context_rebound",
+                stage="identify",
+                state="review_required",
                 details={},
             )
             connection.commit()
@@ -3204,6 +3675,7 @@ class PipelineQueueStore:
                             "all_season_analysis_failed",
                             "all_season_sequence_review_required",
                             "independent_episode_evidence_required",
+                            "tv_title_no_match",
                             "whole_disc_coherence_review_required",
                             "unmatched_disc_analysis_required",
                         }

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 
 interface Config {
     cache_dir: string;
@@ -18,6 +18,7 @@ interface Config {
     deletion_staging_root?: string;
     retained_source_ttl_days: number;
     short_title_review_seconds: number;
+    auto_delete_short_rip_seconds?: number;
     jellyfin_tv_root?: string;
     jellyfin_movie_root?: string;
     media_triage_folder?: string;
@@ -33,12 +34,28 @@ interface Config {
     default_handbrake_profile_2160p?: string;
     remember_last_handbrake_profile: boolean;
     automatic_processing_enabled: boolean;
+    downstream_processing_enabled: boolean;
     automatic_eject_after_rip: boolean;
+    automatic_family_scan?: boolean;
+    family_analyzer_path?: string;
+    family_timing_python?: string;
+    family_crisper_snapshot?: string;
+    external_ai_enabled?: boolean;
+    external_ai_fallback_local?: boolean;
+    external_asr_url?: string;
+    external_asr_matching_model?: string;
+    external_asr_family_model?: string;
+    external_asr_align_enabled?: boolean;
+    external_ollama_url?: string;
+    external_llm_url?: string;
+    external_llm_model?: string;
     automatic_gemini_ambiguity_fallback: boolean;
+    automatic_ai_extra_titles: boolean;
     automatic_organization_enabled: boolean;
     thediscdb_lookup_enabled: boolean;
     ripweaver_catalogue_enabled: boolean;
     ripweaver_catalogue_contributions_enabled: boolean;
+    ripweaver_family_plan_sharing_enabled?: boolean;
     ripweaver_catalogue_url: string;
     credential_status?: Record<string, {
         configured: boolean;
@@ -59,6 +76,14 @@ interface CatalogueStatus {
         sent: number;
         superseded: number;
     } | null;
+    family_plan_sharing_enabled?: boolean;
+    family_plan_outbox?: {
+        local_only: number;
+        pending: number;
+        sent: number;
+        superseded: number;
+        total: number;
+    } | null;
     capabilities: {
         schema_version: number;
         service_version: string;
@@ -69,6 +94,9 @@ interface CatalogueStatus {
         human_moderation_required: boolean;
         submissions_quarantined: boolean;
         quarantine_publication_enabled: boolean;
+        family_plans_supported?: boolean;
+        family_plan_schema_version?: number | null;
+        family_plan_submissions_quarantined?: boolean;
     } | null;
     usage: {
         monthly_limit: number;
@@ -169,7 +197,11 @@ const GEMINI_MODEL_OPTIONS = [
     { value: 'gemma-4-31b-it', label: 'Gemma 4 31B IT (Free tier / open weights)' },
 ];
 
-const SettingsView: React.FC = () => {
+interface SettingsViewProps {
+    onDirtyChange?: (dirty: boolean) => void;
+}
+
+const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
     const [config, setConfig] = useState<Config | null>(null);
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
@@ -187,6 +219,101 @@ const SettingsView: React.FC = () => {
     const [catalogueStatusError, setCatalogueStatusError] = useState<string | null>(null);
     const [connectingCatalogue, setConnectingCatalogue] = useState(false);
     const [pendingCredentialTarget, setPendingCredentialTarget] = useState<string | null>(null);
+    const [showFamilySetup, setShowFamilySetup] = useState(false);
+    const [geminiModels, setGeminiModels] = useState(GEMINI_MODEL_OPTIONS);
+    const [refreshingModels, setRefreshingModels] = useState(false);
+    const [modelRefreshMessage, setModelRefreshMessage] = useState('');
+    const [familySetup, setFamilySetup] = useState<{
+        detected: Array<{ label: string; python: string; snapshot: string | null }>;
+        timing_install_command: string;
+        vision_install_command: string;
+    } | null>(null);
+    const [familySetupNotice, setFamilySetupNotice] = useState('');
+    const [checkingFamilySetup, setCheckingFamilySetup] = useState(false);
+    const [checkingExternalAI, setCheckingExternalAI] = useState(false);
+    const [externalAIStatus, setExternalAIStatus] = useState<{
+        asr?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
+        ollama?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
+        llm?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
+    } | null>(null);
+    const [externalAIError, setExternalAIError] = useState('');
+
+    const checkExternalAI = async () => {
+        if (!config) return;
+        setCheckingExternalAI(true);
+        setExternalAIError('');
+        setExternalAIStatus(null);
+        try {
+            const response = await fetch('/system/external-ai/check', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    external_asr_url: config.external_asr_url || null,
+                    external_ollama_url: config.external_ollama_url || null,
+                    external_llm_url: config.external_llm_url || null,
+                }),
+            });
+            const payload = await response.json();
+            if (!response.ok) throw new Error(payload.detail || 'Could not test external AI servers.');
+            setExternalAIStatus(payload);
+        } catch (error) {
+            setExternalAIError(error instanceof Error ? error.message : 'Could not test external AI servers.');
+        } finally {
+            setCheckingExternalAI(false);
+        }
+    };
+
+    const openFamilySetup = async () => {
+        setShowFamilySetup(true);
+        setFamilySetupNotice('');
+        try {
+            const response = await fetch('/system/family/setup');
+            if (!response.ok) throw new Error('Could not load Family setup.');
+            setFamilySetup(await response.json());
+        } catch {
+            setFamilySetupNotice('Could not load Family setup.');
+        }
+    };
+
+    const checkFamilySetup = async () => {
+        if (!config) return;
+        setCheckingFamilySetup(true);
+        setFamilySetupNotice('');
+        try {
+            const response = await fetch('/system/family/setup/check', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    timing_python: config.family_timing_python || null,
+                    crisper_snapshot: config.family_crisper_snapshot || null,
+                }),
+            });
+            if (!response.ok) throw new Error('Could not check Family setup.');
+            const status = await response.json();
+            setFamilySetupNotice(`${status.timing} ${status.vision}`);
+        } catch {
+            setFamilySetupNotice('Could not check Family setup.');
+        } finally {
+            setCheckingFamilySetup(false);
+        }
+    };
+
+    const refreshGeminiModels = async () => {
+        setRefreshingModels(true);
+        setModelRefreshMessage('');
+        try {
+            const response = await fetch('/system/gemini/models/refresh', { method: 'POST' });
+            const payload = await response.json();
+            if (!response.ok) throw new Error(payload.detail || 'Gemini models could not be updated.');
+            setGeminiModels(payload.models);
+            setModelRefreshMessage('Model list updated. Choose a model and save Settings to use it.');
+        } catch (error) {
+            setModelRefreshMessage(error instanceof Error ? error.message : 'Gemini models could not be updated.');
+        } finally {
+            setRefreshingModels(false);
+        }
+    };
+    const savedConfig = useRef('');
     const [profileDraft, setProfileDraft] = useState({
         profile_id: '', display_name: '', encoder: 'vce_h265', encoder_preset: 'quality', quality: 24, quality_480p: 26, quality_720p: 25, quality_1080p: 24, quality_2160p: 22,
         selective_decomb: true, content_kind: 'unknown', nlmeans_preset: '', nlmeans_tune: 'none',
@@ -200,6 +327,25 @@ const SettingsView: React.FC = () => {
             if (payload?.profiles) setProfiles(payload.profiles);
         }).catch(() => undefined);
     }, []);
+
+    const dirty = config !== null && savedConfig.current !== '' && JSON.stringify(config) !== savedConfig.current;
+
+    useEffect(() => {
+        onDirtyChange?.(dirty);
+    }, [dirty, onDirtyChange]);
+
+    useEffect(() => {
+        const warnBeforeUnload = (event: BeforeUnloadEvent) => {
+            if (!dirty) return;
+            event.preventDefault();
+            event.returnValue = '';
+        };
+        window.addEventListener('beforeunload', warnBeforeUnload);
+        return () => {
+            window.removeEventListener('beforeunload', warnBeforeUnload);
+            onDirtyChange?.(false);
+        };
+    }, [dirty, onDirtyChange]);
 
     useEffect(() => {
         if (!pendingCredentialTarget) return;
@@ -331,6 +477,8 @@ const SettingsView: React.FC = () => {
             const res = await fetch('/system/config');
             if (!res.ok) throw new Error('Failed to load config');
             const data = await res.json();
+            if (typeof data.automatic_ai_extra_titles !== 'boolean') data.automatic_ai_extra_titles = false;
+            savedConfig.current = JSON.stringify(data);
             setConfig(data);
         } catch (err) {
             console.error(err);
@@ -380,7 +528,12 @@ const SettingsView: React.FC = () => {
             const data = await res.json();
             const found = data.tools || {};
             if (!config) return;
-            setConfig({ ...config, ...Object.fromEntries(Object.entries(found).filter(([, value]) => value)) });
+            const discoveredEntries = Object.entries(found).filter(([, value]) => Boolean(value));
+            const discoveredKeys = new Set(discoveredEntries.map(([key]) => key));
+            setConfig({ ...config, ...Object.fromEntries(discoveredEntries) });
+            setToolErrors((current) =>
+                Object.fromEntries(Object.entries(current).filter(([key]) => !discoveredKeys.has(key)))
+            );
             setMessage({ text: 'Detected installed tools. Save Configuration to keep these paths.', type: 'success' });
         } catch (err) {
             setMessage({ text: 'Could not detect installed tools: ' + String(err), type: 'error' });
@@ -415,6 +568,8 @@ const SettingsView: React.FC = () => {
             });
             const data = await res.json();
             if (data.status === 'success') {
+                if (typeof data.config.automatic_ai_extra_titles !== 'boolean') data.config.automatic_ai_extra_titles = false;
+                savedConfig.current = JSON.stringify(data.config);
                 setConfig(data.config);
                 setMessage({ text: 'Settings saved successfully', type: 'success' });
                 void fetchCatalogueStatus();
@@ -544,6 +699,7 @@ const SettingsView: React.FC = () => {
                                 onChange={(e) => handleChange('cache_dir', e.target.value)}
                                 className="w-full bg-[var(--bg-tertiary)] border border-[var(--border-color)] rounded-lg px-4 py-2 text-white focus:outline-none focus:border-[var(--accent-primary)]"
                             />
+                            <p className="text-xs text-[var(--text-muted)]">Stores downloaded reference subtitles, show metadata, and small diagnostic logs — never large video files or credentials. Safe to leave at default.</p>
                         </div>
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 p-4 bg-[var(--bg-tertiary)]/50 rounded-xl border border-[var(--border-color)]">
                             {[
@@ -575,15 +731,19 @@ const SettingsView: React.FC = () => {
                         <div>
                             <h4 className="font-semibold text-indigo-100">Gemini model selection and fallback</h4>
                             <p className="mt-1 text-xs text-indigo-100/70">Choose the primary model and up to two models RipWeaver may try in order when capacity is exhausted.</p>
+                            <button type="button" className="btn btn-secondary mt-3 text-sm" onClick={() => void refreshGeminiModels()} disabled={refreshingModels}>
+                                {refreshingModels ? 'Updating AI models…' : 'Update AI models'}
+                            </button>
+                            {modelRefreshMessage && <p className="mt-2 text-xs text-indigo-100" role="status">{modelRefreshMessage}</p>}
                         </div>
                         <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
                             <label className="space-y-2 rounded-lg border border-indigo-300/15 bg-black/10 p-3">
                                 <span className="flex items-center gap-2 text-sm font-medium text-indigo-100"><span className="rounded-full bg-indigo-400/20 px-2 py-0.5 text-xs">1</span>Primary model</span>
                                 <select value={config.gemini_model} onChange={(event) => handleChange('gemini_model', event.target.value)} className="w-full rounded-lg border border-indigo-300/25 bg-slate-950 px-3 py-2 text-white focus:outline-none focus:ring-2 focus:ring-indigo-400">
-                                    {!GEMINI_MODEL_OPTIONS.some((option) => option.value === config.gemini_model) && (
+                                    {!geminiModels.some((option) => option.value === config.gemini_model) && (
                                         <option className="bg-slate-950 text-white" value={config.gemini_model}>{config.gemini_model} (saved custom model)</option>
                                     )}
-                                    {GEMINI_MODEL_OPTIONS.map((option) => <option className="bg-slate-950 text-white" key={option.value} value={option.value}>{option.label}</option>)}
+                                    {geminiModels.map((option) => <option className="bg-slate-950 text-white" key={option.value} value={option.value}>{option.label}</option>)}
                                 </select>
                             </label>
                             {[0, 1].map((index) => (
@@ -591,10 +751,10 @@ const SettingsView: React.FC = () => {
                                     <span className="flex items-center gap-2 text-sm font-medium text-indigo-100"><span className="rounded-full bg-indigo-400/20 px-2 py-0.5 text-xs">{index + 2}</span>{index === 0 ? 'First fallback model' : 'Second fallback model'}</span>
                                     <select value={config.gemini_fallback_models?.[index] || ''} onChange={(event) => handleGeminiFallbackChange(index, event.target.value)} className="w-full rounded-lg border border-indigo-300/25 bg-slate-950 px-3 py-2 text-white focus:outline-none focus:ring-2 focus:ring-indigo-400">
                                         <option className="bg-slate-950 text-white" value="">None</option>
-                                        {config.gemini_fallback_models?.[index] && !GEMINI_MODEL_OPTIONS.some((option) => option.value === config.gemini_fallback_models[index]) && (
+                                        {config.gemini_fallback_models?.[index] && !geminiModels.some((option) => option.value === config.gemini_fallback_models[index]) && (
                                             <option className="bg-slate-950 text-white" value={config.gemini_fallback_models[index]}>{config.gemini_fallback_models[index]} (saved custom model)</option>
                                         )}
-                                        {GEMINI_MODEL_OPTIONS.map((option) => <option className="bg-slate-950 text-white" key={option.value} value={option.value}>{option.label}</option>)}
+                                        {geminiModels.map((option) => <option className="bg-slate-950 text-white" key={option.value} value={option.value}>{option.label}</option>)}
                                     </select>
                                 </label>
                             ))}
@@ -650,6 +810,19 @@ const SettingsView: React.FC = () => {
                         />
                         <p className="text-xs text-[var(--text-muted)]">Default: 150 seconds (2 minutes 30 seconds). Newly ripped titles shorter than this pause before matching so you can keep and ignore them, mark them for deletion review, or match them normally. Set 0 to disable this review.</p>
                     </div>
+                    <div className="space-y-2">
+                        <label className="text-sm font-medium text-muted">Auto-delete short ripped clips (seconds)</label>
+                        <input
+                            type="number"
+                            min="0"
+                            max="600"
+                            step="1"
+                            value={config.auto_delete_short_rip_seconds ?? 60}
+                            onChange={(event) => handleChange('auto_delete_short_rip_seconds', Number(event.target.value))}
+                            className="w-full bg-[var(--bg-tertiary)] border border-[var(--border-color)] rounded-lg px-4 py-2 text-white"
+                        />
+                        <p className="text-xs text-[var(--text-muted)]">Default: 60 seconds. After a verified MakeMKV rip finishes, staged rip MKVs shorter than this (including 0-second menu clips) are deleted automatically and hidden from Needs Attention and Queue. Media Triage and library files are never touched. Set 0 to keep all short clips for manual review.</p>
+                    </div>
                 </div>
 
                 <div className="space-y-4">
@@ -681,7 +854,11 @@ const SettingsView: React.FC = () => {
                     </div>
                     <label className="block rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm text-amber-100">
                         <input type="checkbox" className="mr-3" checked={config.automatic_processing_enabled} onChange={(event) => handleChange('automatic_processing_enabled', event.target.checked)} />
-                        Automatically process inserted discs when the background watcher is installed and attached. This does not authorize overwrite, deletion, replacement, or ejection.
+                        Automatically scan and start approved preparation for inserted discs when the background watcher is installed and attached. Turn this off for manual disc starts.
+                    </label>
+                    <label className="block rounded-xl border border-blue-500/30 bg-blue-500/10 p-4 text-sm text-blue-100">
+                        <input type="checkbox" className="mr-3" checked={config.downstream_processing_enabled} onChange={(event) => handleChange('downstream_processing_enabled', event.target.checked)} />
+                        Continue verified ripped titles through identification. This is independent from automatic disc insertion/ripping and does not authorize transcode, organization, overwrite, deletion, or ejection.
                     </label>
                     <label className="block rounded-xl border border-cyan-500/30 bg-cyan-500/10 p-4 text-sm text-cyan-100">
                         <input type="checkbox" className="mr-3" checked={config.automatic_eject_after_rip} onChange={(event) => handleChange('automatic_eject_after_rip', event.target.checked)} />
@@ -691,6 +868,198 @@ const SettingsView: React.FC = () => {
                         <input type="checkbox" className="mr-3" checked={config.automatic_gemini_ambiguity_fallback} onChange={(event) => handleChange('automatic_gemini_ambiguity_fallback', event.target.checked)} />
                         Use Gemini as the final fallback for unresolved bonus features after local catalogue, subtitle, OCR, and transcription evidence is exhausted. Each external use remains visible; no MKV, local path, credential, or full transcript is sent.
                     </label>
+                    <label className="block rounded-xl border border-fuchsia-500/30 bg-fuchsia-500/10 p-4 text-sm text-fuchsia-100">
+                        <input type="checkbox" className="mr-3" checked={config.automatic_ai_extra_titles} onChange={(event) => handleChange('automatic_ai_extra_titles', event.target.checked)} />
+                        <span className="font-semibold">Allow AI-generated descriptive titles for extras</span>
+                        <span className="mt-1 block text-xs text-fuchsia-100/80">When enabled, Gemini may use the bounded extras evidence to propose a concise filename. Turn this off to keep unidentified extras in manual naming review. Existing accepted names are unchanged.</span>
+                    </label>
+                    <div className="space-y-3 rounded-xl border border-[var(--border-color)] p-4 text-sm text-white">
+                        <label className="block">
+                            <input type="checkbox" className="mr-3" checked={Boolean(config.automatic_family_scan)} onChange={(event) => handleChange('automatic_family_scan', event.target.checked)} />
+                            Scan ripped movies for Family edits by default
+                        </label>
+                        <p className="text-xs text-[var(--text-muted)]">Runs locally after RipWeaver verifies and identifies the main feature. You can turn it off for a disc from its drive card during the rip.</p>
+                        <button type="button" className="btn btn-secondary" onClick={() => showFamilySetup ? setShowFamilySetup(false) : void openFamilySetup()}>
+                            {showFamilySetup ? 'Close Family analyzer setup' : 'Set up Family analyzer'}
+                        </button>
+                        {showFamilySetup && (
+                            <div className="space-y-4 rounded-lg border border-[var(--border-color)] p-3">
+                                <div className="space-y-2">
+                                    <h4 className="font-medium">CrisperWhisper 2 Small and Nyra word timing</h4>
+                                    <p className="text-xs text-[var(--text-muted)]">
+                                        Reuse the timing tools from ReScript or install them in a separate Python environment.
+                                        The model weights are offered under noncommercial research terms.
+                                    </p>
+                                    {familySetup?.detected.map((tool) => (
+                                        <button key={tool.python} type="button" className="btn btn-secondary mr-2" onClick={() => {
+                                            setConfig({ ...config, family_timing_python: tool.python, family_crisper_snapshot: tool.snapshot || '' });
+                                            setFamilySetupNotice('Timing runtime selected. Check setup, then save Settings.');
+                                        }}>Use {tool.label}</button>
+                                    ))}
+                                    {familySetup && <p className="text-xs leading-relaxed">
+                                        For a new installation, <a className="underline" href="https://docs.astral.sh/uv/getting-started/installation/" target="_blank" rel="noreferrer">install uv</a> and run:
+                                        <code className="mt-1 block select-all break-all rounded bg-black/30 p-2">{familySetup.timing_install_command}</code>
+                                        Reopen this setup panel to find the installed runtime.
+                                    </p>}
+                                    <label className="block">
+                                        Timing Python executable
+                                        <input type="text" value={config.family_timing_python || ''} onChange={(event) => handleChange('family_timing_python', event.target.value)} className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2" />
+                                        {toolErrors.family_timing_python && <span className="block text-xs text-red-400">{toolErrors.family_timing_python}</span>}
+                                    </label>
+                                    <label className="block">
+                                        CrisperWhisper snapshot folder (optional)
+                                        <input type="text" value={config.family_crisper_snapshot || ''} onChange={(event) => handleChange('family_crisper_snapshot', event.target.value)} className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2" />
+                                    </label>
+                                </div>
+                                <div className="space-y-2">
+                                    <h4 className="font-medium">Local scene analysis</h4>
+                                    <p className="text-xs">
+                                        <a className="underline" href="https://ollama.com/download" target="_blank" rel="noreferrer">Install and start Ollama</a>, then download the Qwen vision model.
+                                    </p>
+                                    {familySetup && <code className="block select-all break-all rounded bg-black/30 p-2 text-xs">{familySetup.vision_install_command}</code>}
+                                </div>
+                                <button type="button" className="btn btn-secondary" disabled={checkingFamilySetup} onClick={() => void checkFamilySetup()}>
+                                    {checkingFamilySetup ? 'Checking…' : 'Check Family setup'}
+                                </button>
+                                <details>
+                                    <summary className="cursor-pointer text-xs">Advanced custom analyzer</summary>
+                                    <label className="mt-2 block">
+                                        Custom executable (overrides the built-in analyzer)
+                                        <input type="text" value={config.family_analyzer_path || ''} onChange={(event) => handleChange('family_analyzer_path', event.target.value)} className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2" />
+                                        {toolErrors.family_analyzer_path && <span className="block text-xs text-red-400">{toolErrors.family_analyzer_path}</span>}
+                                    </label>
+                                </details>
+                                {familySetupNotice && <p role="status" className="text-xs">{familySetupNotice}</p>}
+                            </div>
+                        )}
+                    </div>
+                    <div className="space-y-3 rounded-xl border border-cyan-500/30 bg-cyan-500/5 p-4 text-sm text-white">
+                        <div>
+                            <h4 className="font-semibold text-cyan-100">External GPU / AI Server (Optional)</h4>
+                            <p className="text-xs text-[var(--text-muted)]">
+                                Point Episode Matching, Family Review verbatim transcription, Nyra alignment, and AI review at a trusted localhost/SSH-tunnel or private LAN GPU server. Only bounded audio clips are sent with redacted filenames.
+                            </p>
+                        </div>
+                        <label className="block">
+                            <input
+                                type="checkbox"
+                                className="mr-3"
+                                checked={Boolean(config.external_ai_enabled)}
+                                onChange={(event) => handleChange('external_ai_enabled', event.target.checked)}
+                            />
+                            Enable trusted external GPU / AI server (LAN or SSH tunnel)
+                        </label>
+                        <label className="block">
+                            <input
+                                type="checkbox"
+                                className="mr-3"
+                                checked={config.external_ai_fallback_local !== false}
+                                onChange={(event) => handleChange('external_ai_fallback_local', event.target.checked)}
+                            />
+                            Automatically fall back to local CPU processing if the external server fails
+                        </label>
+                        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                            <label className="block md:col-span-2">
+                                <span className="text-xs text-[var(--text-muted)]">External ASR Server URL (OpenAI /v1/audio/transcriptions)</span>
+                                <input
+                                    type="url"
+                                    placeholder="http://127.0.0.1:11438"
+                                    value={config.external_asr_url || ''}
+                                    onChange={(event) => handleChange('external_asr_url', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                />
+                            </label>
+                            <label className="block">
+                                <span className="text-xs text-[var(--text-muted)]">Episode Matching ASR Model</span>
+                                <select
+                                    value={config.external_asr_matching_model || 'whisper-small'}
+                                    onChange={(event) => handleChange('external_asr_matching_model', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                >
+                                    <option value="whisper-small">whisper-small (Recommended · 1.2 GB VRAM, safe beside 27B)</option>
+                                    <option value="whisper-large-v3-turbo">whisper-large-v3-turbo (3.4 GB VRAM)</option>
+                                </select>
+                            </label>
+                            <label className="block">
+                                <span className="text-xs text-[var(--text-muted)]">Family Review Verbatim ASR Model</span>
+                                <input
+                                    type="text"
+                                    placeholder="crisperwhisper-2-small"
+                                    value={config.external_asr_family_model || 'crisperwhisper-2-small'}
+                                    onChange={(event) => handleChange('external_asr_family_model', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                />
+                            </label>
+                            <label className="block md:col-span-2">
+                                <input
+                                    type="checkbox"
+                                    className="mr-3"
+                                    checked={config.external_asr_align_enabled !== false}
+                                    onChange={(event) => handleChange('external_asr_align_enabled', event.target.checked)}
+                                />
+                                Use external server for Nyra word-boundary alignment (/v1/audio/align)
+                            </label>
+                            <label className="block">
+                                <span className="text-xs text-[var(--text-muted)]">Ollama Server URL (optional)</span>
+                                <input
+                                    type="url"
+                                    placeholder="http://127.0.0.1:11434"
+                                    value={config.external_ollama_url || ''}
+                                    onChange={(event) => handleChange('external_ollama_url', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                />
+                            </label>
+                            <label className="block">
+                                <span className="text-xs text-[var(--text-muted)]">OpenAI-Compatible LLM URL (optional)</span>
+                                <input
+                                    type="url"
+                                    placeholder="http://127.0.0.1:11437"
+                                    value={config.external_llm_url || ''}
+                                    onChange={(event) => handleChange('external_llm_url', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                />
+                            </label>
+                            <label className="block md:col-span-2">
+                                <span className="text-xs text-[var(--text-muted)]">External LLM Model ID (optional)</span>
+                                <input
+                                    type="text"
+                                    placeholder="/models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf"
+                                    value={config.external_llm_model || ''}
+                                    onChange={(event) => handleChange('external_llm_model', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                />
+                            </label>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                            <button
+                                type="button"
+                                className="btn btn-secondary text-xs"
+                                disabled={checkingExternalAI}
+                                onClick={() => void checkExternalAI()}
+                            >
+                                {checkingExternalAI ? 'Testing…' : 'Test Connection'}
+                            </button>
+                            <span className="text-xs text-[var(--text-muted)]">Uses non-waking /health, /v1/models, and /api/tags checks.</span>
+                        </div>
+                        {externalAIError && <p className="text-xs text-red-300">{externalAIError}</p>}
+                        {externalAIStatus && (
+                            <div className="space-y-1 rounded-lg border border-[var(--border-color)] bg-black/20 p-2.5 text-xs">
+                                {(['asr', 'ollama', 'llm'] as const).map((key) => {
+                                    const entry = externalAIStatus[key];
+                                    if (!entry) return null;
+                                    const label = key === 'asr' ? 'ASR' : key === 'ollama' ? 'Ollama' : 'LLM';
+                                    return (
+                                        <div key={key} className={entry.reachable ? 'text-emerald-200' : 'text-amber-200'}>
+                                            <strong>{label}:</strong>{' '}
+                                            {entry.reachable
+                                                ? `Connected${entry.sleeping === true ? ' (sleeping — auto-wakes on job)' : entry.sleeping === false ? ' (awake)' : ''}${entry.models.length ? ` · Models: ${entry.models.join(', ')}` : ''}`
+                                                : `Unavailable (${entry.error || 'unreachable'})`}
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        )}
+                    </div>
                     <label className="block rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 text-sm text-emerald-100">
                         <input type="checkbox" className="mr-3" checked={config.thediscdb_lookup_enabled} onChange={(event) => handleChange('thediscdb_lookup_enabled', event.target.checked)} />
                         Look up inserted discs in TheDiscDB. RipWeaver reads only disc file names and sizes needed for the database identifier, sends only that identifier to TheDiscDB, and accepts episode names only when the returned source playlist and segment map agree with MakeMKV.
@@ -703,6 +1072,15 @@ const SettingsView: React.FC = () => {
                         <label className="block rounded-lg border border-violet-300/20 bg-black/10 p-3">
                             <input type="checkbox" className="mr-3" checked={config.ripweaver_catalogue_contributions_enabled} onChange={(event) => handleChange('ripweaver_catalogue_contributions_enabled', event.target.checked)} />
                             Automatically submit cumulative, durably matched title layouts from eligible discs to the server's strict pending quarantine. This is one-time consent for future eligible discs; unresolved titles are omitted until matched. Uploads contain only the disc identifier, playlist/segment structure, runtimes, sizes, match provenance, and canonical media names. No media, local paths, drive identity, media-library location, transcript, or credential is uploaded. Quarantined submissions cannot update the public catalogue, create consensus, or earn contribution credit.
+                        </label>
+                        <label className="block rounded-lg border border-violet-300/20 bg-black/10 p-3">
+                            <input
+                                type="checkbox"
+                                className="mr-3"
+                                checked={Boolean(config.ripweaver_family_plan_sharing_enabled)}
+                                onChange={(event) => handleChange('ripweaver_family_plan_sharing_enabled', event.target.checked)}
+                            />
+                            Share approved Family Review planning choices with the RipWeaver server (opt-in). Only the disc fingerprint, optional title/content hash, duration, edit timecodes, categories, tiers, and mute/skip/restore actions are uploaded so others with the same disc fingerprint can apply them. Transcripts, dialogue quotes, audio, video, local paths, and credentials are never uploaded.
                         </label>
                         <label className="block space-y-1">
                             <span className="text-xs font-semibold">Catalogue server</span>
@@ -746,6 +1124,14 @@ const SettingsView: React.FC = () => {
                                         <div className="rounded border border-violet-300/15 p-2">
                                             Submissions: <span className="font-semibold text-white">{catalogueStatus.contribution_outbox.sent} sent to quarantine</span>
                                             <span className="block text-violet-100/60">{catalogueStatus.contribution_outbox.pending} waiting · {catalogueStatus.contribution_outbox.snapshots} disc snapshots</span>
+                                        </div>
+                                    )}
+                                    {catalogueStatus.family_plan_outbox && (
+                                        <div className="rounded border border-violet-300/15 p-2 sm:col-span-2">
+                                            Family plans: <span className="font-semibold text-white">{catalogueStatus.family_plan_outbox.sent} sent</span>
+                                            <span className="block text-violet-100/60">
+                                                {catalogueStatus.family_plan_outbox.pending} queued · {catalogueStatus.family_plan_outbox.local_only} local-only · {catalogueStatus.capabilities?.family_plans_supported ? 'server endpoint active' : 'waiting for server endpoint'}
+                                            </span>
                                         </div>
                                     )}
                                 </div>

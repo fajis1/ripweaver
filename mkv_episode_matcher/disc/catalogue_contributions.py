@@ -366,6 +366,41 @@ class CatalogueContributionStore:
             )
         return tuple(snapshots)
 
+    def snapshot_by_fingerprint(
+        self, disc_fingerprint: str
+    ) -> CatalogueDiscSnapshot | None:
+        normalized = disc_fingerprint.strip().lower()
+        if _FINGERPRINT.fullmatch(normalized) is None:
+            return None
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM catalogue_disc_snapshots
+                WHERE disc_fingerprint = ?
+                ORDER BY updated_at DESC LIMIT 1
+                """,
+                (normalized,),
+            ).fetchone()
+        if row is None:
+            return None
+        raw_titles = json.loads(row["titles_json"])
+        return CatalogueDiscSnapshot(
+            content_hash=row["content_hash"],
+            disc_fingerprint=row["disc_fingerprint"],
+            media_type=row["media_type"],
+            release_name=row["release_name"],
+            titles=tuple(
+                CatalogueSnapshotTitle(
+                    title_index=item["title_index"],
+                    source_file=item["source_file"],
+                    segment_map=tuple(item["segment_map"]),
+                    duration_seconds=item["duration_seconds"],
+                    size_bytes=item["size_bytes"],
+                )
+                for item in raw_titles
+            ),
+        )
+
     def prepare_ready(self, pipeline_store: PipelineQueueStore) -> int:
         prepared = 0
         for snapshot in self._snapshots():

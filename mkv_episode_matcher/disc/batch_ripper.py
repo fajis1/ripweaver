@@ -252,10 +252,15 @@ def _prepare_destinations(output_root: Path, plan: SingleOpenBatchPlan) -> list[
     return destinations
 
 
+_FAILED_TITLE_RE = re.compile(r"failed to save title\s+(\d+)", re.IGNORECASE)
+
+
 def verify_single_open_batch_outputs(
     workspace: Path,
     plan: SingleOpenBatchPlan,
-) -> tuple[tuple[Path, int], ...]:
+    *,
+    ignore_short_under_seconds: int = 0,
+) -> tuple[tuple[Path | None, int], ...]:
     """Read only names and sizes; do not distribute or alter batch outputs."""
 
     if not workspace.is_dir():
@@ -263,32 +268,57 @@ def verify_single_open_batch_outputs(
     outputs = tuple(path for path in workspace.glob("*.mkv") if path.is_file())
     expected = {name.casefold() for name in plan.batch_output_names}
     actual = {path.name.casefold() for path in outputs}
-    if len(outputs) != len(plan.jobs) or actual != expected:
+    if actual - expected:
         raise RipError(
             "MakeMKV batch output set did not exactly match the saved inventory; "
             "all files were preserved"
         )
 
     by_name = {path.name.casefold(): path for path in outputs}
-    verified: list[tuple[Path, int]] = []
+    verified: list[tuple[Path | None, int]] = []
     for job, output_name in zip(plan.jobs, plan.batch_output_names, strict=True):
-        output = by_name[output_name.casefold()]
+        is_short = (
+            ignore_short_under_seconds > 0
+            and job.duration_seconds is not None
+            and 0 <= job.duration_seconds < ignore_short_under_seconds
+        )
+        output = by_name.get(output_name.casefold())
+        if output is None:
+            if is_short:
+                verified.append((None, 0))
+                continue
+            raise RipError(
+                "MakeMKV batch output set did not exactly match the saved inventory; "
+                "all files were preserved"
+            )
         output_bytes = output.stat().st_size
         # Exactly 0 bytes remains a graceful MakeMKV no-content skip. A small
         # nonzero file is complete only when the saved inventory also predicted
         # a tiny title (typically menu/control data) and at least half of that
         # estimate was written. Episode-sized plans retain the strict guard.
-        if (
+        too_small = (
             0 < output_bytes < MINIMUM_SUBSTANTIAL_MKV_BYTES
             and not is_inventory_planned_tiny_output(job.estimated_bytes)
-        ):
-            raise RipError(
-                "A batch MKV is unexpectedly small; all files were preserved"
-            )
-        if not is_complete_batch_output_size(
+        )
+        incomplete = not is_complete_batch_output_size(
             actual_bytes=output_bytes,
             estimated_bytes=job.estimated_bytes,
+            duration_seconds=job.duration_seconds,
+        )
+        if too_small or incomplete or (
+            is_short
+            and job.estimated_bytes is not None
+            and job.estimated_bytes > 0
+            and output_bytes * 2 < job.estimated_bytes
         ):
+            if is_short:
+                output.unlink(missing_ok=True)
+                verified.append((None, 0))
+                continue
+            if too_small:
+                raise RipError(
+                    "A batch MKV is unexpectedly small; all files were preserved"
+                )
             raise RipError(
                 "A batch MKV is less than half its planned size; all files were "
                 "preserved"
@@ -307,6 +337,7 @@ def run_single_open_batch(  # noqa: C901
     cancel_file: Path | None = None,
     on_event: Callable[[str, str], None] | None = None,
     popen_factory: Callable[..., subprocess.Popen[str]] = start_makemkv_process,
+    ignore_short_failures_under_seconds: int = 0,
 ) -> list[RipResult]:
     """Run one exact ``all`` operation and distribute only verified outputs."""
 
@@ -361,6 +392,18 @@ def run_single_open_batch(  # noqa: C901
     reported_job_ids: set[str] = set()
     estimated_total_bytes = sum(int(job.estimated_bytes or 0) for job in plan.jobs)
     throughput_sample = (time.monotonic(), 0)
+    short_title_indexes = {
+        job.title_index
+        for job in plan.jobs
+        if ignore_short_failures_under_seconds > 0
+        and job.duration_seconds is not None
+        and 0 <= job.duration_seconds < ignore_short_failures_under_seconds
+    }
+    short_batch_ordinals = {
+        idx
+        for idx, job in enumerate(plan.jobs)
+        if job.title_index in short_title_indexes
+    }
     try:
         while not stream_finished or process.poll() is None:
             throughput_sample = sample_output_throughput(
@@ -399,6 +442,17 @@ def run_single_open_batch(  # noqa: C901
             event_log.write("makemkv_output", level=level, message=line)
             warnings += level == "warning"
             if level == "fatal":
+                failed_match = _FAILED_TITLE_RE.search(line)
+                if failed_match is not None and ignore_short_failures_under_seconds > 0:
+                    failed_idx = int(failed_match.group(1))
+                    if failed_idx in short_title_indexes or (
+                        plan.minimum_length_seconds > 0
+                        and failed_idx in short_batch_ordinals
+                    ):
+                        event_log.write(
+                            "batch_short_title_failure_ignored", title_index=failed_idx
+                        )
+                        continue
                 fatal = True
                 event_log.write("batch_fatal_output", message=line)
                 _stop_process(process)
@@ -439,22 +493,52 @@ def run_single_open_batch(  # noqa: C901
     if fatal:
         raise RipError("MakeMKV reported a fatal batch error; files were preserved")
     if return_code != 0:
-        raise RipError(
-            f"MakeMKV batch exited with code {return_code}; files were preserved"
+        if ignore_short_failures_under_seconds > 0:
+            try:
+                verified = verify_single_open_batch_outputs(
+                    workspace,
+                    plan,
+                    ignore_short_under_seconds=ignore_short_failures_under_seconds,
+                )
+            except RipError as exc:
+                raise RipError(
+                    f"MakeMKV batch exited with code {return_code}; files were preserved"
+                ) from exc
+            has_non_short = any(
+                job.title_index not in short_title_indexes for job in plan.jobs
+            )
+            has_verified_output = any(
+                src is not None and size > 0 for src, size in verified
+            )
+            if not (has_non_short or has_verified_output):
+                raise RipError(
+                    f"MakeMKV batch exited with code {return_code}; files were preserved"
+                )
+            event_log.write(
+                "batch_completed_ignoring_short_failures", return_code=return_code
+            )
+        else:
+            raise RipError(
+                f"MakeMKV batch exited with code {return_code}; files were preserved"
+            )
+    else:
+        verified = verify_single_open_batch_outputs(
+            workspace,
+            plan,
+            ignore_short_under_seconds=ignore_short_failures_under_seconds,
         )
-
-    verified = verify_single_open_batch_outputs(workspace, plan)
+    effective_return_code = 0
     results: list[RipResult] = []
     for job, destination, (source, output_bytes) in zip(
         plan.jobs, destinations, verified, strict=True
     ):
         finished = datetime.now(UTC)
-        if output_bytes == 0:
-            # MakeMKV produced nothing for this title (menu or navigation
-            # track).  Record it as a graceful skip with no output file.
+        if source is None or output_bytes == 0:
+            # MakeMKV produced nothing (or failed/truncated a short clip below
+            # the auto-delete cutoff). Record a graceful skip with no file.
             result = RipResult(
                 job_id=job.job_id,
-                return_code=return_code,
+                return_code=effective_return_code,
                 output_count=0,
                 output_bytes=0,
                 warning_count=warnings,
@@ -493,7 +577,7 @@ def run_single_open_batch(  # noqa: C901
             )
         result = RipResult(
             job_id=job.job_id,
-            return_code=return_code,
+            return_code=effective_return_code,
             output_count=1,
             output_bytes=output_bytes,
             warning_count=warnings,

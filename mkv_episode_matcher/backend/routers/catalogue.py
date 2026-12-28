@@ -6,7 +6,10 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from mkv_episode_matcher.backend.control_access import require_local_control
-from mkv_episode_matcher.backend.dependencies import get_catalogue_contribution_store
+from mkv_episode_matcher.backend.dependencies import (
+    get_catalogue_contribution_store,
+    get_family_plan_store,
+)
 from mkv_episode_matcher.core.config_manager import get_config_manager
 from mkv_episode_matcher.core.credentials import store_credential
 from mkv_episode_matcher.core.environment import load_environment_settings
@@ -51,6 +54,8 @@ def catalogue_status() -> dict[str, object]:
             "registered": False,
             "contributions_enabled": False,
             "contribution_outbox": None,
+            "family_plan_sharing_enabled": False,
+            "family_plan_outbox": None,
             "capabilities": None,
             "policy": None,
             "usage": None,
@@ -66,6 +71,8 @@ def catalogue_status() -> dict[str, object]:
                 "registered": token is not None,
                 "contributions_enabled": False,
                 "contribution_outbox": get_catalogue_contribution_store().status(),
+                "family_plan_sharing_enabled": False,
+                "family_plan_outbox": get_family_plan_store().status(),
                 "capabilities": capabilities.__dict__,
                 "policy": None,
                 "usage": None,
@@ -79,6 +86,10 @@ def catalogue_status() -> dict[str, object]:
             "registered": token is not None,
             "contributions_enabled": (config.ripweaver_catalogue_contributions_enabled),
             "contribution_outbox": get_catalogue_contribution_store().status(),
+            "family_plan_sharing_enabled": (
+                config.ripweaver_family_plan_sharing_enabled
+            ),
+            "family_plan_outbox": get_family_plan_store().status(),
             "capabilities": capabilities.__dict__,
             "policy": policy.__dict__,
             "usage": usage.__dict__ if usage else None,

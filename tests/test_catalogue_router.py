@@ -91,6 +91,8 @@ def test_catalogue_status_is_inert_when_disabled(monkeypatch) -> None:
         "registered": False,
         "contributions_enabled": False,
         "contribution_outbox": None,
+        "family_plan_sharing_enabled": False,
+        "family_plan_outbox": None,
         "capabilities": None,
         "policy": None,
         "usage": None,
@@ -167,6 +169,19 @@ def test_status_returns_policy_and_usage_without_exposing_token(monkeypatch) -> 
             }
         ),
     )
+    monkeypatch.setattr(
+        catalogue,
+        "get_family_plan_store",
+        lambda: SimpleNamespace(
+            status=lambda: {
+                "local_only": 0,
+                "pending": 0,
+                "sent": 0,
+                "superseded": 0,
+                "total": 0,
+            }
+        ),
+    )
 
     result = catalogue.catalogue_status()
 
@@ -215,6 +230,19 @@ def test_status_reports_reachable_but_incompatible_schema_without_account_calls(
                 "pending": 0,
                 "sent": 0,
                 "superseded": 0,
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        catalogue,
+        "get_family_plan_store",
+        lambda: SimpleNamespace(
+            status=lambda: {
+                "local_only": 0,
+                "pending": 0,
+                "sent": 0,
+                "superseded": 0,
+                "total": 0,
             }
         ),
     )

@@ -124,6 +124,20 @@ class OrchestrationStore:
                     handbrake_profile_id TEXT,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS family_scan_preferences (
+                    job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+                    fingerprint TEXT NOT NULL,
+                    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+                    PRIMARY KEY (job_id, fingerprint)
+                );
+                CREATE TABLE IF NOT EXISTS family_scan_inputs (
+                    job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+                    fingerprint TEXT NOT NULL,
+                    media_id TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'waiting'
+                        CHECK (state IN ('waiting', 'scanning', 'ready', 'failed', 'skipped')),
+                    PRIMARY KEY (job_id, media_id)
+                );
                 """
             )
 
@@ -291,6 +305,306 @@ class OrchestrationStore:
             "content_hint": row["content_hint"],
             "handbrake_profile_id": row["handbrake_profile_id"],
         }
+
+    def set_family_scan(
+        self, job_id: str, fingerprint: str, enabled: bool, *, idempotency_key: str
+    ) -> None:
+        if not re.fullmatch(r"[0-9a-f]{16}", fingerprint):
+            raise RipError("Disc fingerprint is invalid")
+        key = self._validate_idempotency_key(idempotency_key)
+        action = "family-scan"
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT * FROM jobs WHERE job_id = ?", (job_id,)
+            ).fetchone()
+            if row is None or not self._preview_has_disc_fingerprint(
+                self._decode_job(row).preview, fingerprint
+            ):
+                raise RipError("This rip job did not bind the requested disc")
+            if db.execute(
+                "SELECT 1 FROM commands WHERE job_id = ? AND action = ? AND idempotency_key = ?",
+                (job_id, action, key),
+            ).fetchone():
+                db.commit()
+                return
+            settled_opt_out = (
+                row["state"] == "completed"
+                and not enabled
+                and not db.execute(
+                    """SELECT 1 FROM family_scan_inputs WHERE job_id = ? AND fingerprint = ?
+                   AND state IN ('scanning', 'ready')""",
+                    (job_id, fingerprint),
+                ).fetchone()
+            )
+            if not settled_opt_out and row["state"] not in {
+                "awaiting_review",
+                "authorized",
+                "queued",
+                "running",
+                "pause_requested",
+                "paused",
+            }:
+                raise RipError("The rip has already settled")
+            db.execute(
+                """INSERT INTO family_scan_preferences VALUES (?, ?, ?)
+                   ON CONFLICT(job_id, fingerprint) DO UPDATE SET enabled = excluded.enabled""",
+                (job_id, fingerprint, enabled),
+            )
+            self._append_event(
+                db,
+                job_id=job_id,
+                event_type="family_scan_preference_updated",
+                from_state=row["state"],
+                to_state=row["state"],
+                details={"disc_fingerprint": fingerprint, "enabled": enabled},
+            )
+            db.execute(
+                "INSERT INTO commands VALUES (?, ?, ?, ?, ?)",
+                (job_id, action, key, row["state"], self._now()),
+            )
+            db.commit()
+
+    def register_family_scan_inputs(
+        self, job_id: str, inputs: tuple[tuple[str, str], ...]
+    ) -> None:
+        with self._connect() as db:
+            db.executemany(
+                """INSERT OR IGNORE INTO family_scan_inputs (job_id, fingerprint, media_id)
+                   VALUES (?, ?, ?)""",
+                ((job_id, fingerprint, media_id) for fingerprint, media_id in inputs),
+            )
+
+    def snapshot_family_scan_default(
+        self, job: OrchestrationJob, enabled: bool
+    ) -> None:
+        from pathlib import PurePosixPath
+
+        fingerprints = {
+            part
+            for item in job.preview.get("jobs", [])
+            if isinstance(item, dict)
+            and isinstance(item.get("staging_destination"), str)
+            for part in PurePosixPath(
+                item["staging_destination"].replace("\\", "/")
+            ).parts
+            if re.fullmatch(r"[0-9a-f]{16}", part)
+        }
+        with self._connect() as db:
+            db.executemany(
+                "INSERT OR IGNORE INTO family_scan_preferences VALUES (?, ?, ?)",
+                ((job.job_id, fingerprint, enabled) for fingerprint in fingerprints),
+            )
+
+    def family_scan_status(self, job_id: str) -> tuple[dict[str, bool], dict[str, str]]:
+        with self._connect() as db:
+            preferences = {
+                row["fingerprint"]: bool(row["enabled"])
+                for row in db.execute(
+                    "SELECT * FROM family_scan_preferences WHERE job_id = ?", (job_id,)
+                )
+            }
+            states: dict[str, str] = {}
+            priority = {
+                "skipped": 0,
+                "waiting": 1,
+                "ready": 2,
+                "failed": 3,
+                "scanning": 4,
+            }
+            for row in db.execute(
+                "SELECT fingerprint, state FROM family_scan_inputs WHERE job_id = ?",
+                (job_id,),
+            ):
+                key, state = row["fingerprint"], row["state"]
+                if priority[state] > priority.get(states.get(key, ""), -1):
+                    states[key] = state
+        return preferences, states
+
+    def family_scan_candidates(
+        self, *, default: bool
+    ) -> tuple[tuple[str, str, str], ...]:
+        with self._connect() as db:
+            return tuple(
+                tuple(row)
+                for row in db.execute(
+                    """SELECT input.job_id, input.fingerprint, input.media_id
+                       FROM family_scan_inputs AS input JOIN jobs USING (job_id)
+                       LEFT JOIN family_scan_preferences AS pref
+                       ON pref.job_id = input.job_id AND pref.fingerprint = input.fingerprint
+                       WHERE jobs.state = 'completed' AND input.state = 'waiting'
+                         AND COALESCE(pref.enabled, ?) = 1
+                       ORDER BY jobs.created_at, input.media_id""",
+                    (default,),
+                )
+            )
+
+    def claim_family_scan(self, job_id: str, media_id: str, *, default: bool) -> bool:
+        with self._connect() as db:
+            return (
+                db.execute(
+                    """UPDATE family_scan_inputs AS input SET state = 'scanning'
+                       WHERE input.job_id = ? AND input.media_id = ? AND input.state = 'waiting'
+                         AND EXISTS (SELECT 1 FROM jobs
+                             WHERE jobs.job_id = input.job_id AND state = 'completed')
+                         AND COALESCE((SELECT enabled FROM family_scan_preferences AS pref
+                             WHERE pref.job_id = input.job_id AND pref.fingerprint = input.fingerprint), ?) = 1
+                         AND NOT EXISTS (SELECT 1 FROM family_scan_inputs WHERE state = 'scanning')""",
+                    (job_id, media_id, default),
+                ).rowcount
+                == 1
+            )
+
+    def settle_family_scan(self, job_id: str, media_id: str, state: str) -> None:
+        if state not in {"ready", "failed", "skipped"}:
+            raise ValueError("Invalid Family scan state")
+        with self._connect() as db:
+            db.execute(
+                """UPDATE family_scan_inputs SET state = ? WHERE job_id = ? AND media_id = ?
+                   AND state IN ('scanning', 'waiting')""",
+                (state, job_id, media_id),
+            )
+
+    def reconcile_family_scans(self) -> None:
+        with self._connect() as db:
+            db.execute(
+                "UPDATE family_scan_inputs SET state = 'failed' WHERE state = 'scanning'"
+            )
+
+    def pending_family_media_ids(self, *, default: bool) -> frozenset[str]:
+        with self._connect() as db:
+            return frozenset(
+                row[0]
+                for row in db.execute(
+                    """SELECT input.media_id FROM family_scan_inputs AS input JOIN jobs USING (job_id)
+                       LEFT JOIN family_scan_preferences AS pref
+                       ON pref.job_id = input.job_id AND pref.fingerprint = input.fingerprint
+                       WHERE input.state = 'scanning' OR (input.state = 'waiting'
+                         AND jobs.state IN ('running', 'completed', 'pause_requested', 'paused')
+                         AND COALESCE(pref.enabled, ?) = 1)""",
+                    (default,),
+                )
+            )
+
+    def retained_family_media_ids(self) -> frozenset[str]:
+        with self._connect() as db:
+            return frozenset(
+                row[0]
+                for row in db.execute(
+                    "SELECT media_id FROM family_scan_inputs WHERE state IN ('ready', 'failed')"
+                )
+            )
+
+    def release_waiting_family_scans(self) -> list[str]:
+        """Skip all waiting/scanning Family jobs so held movies proceed straight to transcode."""
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                "SELECT job_id, fingerprint, media_id FROM family_scan_inputs "
+                "WHERE state IN ('waiting', 'scanning')"
+            ).fetchall()
+            if not rows:
+                db.commit()
+                return []
+            db.execute(
+                "UPDATE family_scan_inputs SET state = 'skipped' "
+                "WHERE state IN ('waiting', 'scanning')"
+            )
+            pairs = {(row["job_id"], row["fingerprint"]) for row in rows}
+            for job_id, fingerprint in pairs:
+                db.execute(
+                    """INSERT INTO family_scan_preferences (job_id, fingerprint, enabled)
+                       VALUES (?, ?, 0)
+                       ON CONFLICT(job_id, fingerprint) DO UPDATE SET enabled = 0""",
+                    (job_id, fingerprint),
+                )
+            db.commit()
+            return sorted({row["media_id"] for row in rows})
+
+    def list_family_scan_queue(self, *, default: bool) -> list[dict[str, object]]:
+        """Return path-free Family scan queue rows ordered for user review."""
+        with self._connect() as db:
+            rows = db.execute(
+                """SELECT input.job_id, input.fingerprint, input.media_id, input.state,
+                          COALESCE(pref.enabled, ?) AS enabled,
+                          jobs.state AS job_state,
+                          jobs.created_at AS created_at
+                   FROM family_scan_inputs AS input
+                   JOIN jobs USING (job_id)
+                   LEFT JOIN family_scan_preferences AS pref
+                     ON pref.job_id = input.job_id AND pref.fingerprint = input.fingerprint
+                   ORDER BY CASE input.state
+                       WHEN 'scanning' THEN 0
+                       WHEN 'waiting' THEN 1
+                       WHEN 'failed' THEN 2
+                       WHEN 'ready' THEN 3
+                       WHEN 'skipped' THEN 4
+                       ELSE 5
+                   END, jobs.created_at DESC, input.media_id ASC""",
+                (default,),
+            ).fetchall()
+        return [
+            {
+                "job_id": str(row["job_id"]),
+                "fingerprint": str(row["fingerprint"]),
+                "media_id": str(row["media_id"]),
+                "state": str(row["state"]),
+                "enabled": bool(row["enabled"]),
+                "job_state": str(row["job_state"]),
+                "created_at": str(row["created_at"]),
+            }
+            for row in rows
+        ]
+
+    def requeue_family_scan(self, job_id: str, media_id: str) -> bool:
+        """Re-queue a failed or skipped Family scan and enable its disc preference."""
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                """SELECT fingerprint FROM family_scan_inputs
+                   WHERE job_id = ? AND media_id = ? AND state IN ('failed', 'skipped')""",
+                (job_id, media_id),
+            ).fetchone()
+            if row is None:
+                db.rollback()
+                return False
+            db.execute(
+                "UPDATE family_scan_inputs SET state = 'waiting' WHERE job_id = ? AND media_id = ?",
+                (job_id, media_id),
+            )
+            db.execute(
+                """INSERT INTO family_scan_preferences (job_id, fingerprint, enabled)
+                   VALUES (?, ?, 1)
+                   ON CONFLICT(job_id, fingerprint) DO UPDATE SET enabled = 1""",
+                (job_id, row["fingerprint"]),
+            )
+            db.commit()
+            return True
+
+    def skip_family_scan(self, job_id: str, media_id: str) -> bool:
+        """Skip a waiting Family scan so the movie proceeds directly to transcoding."""
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                """SELECT fingerprint FROM family_scan_inputs
+                   WHERE job_id = ? AND media_id = ? AND state = 'waiting'""",
+                (job_id, media_id),
+            ).fetchone()
+            if row is None:
+                db.rollback()
+                return False
+            db.execute(
+                "UPDATE family_scan_inputs SET state = 'skipped' WHERE job_id = ? AND media_id = ?",
+                (job_id, media_id),
+            )
+            db.execute(
+                """INSERT INTO family_scan_preferences (job_id, fingerprint, enabled)
+                   VALUES (?, ?, 0)
+                   ON CONFLICT(job_id, fingerprint) DO UPDATE SET enabled = 0""",
+                (job_id, row["fingerprint"]),
+            )
+            db.commit()
+            return True
 
     def update_pipeline_settings(
         self,

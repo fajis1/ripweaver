@@ -26,6 +26,7 @@ from mkv_episode_matcher.core.config_manager import get_config_manager
 from mkv_episode_matcher.core.datetime_compat import UTC
 from mkv_episode_matcher.core.engine import MatchEngineV2
 from mkv_episode_matcher.core.models import Config
+from mkv_episode_matcher.media.family_cli import app as family_filter_app
 
 app = typer.Typer(
     name="mkv-match",
@@ -39,6 +40,7 @@ Quick Start:
 )
 
 console = Console()
+app.add_typer(family_filter_app, name="family-filter", help="Plan and render a Family MKV")
 
 
 def _prompt_for_replacement_credential(error) -> bool:
@@ -3769,8 +3771,8 @@ def serve(
         False,
         "--hold-automatic-rips",
         help=(
-            "Discover and review loaded discs without launching unattended rip or "
-            "downstream workers for this server lifetime"
+            "Discover and review loaded discs without launching unattended rips for "
+            "this server lifetime"
         ),
     ),
 ):
@@ -3803,8 +3805,8 @@ def serve(
     console.print(f"[blue]Starting Web UI server on http://{host}:{port}[/blue]")
     if hold_automatic_rips:
         console.print(
-            "[yellow]Automatic disc ripping and downstream processing are held for "
-            "this server lifetime.[/yellow]"
+            "[yellow]Automatic disc ripping is held for this server lifetime. "
+            "Previously approved downstream items may continue.[/yellow]"
         )
     console.print("[dim]Press Ctrl+C to stop the server[/dim]\n")
 
