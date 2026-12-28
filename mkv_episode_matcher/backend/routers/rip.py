@@ -5058,11 +5058,11 @@ def _enqueue_completed_rip_results(  # noqa: C901
             ),
         }
         try:
-            enqueue_verified_rip_results(pipeline_store, **enqueue_arguments)
+            admitted = enqueue_verified_rip_results(pipeline_store, **enqueue_arguments)
         except PipelineQueueError as exc:
             if "media ID has a different artifact" not in str(exc):
                 raise
-            enqueue_verified_rip_results(
+            admitted = enqueue_verified_rip_results(
                 pipeline_store,
                 **enqueue_arguments,
                 media_id_overrides={
@@ -5070,6 +5070,12 @@ def _enqueue_completed_rip_results(  # noqa: C901
                     for completed_job in completed_jobs
                 },
             )
+        from mkv_episode_matcher.backend.family_scan import register_scan_handoff
+
+        try:
+            register_scan_handoff(store, pipeline_store, orchestration_job_id, admitted)
+        except Exception as exc:
+            logger.error("Family scan handoff could not be saved: {}", type(exc).__name__)
     except (OSError, PipelineQueueError) as exc:
         for result in results:
             try:
@@ -5271,6 +5277,10 @@ def execute_rip_job(
             )
 
         config = get_config_manager().load()
+        if job.state in {"queued", "running", "paused"}:
+            store.snapshot_family_scan_default(
+                job, getattr(config, "automatic_family_scan", False)
+            )
         executable = resolve_makemkv_path(
             Path(request.makemkv_executable)
             if request.makemkv_executable
