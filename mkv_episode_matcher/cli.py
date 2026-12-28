@@ -3837,5 +3837,29 @@ def gui(
     )
 
 
+@app.command("mcp")
+def mcp_server(
+    base_url: str = typer.Option(
+        "http://127.0.0.1:8001",
+        "--base-url",
+        help="Loopback RipWeaver Web UI URL",
+    ),
+    read_only: bool = typer.Option(
+        False,
+        "--read-only",
+        help="Expose only read-only inspection tools",
+    ),
+):
+    """Run RipWeaver's loopback-guarded MCP stdio server."""
+    from mkv_episode_matcher.mcp_server import MCPError, run_stdio_server
+
+    try:
+        code = run_stdio_server(base_url=base_url, read_only=read_only)
+    except MCPError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from None
+    raise typer.Exit(code=code)
+
+
 if __name__ == "__main__":
     app()
