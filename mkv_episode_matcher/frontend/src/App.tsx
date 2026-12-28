@@ -5,6 +5,7 @@ import FileReviewGrid from './components/FileReviewGrid';
 import SettingsView from './components/SettingsView';
 import OnboardingModal from './components/OnboardingModal';
 import RipPipelineView from './components/RipPipelineView';
+import FamilyEditorView from './components/FamilyEditorView';
 import RecentActivityView from './components/RecentActivityView';
 import LogsView from './components/LogsView';
 import SystemCleanupView from './components/SystemCleanupView';
@@ -361,6 +362,10 @@ function App() {
 
     if (currentView === 'media-triage') {
       return <MediaTriageView onNavigateToQueue={() => setCurrentView("pipeline-queue")} />;
+    }
+
+    if (currentView === 'family-editor') {
+      return <FamilyEditorView />;
     }
 
     if (currentView === 'logs') {

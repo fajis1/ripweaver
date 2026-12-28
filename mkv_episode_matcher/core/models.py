@@ -123,6 +123,10 @@ class Config(BaseModel):
     automatic_processing_enabled: bool = False
     downstream_processing_enabled: bool = True
     automatic_eject_after_rip: bool = False
+    automatic_family_scan: bool = False
+    family_analyzer_path: Path | None = None
+    family_timing_python: Path | None = None
+    family_crisper_snapshot: Path | None = None
     automatic_gemini_ambiguity_fallback: bool = False
     automatic_ai_extra_titles: bool = Field(
         default=False,
@@ -135,6 +139,7 @@ class Config(BaseModel):
     thediscdb_lookup_enabled: bool = False
     ripweaver_catalogue_enabled: bool = False
     ripweaver_catalogue_contributions_enabled: bool = False
+    ripweaver_family_plan_sharing_enabled: bool = False
     ripweaver_catalogue_url: str = "https://api.ripweaver.com"
 
     # OpenSubtitles settings
@@ -149,6 +154,49 @@ class Config(BaseModel):
     )
     asr_model_name: str = "small"
     sub_provider: Literal["opensubtitles", "local"] = "opensubtitles"
+
+    # Optional trusted external GPU / AI server settings (non-secret URLs/IDs only)
+    external_ai_enabled: bool = False
+    external_ai_fallback_local: bool = True
+    external_asr_url: str | None = None
+    external_asr_matching_model: str = "whisper-small"
+    external_asr_family_model: str = "crisperwhisper-2-small"
+    external_asr_align_enabled: bool = True
+    external_ollama_url: str | None = None
+    external_llm_url: str | None = None
+    external_llm_model: str | None = None
+
+    @field_validator("external_asr_url", "external_ollama_url", "external_llm_url")
+    @classmethod
+    def validate_external_urls(cls, value: str | None) -> str | None:
+        if value is None or not str(value).strip():
+            return None
+        from mkv_episode_matcher.core.external_ai import (
+            ExternalAIError,
+            validate_trusted_ai_url,
+        )
+
+        try:
+            return validate_trusted_ai_url(str(value))
+        except ExternalAIError as exc:
+            raise ValueError(str(exc)) from exc
+
+    @field_validator(
+        "external_asr_matching_model", "external_asr_family_model", "external_llm_model"
+    )
+    @classmethod
+    def validate_external_models(cls, value: str | None) -> str | None:
+        if value is None or not str(value).strip():
+            return None
+        from mkv_episode_matcher.core.external_ai import (
+            ExternalAIError,
+            validate_external_model_id,
+        )
+
+        try:
+            return validate_external_model_id(str(value))
+        except ExternalAIError as exc:
+            raise ValueError(str(exc)) from exc
 
     @model_validator(mode="before")
     @classmethod

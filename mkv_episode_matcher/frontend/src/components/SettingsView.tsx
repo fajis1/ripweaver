@@ -35,12 +35,26 @@ interface Config {
     automatic_processing_enabled: boolean;
     downstream_processing_enabled: boolean;
     automatic_eject_after_rip: boolean;
+    automatic_family_scan?: boolean;
+    family_analyzer_path?: string;
+    family_timing_python?: string;
+    family_crisper_snapshot?: string;
+    external_ai_enabled?: boolean;
+    external_ai_fallback_local?: boolean;
+    external_asr_url?: string;
+    external_asr_matching_model?: string;
+    external_asr_family_model?: string;
+    external_asr_align_enabled?: boolean;
+    external_ollama_url?: string;
+    external_llm_url?: string;
+    external_llm_model?: string;
     automatic_gemini_ambiguity_fallback: boolean;
     automatic_ai_extra_titles: boolean;
     automatic_organization_enabled: boolean;
     thediscdb_lookup_enabled: boolean;
     ripweaver_catalogue_enabled: boolean;
     ripweaver_catalogue_contributions_enabled: boolean;
+    ripweaver_family_plan_sharing_enabled?: boolean;
     ripweaver_catalogue_url: string;
     credential_status?: Record<string, {
         configured: boolean;
@@ -61,6 +75,14 @@ interface CatalogueStatus {
         sent: number;
         superseded: number;
     } | null;
+    family_plan_sharing_enabled?: boolean;
+    family_plan_outbox?: {
+        local_only: number;
+        pending: number;
+        sent: number;
+        superseded: number;
+        total: number;
+    } | null;
     capabilities: {
         schema_version: number;
         service_version: string;
@@ -71,6 +93,9 @@ interface CatalogueStatus {
         human_moderation_required: boolean;
         submissions_quarantined: boolean;
         quarantine_publication_enabled: boolean;
+        family_plans_supported?: boolean;
+        family_plan_schema_version?: number | null;
+        family_plan_submissions_quarantined?: boolean;
     } | null;
     usage: {
         monthly_limit: number;
@@ -193,6 +218,81 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
     const [catalogueStatusError, setCatalogueStatusError] = useState<string | null>(null);
     const [connectingCatalogue, setConnectingCatalogue] = useState(false);
     const [pendingCredentialTarget, setPendingCredentialTarget] = useState<string | null>(null);
+    const [showFamilySetup, setShowFamilySetup] = useState(false);
+    const [familySetup, setFamilySetup] = useState<{
+        detected: Array<{ label: string; python: string; snapshot: string | null }>;
+        timing_install_command: string;
+        vision_install_command: string;
+    } | null>(null);
+    const [familySetupNotice, setFamilySetupNotice] = useState('');
+    const [checkingFamilySetup, setCheckingFamilySetup] = useState(false);
+    const [checkingExternalAI, setCheckingExternalAI] = useState(false);
+    const [externalAIStatus, setExternalAIStatus] = useState<{
+        asr?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
+        ollama?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
+        llm?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
+    } | null>(null);
+    const [externalAIError, setExternalAIError] = useState('');
+
+    const checkExternalAI = async () => {
+        if (!config) return;
+        setCheckingExternalAI(true);
+        setExternalAIError('');
+        setExternalAIStatus(null);
+        try {
+            const response = await fetch('/system/external-ai/check', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    external_asr_url: config.external_asr_url || null,
+                    external_ollama_url: config.external_ollama_url || null,
+                    external_llm_url: config.external_llm_url || null,
+                }),
+            });
+            const payload = await response.json();
+            if (!response.ok) throw new Error(payload.detail || 'Could not test external AI servers.');
+            setExternalAIStatus(payload);
+        } catch (error) {
+            setExternalAIError(error instanceof Error ? error.message : 'Could not test external AI servers.');
+        } finally {
+            setCheckingExternalAI(false);
+        }
+    };
+
+    const openFamilySetup = async () => {
+        setShowFamilySetup(true);
+        setFamilySetupNotice('');
+        try {
+            const response = await fetch('/system/family/setup');
+            if (!response.ok) throw new Error('Could not load Family setup.');
+            setFamilySetup(await response.json());
+        } catch {
+            setFamilySetupNotice('Could not load Family setup.');
+        }
+    };
+
+    const checkFamilySetup = async () => {
+        if (!config) return;
+        setCheckingFamilySetup(true);
+        setFamilySetupNotice('');
+        try {
+            const response = await fetch('/system/family/setup/check', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    timing_python: config.family_timing_python || null,
+                    crisper_snapshot: config.family_crisper_snapshot || null,
+                }),
+            });
+            if (!response.ok) throw new Error('Could not check Family setup.');
+            const status = await response.json();
+            setFamilySetupNotice(`${status.timing} ${status.vision}`);
+        } catch {
+            setFamilySetupNotice('Could not check Family setup.');
+        } finally {
+            setCheckingFamilySetup(false);
+        }
+    };
     const savedConfig = useRef('');
     const [profileDraft, setProfileDraft] = useState({
         profile_id: '', display_name: '', encoder: 'vce_h265', encoder_preset: 'quality', quality: 24, quality_480p: 26, quality_720p: 25, quality_1080p: 24, quality_2160p: 22,
@@ -730,6 +830,193 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                         <span className="font-semibold">Allow AI-generated descriptive titles for extras</span>
                         <span className="mt-1 block text-xs text-fuchsia-100/80">When enabled, Gemini may use the bounded extras evidence to propose a concise filename. Turn this off to keep unidentified extras in manual naming review. Existing accepted names are unchanged.</span>
                     </label>
+                    <div className="space-y-3 rounded-xl border border-[var(--border-color)] p-4 text-sm text-white">
+                        <label className="block">
+                            <input type="checkbox" className="mr-3" checked={Boolean(config.automatic_family_scan)} onChange={(event) => handleChange('automatic_family_scan', event.target.checked)} />
+                            Scan ripped movies for Family edits by default
+                        </label>
+                        <p className="text-xs text-[var(--text-muted)]">Runs locally after RipWeaver verifies and identifies the main feature. You can turn it off for a disc from its drive card during the rip.</p>
+                        <button type="button" className="btn btn-secondary" onClick={() => showFamilySetup ? setShowFamilySetup(false) : void openFamilySetup()}>
+                            {showFamilySetup ? 'Close Family analyzer setup' : 'Set up Family analyzer'}
+                        </button>
+                        {showFamilySetup && (
+                            <div className="space-y-4 rounded-lg border border-[var(--border-color)] p-3">
+                                <div className="space-y-2">
+                                    <h4 className="font-medium">CrisperWhisper 2 Small and Nyra word timing</h4>
+                                    <p className="text-xs text-[var(--text-muted)]">
+                                        Reuse the timing tools from ReScript or install them in a separate Python environment.
+                                        The model weights are offered under noncommercial research terms.
+                                    </p>
+                                    {familySetup?.detected.map((tool) => (
+                                        <button key={tool.python} type="button" className="btn btn-secondary mr-2" onClick={() => {
+                                            setConfig({ ...config, family_timing_python: tool.python, family_crisper_snapshot: tool.snapshot || '' });
+                                            setFamilySetupNotice('Timing runtime selected. Check setup, then save Settings.');
+                                        }}>Use {tool.label}</button>
+                                    ))}
+                                    {familySetup && <p className="text-xs leading-relaxed">
+                                        For a new installation, <a className="underline" href="https://docs.astral.sh/uv/getting-started/installation/" target="_blank" rel="noreferrer">install uv</a> and run:
+                                        <code className="mt-1 block select-all break-all rounded bg-black/30 p-2">{familySetup.timing_install_command}</code>
+                                        Reopen this setup panel to find the installed runtime.
+                                    </p>}
+                                    <label className="block">
+                                        Timing Python executable
+                                        <input type="text" value={config.family_timing_python || ''} onChange={(event) => handleChange('family_timing_python', event.target.value)} className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2" />
+                                        {toolErrors.family_timing_python && <span className="block text-xs text-red-400">{toolErrors.family_timing_python}</span>}
+                                    </label>
+                                    <label className="block">
+                                        CrisperWhisper snapshot folder (optional)
+                                        <input type="text" value={config.family_crisper_snapshot || ''} onChange={(event) => handleChange('family_crisper_snapshot', event.target.value)} className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2" />
+                                    </label>
+                                </div>
+                                <div className="space-y-2">
+                                    <h4 className="font-medium">Local scene analysis</h4>
+                                    <p className="text-xs">
+                                        <a className="underline" href="https://ollama.com/download" target="_blank" rel="noreferrer">Install and start Ollama</a>, then download the Qwen vision model.
+                                    </p>
+                                    {familySetup && <code className="block select-all break-all rounded bg-black/30 p-2 text-xs">{familySetup.vision_install_command}</code>}
+                                </div>
+                                <button type="button" className="btn btn-secondary" disabled={checkingFamilySetup} onClick={() => void checkFamilySetup()}>
+                                    {checkingFamilySetup ? 'Checking…' : 'Check Family setup'}
+                                </button>
+                                <details>
+                                    <summary className="cursor-pointer text-xs">Advanced custom analyzer</summary>
+                                    <label className="mt-2 block">
+                                        Custom executable (overrides the built-in analyzer)
+                                        <input type="text" value={config.family_analyzer_path || ''} onChange={(event) => handleChange('family_analyzer_path', event.target.value)} className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2" />
+                                        {toolErrors.family_analyzer_path && <span className="block text-xs text-red-400">{toolErrors.family_analyzer_path}</span>}
+                                    </label>
+                                </details>
+                                {familySetupNotice && <p role="status" className="text-xs">{familySetupNotice}</p>}
+                            </div>
+                        )}
+                    </div>
+                    <div className="space-y-3 rounded-xl border border-cyan-500/30 bg-cyan-500/5 p-4 text-sm text-white">
+                        <div>
+                            <h4 className="font-semibold text-cyan-100">External GPU / AI Server (Optional)</h4>
+                            <p className="text-xs text-[var(--text-muted)]">
+                                Point Episode Matching, Family Review verbatim transcription, Nyra alignment, and AI review at a trusted localhost/SSH-tunnel or private LAN GPU server. Only bounded audio clips are sent with redacted filenames.
+                            </p>
+                        </div>
+                        <label className="block">
+                            <input
+                                type="checkbox"
+                                className="mr-3"
+                                checked={Boolean(config.external_ai_enabled)}
+                                onChange={(event) => handleChange('external_ai_enabled', event.target.checked)}
+                            />
+                            Enable trusted external GPU / AI server (LAN or SSH tunnel)
+                        </label>
+                        <label className="block">
+                            <input
+                                type="checkbox"
+                                className="mr-3"
+                                checked={config.external_ai_fallback_local !== false}
+                                onChange={(event) => handleChange('external_ai_fallback_local', event.target.checked)}
+                            />
+                            Automatically fall back to local CPU processing if the external server fails
+                        </label>
+                        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                            <label className="block md:col-span-2">
+                                <span className="text-xs text-[var(--text-muted)]">External ASR Server URL (OpenAI /v1/audio/transcriptions)</span>
+                                <input
+                                    type="url"
+                                    placeholder="http://127.0.0.1:11438"
+                                    value={config.external_asr_url || ''}
+                                    onChange={(event) => handleChange('external_asr_url', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                />
+                            </label>
+                            <label className="block">
+                                <span className="text-xs text-[var(--text-muted)]">Episode Matching ASR Model</span>
+                                <select
+                                    value={config.external_asr_matching_model || 'whisper-small'}
+                                    onChange={(event) => handleChange('external_asr_matching_model', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                >
+                                    <option value="whisper-small">whisper-small (Recommended · 1.2 GB VRAM, safe beside 27B)</option>
+                                    <option value="whisper-large-v3-turbo">whisper-large-v3-turbo (3.4 GB VRAM)</option>
+                                </select>
+                            </label>
+                            <label className="block">
+                                <span className="text-xs text-[var(--text-muted)]">Family Review Verbatim ASR Model</span>
+                                <input
+                                    type="text"
+                                    placeholder="crisperwhisper-2-small"
+                                    value={config.external_asr_family_model || 'crisperwhisper-2-small'}
+                                    onChange={(event) => handleChange('external_asr_family_model', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                />
+                            </label>
+                            <label className="block md:col-span-2">
+                                <input
+                                    type="checkbox"
+                                    className="mr-3"
+                                    checked={config.external_asr_align_enabled !== false}
+                                    onChange={(event) => handleChange('external_asr_align_enabled', event.target.checked)}
+                                />
+                                Use external server for Nyra word-boundary alignment (/v1/audio/align)
+                            </label>
+                            <label className="block">
+                                <span className="text-xs text-[var(--text-muted)]">Ollama Server URL (optional)</span>
+                                <input
+                                    type="url"
+                                    placeholder="http://127.0.0.1:11434"
+                                    value={config.external_ollama_url || ''}
+                                    onChange={(event) => handleChange('external_ollama_url', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                />
+                            </label>
+                            <label className="block">
+                                <span className="text-xs text-[var(--text-muted)]">OpenAI-Compatible LLM URL (optional)</span>
+                                <input
+                                    type="url"
+                                    placeholder="http://127.0.0.1:11437"
+                                    value={config.external_llm_url || ''}
+                                    onChange={(event) => handleChange('external_llm_url', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                />
+                            </label>
+                            <label className="block md:col-span-2">
+                                <span className="text-xs text-[var(--text-muted)]">External LLM Model ID (optional)</span>
+                                <input
+                                    type="text"
+                                    placeholder="/models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf"
+                                    value={config.external_llm_model || ''}
+                                    onChange={(event) => handleChange('external_llm_model', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                />
+                            </label>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                            <button
+                                type="button"
+                                className="btn btn-secondary text-xs"
+                                disabled={checkingExternalAI}
+                                onClick={() => void checkExternalAI()}
+                            >
+                                {checkingExternalAI ? 'Testing…' : 'Test Connection'}
+                            </button>
+                            <span className="text-xs text-[var(--text-muted)]">Uses non-waking /health, /v1/models, and /api/tags checks.</span>
+                        </div>
+                        {externalAIError && <p className="text-xs text-red-300">{externalAIError}</p>}
+                        {externalAIStatus && (
+                            <div className="space-y-1 rounded-lg border border-[var(--border-color)] bg-black/20 p-2.5 text-xs">
+                                {(['asr', 'ollama', 'llm'] as const).map((key) => {
+                                    const entry = externalAIStatus[key];
+                                    if (!entry) return null;
+                                    const label = key === 'asr' ? 'ASR' : key === 'ollama' ? 'Ollama' : 'LLM';
+                                    return (
+                                        <div key={key} className={entry.reachable ? 'text-emerald-200' : 'text-amber-200'}>
+                                            <strong>{label}:</strong>{' '}
+                                            {entry.reachable
+                                                ? `Connected${entry.sleeping === true ? ' (sleeping — auto-wakes on job)' : entry.sleeping === false ? ' (awake)' : ''}${entry.models.length ? ` · Models: ${entry.models.join(', ')}` : ''}`
+                                                : `Unavailable (${entry.error || 'unreachable'})`}
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        )}
+                    </div>
                     <label className="block rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 text-sm text-emerald-100">
                         <input type="checkbox" className="mr-3" checked={config.thediscdb_lookup_enabled} onChange={(event) => handleChange('thediscdb_lookup_enabled', event.target.checked)} />
                         Look up inserted discs in TheDiscDB. RipWeaver reads only disc file names and sizes needed for the database identifier, sends only that identifier to TheDiscDB, and accepts episode names only when the returned source playlist and segment map agree with MakeMKV.
@@ -742,6 +1029,15 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                         <label className="block rounded-lg border border-violet-300/20 bg-black/10 p-3">
                             <input type="checkbox" className="mr-3" checked={config.ripweaver_catalogue_contributions_enabled} onChange={(event) => handleChange('ripweaver_catalogue_contributions_enabled', event.target.checked)} />
                             Automatically submit cumulative, durably matched title layouts from eligible discs to the server's strict pending quarantine. This is one-time consent for future eligible discs; unresolved titles are omitted until matched. Uploads contain only the disc identifier, playlist/segment structure, runtimes, sizes, match provenance, and canonical media names. No media, local paths, drive identity, media-library location, transcript, or credential is uploaded. Quarantined submissions cannot update the public catalogue, create consensus, or earn contribution credit.
+                        </label>
+                        <label className="block rounded-lg border border-violet-300/20 bg-black/10 p-3">
+                            <input
+                                type="checkbox"
+                                className="mr-3"
+                                checked={Boolean(config.ripweaver_family_plan_sharing_enabled)}
+                                onChange={(event) => handleChange('ripweaver_family_plan_sharing_enabled', event.target.checked)}
+                            />
+                            Share approved Family Review planning choices with the RipWeaver server (opt-in). Only the disc fingerprint, optional title/content hash, duration, edit timecodes, categories, tiers, and mute/skip/restore actions are uploaded so others with the same disc fingerprint can apply them. Transcripts, dialogue quotes, audio, video, local paths, and credentials are never uploaded.
                         </label>
                         <label className="block space-y-1">
                             <span className="text-xs font-semibold">Catalogue server</span>
@@ -785,6 +1081,14 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                         <div className="rounded border border-violet-300/15 p-2">
                                             Submissions: <span className="font-semibold text-white">{catalogueStatus.contribution_outbox.sent} sent to quarantine</span>
                                             <span className="block text-violet-100/60">{catalogueStatus.contribution_outbox.pending} waiting · {catalogueStatus.contribution_outbox.snapshots} disc snapshots</span>
+                                        </div>
+                                    )}
+                                    {catalogueStatus.family_plan_outbox && (
+                                        <div className="rounded border border-violet-300/15 p-2 sm:col-span-2">
+                                            Family plans: <span className="font-semibold text-white">{catalogueStatus.family_plan_outbox.sent} sent</span>
+                                            <span className="block text-violet-100/60">
+                                                {catalogueStatus.family_plan_outbox.pending} queued · {catalogueStatus.family_plan_outbox.local_only} local-only · {catalogueStatus.capabilities?.family_plans_supported ? 'server endpoint active' : 'waiting for server endpoint'}
+                                            </span>
                                         </div>
                                     )}
                                 </div>

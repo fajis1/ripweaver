@@ -502,6 +502,7 @@ def _continue_automatic_downstream(
         authorize_transcode_batch,
     )
     from mkv_episode_matcher.backend.transcode_authorization import (
+        FamilyScanPendingError,
         build_transcode_authorization_plan,
     )
     from mkv_episode_matcher.core.config_manager import get_config_manager
@@ -520,12 +521,15 @@ def _continue_automatic_downstream(
             for media_id in media_ids
         ):
             profiles = get_handbrake_profile_store()
-            plan = build_transcode_authorization_plan(
-                store,
-                profiles,
-                config,
-                profile_id=profile_id,
-            )
+            try:
+                plan = build_transcode_authorization_plan(
+                    store,
+                    profiles,
+                    config,
+                    profile_id=profile_id,
+                )
+            except FamilyScanPendingError:
+                return
             authorize_transcode_batch(
                 AuthorizeTranscodeRequest(
                     expected_plan_sha256=plan.plan_sha256,

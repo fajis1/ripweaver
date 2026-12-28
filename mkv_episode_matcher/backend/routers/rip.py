@@ -740,6 +740,8 @@ class OrchestrationJobResponse(BaseModel):
     pipeline_handoff_status: str = "not_configured"
     pipeline_queued_title_count: int | None = None
     pipeline_handoff_pending_title_count: int = 0
+    family_scan_preferences: dict[str, bool] = Field(default_factory=dict)
+    family_scan_states: dict[str, str] = Field(default_factory=dict)
 
 
 class OrchestrationEventResponse(BaseModel):
@@ -754,6 +756,8 @@ class OrchestrationEventResponse(BaseModel):
 class OrchestrationJobListResponse(BaseModel):
     automatic_processing_enabled: bool
     automatic_eject_after_rip: bool
+    automatic_family_scan: bool = False
+    family_analyzer_configured: bool = False
     watcher_attached: bool
     jobs: list[OrchestrationJobResponse]
 
@@ -4294,6 +4298,9 @@ def _job_response(job, store: OrchestrationStore | None = None) -> dict[str, obj
         "pipeline_handoff_pending_title_count": 0,
     })
     if store is not None:
+        preferences, states = store.family_scan_status(job.job_id)
+        response["family_scan_preferences"] = preferences
+        response["family_scan_states"] = states
         events = store.list_events(job.job_id)
         response.update(_pipeline_handoff_response(events))
         samples = [event for event in events if event.event_type == "rip_progress"]
@@ -4436,6 +4443,30 @@ def update_rip_pipeline_settings(
         return _job_response(job, store)
     except RipError as exc:
         raise _store_error(exc) from exc
+
+
+class FamilyScanPreferenceRequest(BaseModel):
+    disc_fingerprint: str = Field(pattern=r"^[0-9a-f]{16}$")
+    enabled: bool
+
+
+@router.put("/jobs/{job_id}/family-scan", response_model=OrchestrationJobResponse)
+def update_family_scan_preference(
+    job_id: str,
+    request: FamilyScanPreferenceRequest,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key")],
+    store: Annotated[OrchestrationStore, Depends(get_orchestration_store)],
+) -> dict[str, object]:
+    try:
+        store.set_family_scan(
+            job_id,
+            request.disc_fingerprint,
+            request.enabled,
+            idempotency_key=idempotency_key,
+        )
+        return _job_response(store.get_job(job_id), store)
+    except RipError as exc:
+        raise _store_error(exc) from None
 
 
 @router.post(
@@ -4695,6 +4726,15 @@ def list_rip_jobs(
         "automatic_processing_enabled": config.automatic_processing_enabled,
         "automatic_eject_after_rip": getattr(
             config, "automatic_eject_after_rip", False
+        ),
+        "automatic_family_scan": getattr(config, "automatic_family_scan", False),
+        "family_analyzer_configured": bool(
+            getattr(config, "family_analyzer_path", None)
+            or getattr(config, "family_timing_python", None)
+            or (
+                getattr(config, "external_ai_enabled", False)
+                and getattr(config, "external_asr_url", None)
+            )
         ),
         "watcher_attached": False,
         "jobs": [_job_response(job, store) for job in jobs],
@@ -7532,6 +7572,7 @@ def authorize_transcode_batch(
             tv_library_root=config.jellyfin_tv_root,
             movie_library_root=config.jellyfin_movie_root,
             allow_version_coexistence=config.automatic_organization_enabled,
+            retain_original_media_ids=plan.retain_original_media_ids,
         )
         threading.Thread(
             target=_run_authorized_transcode_batch,

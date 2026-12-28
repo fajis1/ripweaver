@@ -84,6 +84,9 @@ class CatalogueCapabilities:
     quarantine_publication_enabled: bool
     attachments_accepted: bool
     media_accepted: bool
+    family_plans_supported: bool = False
+    family_plan_schema_version: int | None = None
+    family_plan_submissions_quarantined: bool = True
 
     @property
     def compatible(self) -> bool:
@@ -125,6 +128,28 @@ class ContributionReceipt:
     status: Literal["pending", "rejected"]
     validation_version: int
     publication_eligible: Literal[False]
+
+
+@dataclass(frozen=True)
+class FamilyPlanSubmissionReceipt:
+    submission_id: str
+    disc_fingerprint: str
+    payload_sha256: str
+    status: Literal["pending", "rejected"]
+    validation_version: int
+    publication_eligible: Literal[False]
+
+
+@dataclass(frozen=True)
+class ServerFamilyPlan:
+    plan_id: str
+    disc_fingerprint: str
+    content_hash: str | None
+    title_index: int | None
+    state: str
+    independent_support: int
+    duration_ms: int
+    payload: dict[str, object]
 
 
 @dataclass(frozen=True)
@@ -438,6 +463,13 @@ class RipWeaverCatalogueClient:
                 payload.get("attachments_accepted"), "schema"
             ),
             media_accepted=_required_bool(payload.get("media_accepted"), "schema"),
+            family_plans_supported=payload.get("family_plans_supported") is True,
+            family_plan_schema_version=_optional_int(
+                payload.get("family_plan_schema_version")
+            ),
+            family_plan_submissions_quarantined=(
+                payload.get("family_plan_submissions_quarantined", True) is True
+            ),
         )
         return capabilities
 
@@ -668,6 +700,187 @@ class RipWeaverCatalogueClient:
             receipt,
             expected_content_hash=content_hash,
         )
+
+    def contribute_family_plan(
+        self,
+        payload: dict[str, object],
+        *,
+        token: str,
+        idempotency_key: str,
+        client_version: str,
+    ) -> FamilyPlanSubmissionReceipt:
+        disc_fp = payload.get("disc_fingerprint")
+        if (
+            payload.get("schema_version") != 1
+            or payload.get("mode") != "ripweaver-family-plan"
+            or not isinstance(disc_fp, str)
+            or re.fullmatch(r"[0-9a-f]{16}", disc_fp.lower()) is None
+        ):
+            raise RipWeaverCatalogueError(
+                "RipWeaver Catalogue family plan metadata is invalid"
+            )
+        response = self._send(
+            "POST",
+            "/v1/family-plans/submissions",
+            json=payload,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Idempotency-Key": idempotency_key,
+                "X-RipWeaver-Version": client_version,
+                "User-Agent": "RipWeaver/family-plan-submission",
+            },
+        )
+        if response.status_code == 401:
+            raise RipWeaverCatalogueAuthenticationError(
+                "RipWeaver Catalogue installation authentication failed"
+            )
+        if response.status_code != 202:
+            raise RipWeaverCatalogueError(
+                f"RipWeaver Catalogue family plan submission failed (HTTP {response.status_code})"
+            )
+        try:
+            receipt = response.json()
+        except ValueError as exc:
+            raise RipWeaverCatalogueError(
+                "RipWeaver Catalogue family plan submission returned invalid JSON"
+            ) from exc
+        if not isinstance(receipt, dict) or receipt.get("status") not in {
+            "pending",
+            "rejected",
+        }:
+            raise RipWeaverCatalogueError(
+                "RipWeaver Catalogue family plan submission was not quarantined"
+            )
+        validation_version = _required_int(
+            receipt.get("validation_version"), "validation version", minimum=1
+        )
+        if _required_bool(
+            receipt.get("publication_eligible"), "publication eligibility"
+        ):
+            raise RipWeaverCatalogueError(
+                "RipWeaver Catalogue returned an unsafe publication-eligible plan receipt"
+            )
+        returned_fp = _required_string(receipt.get("disc_fingerprint"), "fingerprint")
+        if returned_fp.lower() != disc_fp.lower():
+            raise RipWeaverCatalogueError(
+                "RipWeaver Catalogue quarantined a different disc fingerprint"
+            )
+        payload_sha256 = _required_string(
+            receipt.get("payload_sha256"), "payload digest"
+        )
+        if re.fullmatch(r"[0-9a-f]{64}", payload_sha256) is None:
+            raise RipWeaverCatalogueError(
+                "RipWeaver Catalogue returned an invalid family plan digest"
+            )
+        status: Literal["pending", "rejected"] = (
+            "pending" if receipt["status"] == "pending" else "rejected"
+        )
+        return FamilyPlanSubmissionReceipt(
+            submission_id=_required_string(
+                receipt.get("submission_id"), "submission ID"
+            ),
+            disc_fingerprint=returned_fp.lower(),
+            payload_sha256=payload_sha256,
+            status=status,
+            validation_version=validation_version,
+            publication_eligible=False,
+        )
+
+    @staticmethod
+    def _parse_server_family_plans(
+        payload: object, expected_fp: str
+    ) -> tuple[ServerFamilyPlan, ...]:
+        if not isinstance(payload, dict) or not isinstance(payload.get("plans"), list):
+            raise RipWeaverCatalogueError(
+                "RipWeaver Catalogue family plan lookup returned invalid metadata"
+            )
+        returned_fp = _required_string(payload.get("disc_fingerprint"), "fingerprint")
+        if returned_fp.lower() != expected_fp:
+            raise RipWeaverCatalogueError(
+                "RipWeaver Catalogue returned family plans for another disc"
+            )
+        results: list[ServerFamilyPlan] = []
+        for item in payload["plans"]:
+            if not isinstance(item, dict) or not isinstance(item.get("plan"), dict):
+                raise RipWeaverCatalogueError(
+                    "RipWeaver Catalogue returned an invalid family plan entry"
+                )
+            plan_body = item["plan"]
+            plan_duration = _required_int(
+                plan_body.get("duration_ms"), "plan duration", minimum=1
+            )
+            results.append(
+                ServerFamilyPlan(
+                    plan_id=_required_string(item.get("plan_id"), "plan ID"),
+                    disc_fingerprint=returned_fp.lower(),
+                    content_hash=(
+                        str(item["content_hash"]).upper()
+                        if isinstance(item.get("content_hash"), str)
+                        and item["content_hash"].strip()
+                        else None
+                    ),
+                    title_index=_optional_int(item.get("title_index")),
+                    state=_required_string(
+                        item.get("state") or "provisional", "plan state", maximum=32
+                    ),
+                    independent_support=_required_int(
+                        item.get("independent_support", 1),
+                        "plan support",
+                        minimum=0,
+                    ),
+                    duration_ms=plan_duration,
+                    payload=plan_body,
+                )
+            )
+        return tuple(results)
+
+    def lookup_family_plans(
+        self,
+        disc_fingerprint: str,
+        *,
+        token: str,
+        content_hash: str | None = None,
+        title_index: int | None = None,
+        duration_ms: int | None = None,
+    ) -> tuple[ServerFamilyPlan, ...]:
+        norm_fp = disc_fingerprint.strip().lower()
+        if re.fullmatch(r"[0-9a-f]{16}", norm_fp) is None:
+            raise RipWeaverCatalogueError(
+                "RipWeaver Catalogue disc fingerprint is invalid"
+            )
+        params: dict[str, str | int] = {}
+        if content_hash and CONTENT_HASH_PATTERN.fullmatch(content_hash.upper()):
+            params["content_hash"] = content_hash.upper()
+        if isinstance(title_index, int) and title_index >= 0:
+            params["title_index"] = title_index
+        if isinstance(duration_ms, int) and duration_ms > 0:
+            params["duration_ms"] = duration_ms
+        response = self._send(
+            "GET",
+            f"/v1/family-plans/by-fingerprint/{norm_fp}",
+            params=params or None,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "User-Agent": "RipWeaver/family-plan-lookup",
+            },
+        )
+        if response.status_code == 404:
+            return ()
+        if response.status_code == 401:
+            raise RipWeaverCatalogueAuthenticationError(
+                "RipWeaver Catalogue installation authentication failed"
+            )
+        if response.status_code != 200:
+            raise RipWeaverCatalogueError(
+                f"RipWeaver Catalogue family plan lookup failed (HTTP {response.status_code})"
+            )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise RipWeaverCatalogueError(
+                "RipWeaver Catalogue family plan lookup returned invalid JSON"
+            ) from exc
+        return self._parse_server_family_plans(payload, norm_fp)
 
     def create_support_checkout(
         self,

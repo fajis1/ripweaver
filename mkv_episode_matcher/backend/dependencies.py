@@ -15,6 +15,7 @@ from mkv_episode_matcher.disc.drive_mapping import (
     discover_windows_optical_devices,
 )
 from mkv_episode_matcher.disc.drive_watcher import DriveWatcher
+from mkv_episode_matcher.disc.family_plan_catalogue import FamilyPlanStore
 from mkv_episode_matcher.disc.image_acquisition import execute_disc_image
 from mkv_episode_matcher.disc.image_acquisition_bindings import (
     PrivateAcquisitionBindingStore,
@@ -49,6 +50,7 @@ _private_binding_store: PrivateBindingStore | None = None
 _rip_execution_registry = RipExecutionRegistry()
 _pipeline_queue_store: PipelineQueueStore | None = None
 _catalogue_contribution_store: CatalogueContributionStore | None = None
+_family_plan_store: FamilyPlanStore | None = None
 _drive_watcher: DriveWatcher | None = None
 _handbrake_profile_store: HandBrakeProfileStore | None = None
 _drive_refresh_coordinator: DriveRefreshCoordinator | None = None
@@ -211,6 +213,20 @@ def get_catalogue_contribution_store() -> CatalogueContributionStore:
             )
             _catalogue_contribution_store = CatalogueContributionStore(database_path)
     return _catalogue_contribution_store
+
+
+def get_family_plan_store() -> FamilyPlanStore:
+    """Return the private durable Family Review plan ledger and outbox."""
+
+    global _family_plan_store
+    with _orchestration_lock:
+        if _family_plan_store is None:
+            config = get_config_manager().load()
+            database_path = (
+                config.cache_dir.parent / "orchestration" / "family-plans.sqlite3"
+            )
+            _family_plan_store = FamilyPlanStore(database_path)
+    return _family_plan_store
 
 
 def get_pipeline_contract_root() -> Path:

@@ -17,6 +17,7 @@ const Sidebar: React.FC<SidebarProps> = ({ currentView, onNavigate, systemStatus
         { id: 'pipeline-errors', label: 'Needs Attention', icon: '!' },
         { id: 'recent-activity', label: 'Recently Finished', icon: '✓' },
         { id: 'rip-pipeline', label: 'Disc Dashboard', icon: '💿' },
+        { id: 'family-editor', label: 'Family Review', icon: '🎞️' },
         { id: 'pipeline-queue', label: 'Queue', icon: '⏳' },
         { id: 'media-triage', label: 'Media Triage', icon: '🩺' },
         { id: 'dashboard', label: 'Library Scan', icon: '📺' },
