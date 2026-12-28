@@ -70,7 +70,8 @@ If `server_online` is `false`, ask the user to launch RipWeaver first:
 
 ### Step 2: Install & Detect Required External Tools
 In **Settings → External Tools and Defaults**, click **Detect installed tools**,
-or verify paths manually:
+or use the guarded **Install with winget** buttons on Windows (or run
+`mkv-match doctor` in a terminal to print exact OS-specific commands):
 - **MakeMKV (`makemkvcon.exe` / `makemkvcon64.exe`):** Required for optical
   disc scanning and ripping.
 - **FFmpeg & FFprobe (`ffmpeg`, `ffprobe`):** Required for audio extraction,

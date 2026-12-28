@@ -62,6 +62,11 @@ def _find_executable(
                 if path.is_symlink() and "winget" in str(path).casefold():
                     return str(path.absolute())
                 return str(path.resolve())
+    from mkv_episode_matcher.backend.tool_installer import find_winget_link
+
+    winget_hit = find_winget_link(names)
+    if winget_hit:
+        return winget_hit
     for candidate in candidates:
         if candidate.is_file():
             return str(candidate.resolve())
@@ -175,6 +180,49 @@ def discover_tools(*, config=None):
             ),
         }
     }
+
+
+class ToolInstallRequest(BaseModel):
+    tool_id: str
+    confirm_install: bool = False
+
+
+@router.get("/tools/catalog", dependencies=[Depends(require_local_control)])
+def get_tools_catalog():
+    """List allowlisted external tools with detection status and install commands."""
+    from mkv_episode_matcher.backend.tool_installer import get_tool_install_manager
+    from mkv_episode_matcher.core.config_manager import get_config_manager
+
+    discovered = discover_tools(config=get_config_manager().load())["tools"]
+    return get_tool_install_manager().get_catalog(discovered)
+
+
+@router.post("/tools/install", dependencies=[Depends(require_local_control)])
+def start_tool_install(request: ToolInstallRequest):
+    """Install one allowlisted external tool or Family runtime after confirmation."""
+    from mkv_episode_matcher.backend.tool_installer import (
+        ToolInstallBusyError,
+        ToolInstallError,
+        get_tool_install_manager,
+    )
+
+    try:
+        return get_tool_install_manager().start_install(
+            request.tool_id,
+            confirm_install=request.confirm_install,
+        )
+    except ToolInstallBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except ToolInstallError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
+@router.get("/tools/install/status", dependencies=[Depends(require_local_control)])
+def get_tool_install_status():
+    """Return status of the latest external tool installation request."""
+    from mkv_episode_matcher.backend.tool_installer import get_tool_install_manager
+
+    return get_tool_install_manager().get_status()
 
 
 @router.get("/folders")

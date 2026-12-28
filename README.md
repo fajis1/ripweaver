@@ -19,9 +19,32 @@ For the complete pipeline, install:
 - [HandBrakeCLI](https://handbrake.fr/downloads2.php); and
 - [FFmpeg](https://ffmpeg.org/download.html), including FFprobe.
 
-Episode matching through OpenSubtitles requires an OpenSubtitles.com API key
-unless the local-only subtitle provider is selected. TMDb improves canonical
-metadata. Gemini and Tesseract OCR are optional.
+Episode matching (`faster-whisper`) is **already bundled** inside RipWeaver —
+its model downloads automatically on the first match. OpenSubtitles requires an
+OpenSubtitles.com API key unless the local-only subtitle provider is selected.
+TMDb improves canonical metadata. Gemini and Tesseract OCR are optional.
+
+> **One-click install (Windows):** Inside **Settings → External Tools and
+> Defaults**, click **Install with winget** next to any missing tool (you are
+> prompted to confirm publisher licenses before each install). Or run the
+> copy-paste commands below:
+
+```powershell
+# Windows (PowerShell + winget) — Core tools
+winget install --exact --id Gyan.FFmpeg --source winget
+winget install --exact --id HandBrake.HandBrake.CLI --source winget
+winget install --exact --id GuinpinSoft.MakeMKV --source winget
+
+# Optional (bonus OCR + local Family Planning AI tools)
+winget install --exact --id UB-Mannheim.TesseractOCR --source winget
+winget install --exact --id astral-sh.uv --source winget
+winget install --exact --id Ollama.Ollama --source winget
+```
+
+Run `mkv-match doctor` (or `RipWeaver.exe doctor`) anytime to see what is
+installed vs missing and print the exact commands for your OS. See
+[docs/installation.md](docs/installation.md) for Linux (`apt`) and macOS
+(`brew`) commands as well as optional Family Planning runtime installs.
 
 ### 2. Install & Launch
 The easiest Windows installation is the portable release:

@@ -250,6 +250,62 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
     const [familySetupNotice, setFamilySetupNotice] = useState('');
     const [checkingFamilySetup, setCheckingFamilySetup] = useState(false);
     const [checkingExternalAI, setCheckingExternalAI] = useState(false);
+    const [toolsCatalog, setToolsCatalog] = useState<{
+        platform: string;
+        winget_available: boolean;
+        tools: Array<{
+            tool_id: string;
+            label: string;
+            required: boolean;
+            description: string;
+            installed: boolean;
+            path: string | null;
+            winget_id: string | null;
+            winget_command: string | null;
+            apt_command: string | null;
+            brew_command: string | null;
+            official_url: string | null;
+        }>;
+        family_runtimes?: {
+            timing_installed: boolean;
+            separator_installed: boolean;
+            uv_installed: boolean;
+            ollama_installed: boolean;
+        };
+    } | null>(null);
+    const [installStatus, setInstallStatus] = useState<{
+        status: 'idle' | 'running' | 'completed' | 'failed';
+        tool_id: string | null;
+        label: string | null;
+        message: string | null;
+        installed_path?: string | null;
+    } | null>(null);
+    const fetchToolsCatalog = async () => {
+        try {
+            const res = await fetch('/system/tools/catalog');
+            if (!res.ok) return;
+            const data = await res.json();
+            setToolsCatalog(data);
+            if (data.install_status) setInstallStatus(data.install_status);
+        } catch {
+            // Keep settings usable if catalog probe fails transiently.
+        }
+    };
+    const triggerToolInstall = async (toolId: string, label: string, detailText: string) => {
+        if (!window.confirm(`Install ${label}?\n\n${detailText}`)) return;
+        try {
+            const res = await fetch('/system/tools/install', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ tool_id: toolId, confirm_install: true }),
+            });
+            const payload = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(payload.detail || 'Could not start install.');
+            setInstallStatus(payload);
+        } catch (err) {
+            setMessage({ text: err instanceof Error ? err.message : 'Could not start install.', type: 'error' });
+        }
+    };
     const [externalAIStatus, setExternalAIStatus] = useState<{
         asr?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
         ollama?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
@@ -344,10 +400,41 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
     useEffect(() => {
         fetchConfig();
         void fetchCatalogueStatus();
+        void fetchToolsCatalog();
         fetch('/rip/handbrake/profiles').then((response) => response.ok ? response.json() : null).then((payload) => {
             if (payload?.profiles) setProfiles(payload.profiles);
         }).catch(() => undefined);
     }, []);
+
+    useEffect(() => {
+        if (installStatus?.status !== 'running') return;
+        const timer = window.setInterval(async () => {
+            try {
+                const res = await fetch('/system/tools/install/status');
+                if (!res.ok) return;
+                const next = await res.json();
+                setInstallStatus(next);
+                if (next.status !== 'running') {
+                    window.clearInterval(timer);
+                    await fetchToolsCatalog();
+                    if (next.status === 'completed') {
+                        await discoverTools();
+                        if (next.tool_id === 'family_timing' && next.installed_path) {
+                            setConfig((cur) => cur ? { ...cur, family_timing_python: next.installed_path } : cur);
+                            await openFamilySetup();
+                        } else if (next.tool_id?.startsWith('family_sep_') && next.installed_path) {
+                            setConfig((cur) => cur ? { ...cur, family_audio_sep_python: next.installed_path } : cur);
+                            await openFamilySetup();
+                        }
+                    }
+                }
+            } catch {
+                // Retry on next tick.
+            }
+        }, 2000);
+        return () => window.clearInterval(timer);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [installStatus?.status]);
 
     const dirty = config !== null && savedConfig.current !== '' && JSON.stringify(config) !== savedConfig.current;
 
@@ -850,6 +937,71 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                     <h3 className="text-xl font-semibold text-white border-b border-[var(--border-color)] pb-2">External Tools and Defaults</h3>
                     <p className="text-sm text-[var(--text-muted)]">Use Detect installed tools to find executables on Windows PATH and standard install locations. The tool is not launched during detection.</p>
                     <button type="button" className="btn btn-secondary" onClick={discoverTools}>Detect installed tools</button>
+                    {toolsCatalog && (
+                        <div className="space-y-3 rounded-xl border border-[var(--border-color)] bg-black/15 p-3 text-xs">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div>
+                                    <div className="font-semibold text-white text-sm">Quick Install External Tools</div>
+                                    <div className="text-[var(--text-muted)]">
+                                        {toolsCatalog.winget_available
+                                            ? 'Click Install with winget for any missing tool (prompts before accepting publisher licenses), or copy the command.'
+                                            : 'Use the official download links or copy the install command for your OS.'}
+                                    </div>
+                                </div>
+                                <button type="button" className="btn btn-secondary text-xs py-1 px-2" onClick={() => void fetchToolsCatalog()}>Refresh status</button>
+                            </div>
+                            {installStatus && installStatus.status !== 'idle' && (
+                                <div className={`rounded-lg border p-2 ${
+                                    installStatus.status === 'running'
+                                        ? 'border-sky-400/40 bg-sky-500/10 text-sky-100'
+                                        : installStatus.status === 'completed'
+                                            ? 'border-emerald-400/40 bg-emerald-500/10 text-emerald-100'
+                                            : 'border-red-400/40 bg-red-500/10 text-red-100'
+                                }`}>
+                                    <strong>{installStatus.label}:</strong> {installStatus.message}
+                                </div>
+                            )}
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                {toolsCatalog.tools.map((tool) => (
+                                    <div key={tool.tool_id} className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-tertiary)]/30 p-2.5 space-y-1.5">
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <span className="font-semibold text-white">
+                                                {tool.label}{' '}
+                                                <span className={`ml-1 rounded px-1.5 py-0.5 text-[10px] uppercase ${tool.installed ? 'bg-emerald-500/20 text-emerald-200' : tool.required ? 'bg-red-500/20 text-red-200' : 'bg-zinc-600/30 text-zinc-300'}`}>
+                                                    {tool.installed ? 'Installed' : tool.required ? 'Missing' : 'Optional'}
+                                                </span>
+                                            </span>
+                                            <div className="flex items-center gap-1.5">
+                                                {!tool.installed && toolsCatalog.winget_available && tool.winget_id && (
+                                                    <button
+                                                        type="button"
+                                                        className="btn btn-primary text-[11px] py-0.5 px-2"
+                                                        disabled={installStatus?.status === 'running'}
+                                                        onClick={() => void triggerToolInstall(
+                                                            tool.tool_id,
+                                                            tool.label,
+                                                            `Runs winget for exact package ID "${tool.winget_id}" and accepts its package/source agreements.`,
+                                                        )}
+                                                    >
+                                                        Install with winget
+                                                    </button>
+                                                )}
+                                                {tool.official_url && (
+                                                    <a href={tool.official_url} target="_blank" rel="noreferrer" className="underline text-cyan-200">
+                                                        Site
+                                                    </a>
+                                                )}
+                                            </div>
+                                        </div>
+                                        <div className="text-[var(--text-muted)]">{tool.description}</div>
+                                        {!tool.installed && tool.winget_command && (
+                                            <code className="block select-all break-all rounded bg-black/30 p-1.5 text-[10px]">{tool.winget_command}</code>
+                                        )}
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    )}
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                         {[
                             ['makemkv_path', 'makemkvcon executable'],
@@ -932,11 +1084,24 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                             setFamilySetupNotice('Timing runtime selected. Check setup, then save Settings.');
                                         }}>Use {tool.label}</button>
                                     ))}
-                                    {familySetup && <p className="text-xs leading-relaxed">
-                                        For a new installation, <a className="underline" href="https://docs.astral.sh/uv/getting-started/installation/" target="_blank" rel="noreferrer">install uv</a> and run:
-                                        <code className="mt-1 block select-all break-all rounded bg-black/30 p-2">{familySetup.timing_install_command}</code>
-                                        Reopen this setup panel to find the installed runtime.
-                                    </p>}
+                                    {familySetup && <div className="space-y-2 text-xs leading-relaxed">
+                                        <p>
+                                            For a new installation, <a className="underline" href="https://docs.astral.sh/uv/getting-started/installation/" target="_blank" rel="noreferrer">install uv</a> and click below or run:
+                                            <code className="mt-1 block select-all break-all rounded bg-black/30 p-2">{familySetup.timing_install_command}</code>
+                                        </p>
+                                        <button
+                                            type="button"
+                                            className="btn btn-primary text-xs py-1 px-2.5"
+                                            disabled={installStatus?.status === 'running'}
+                                            onClick={() => void triggerToolInstall(
+                                                'family_timing',
+                                                'CrisperWhisper + Nyra Timing Runtime',
+                                                'Creates an isolated Python environment and downloads the CrisperWhisper 2 Small and Nyra model weights (noncommercial research terms).',
+                                            )}
+                                        >
+                                            Install Timing Runtime Now
+                                        </button>
+                                    </div>}
                                     <label className="block">
                                         Timing Python executable
                                         <input type="text" value={config.family_timing_python || ''} onChange={(event) => handleChange('family_timing_python', event.target.value)} className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2" />
@@ -952,7 +1117,21 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                     <p className="text-xs">
                                         <a className="underline" href="https://ollama.com/download" target="_blank" rel="noreferrer">Install and start Ollama</a>, then download the Qwen vision model.
                                     </p>
-                                    {familySetup && <code className="block select-all break-all rounded bg-black/30 p-2 text-xs">{familySetup.vision_install_command}</code>}
+                                    {familySetup && <div className="flex flex-wrap items-center gap-2">
+                                        <code className="select-all break-all rounded bg-black/30 p-2 text-xs">{familySetup.vision_install_command}</code>
+                                        <button
+                                            type="button"
+                                            className="btn btn-primary text-xs py-1 px-2.5"
+                                            disabled={installStatus?.status === 'running'}
+                                            onClick={() => void triggerToolInstall(
+                                                'ollama_vision_4b',
+                                                'Qwen3-VL 4B Vision Model',
+                                                'Runs `ollama pull qwen3-vl:4b-instruct` against your installed local Ollama server.',
+                                            )}
+                                        >
+                                            Pull Model Now
+                                        </button>
+                                    </div>}
                                     <label className="block max-w-md">
                                         <span className="text-xs text-[var(--text-muted)]">Local Ollama Vision Model</span>
                                         <input
@@ -1049,6 +1228,44 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                         />
                                         {toolErrors.family_audio_sep_python && <span className="block text-xs text-red-400">{toolErrors.family_audio_sep_python}</span>}
                                     </label>
+                                    <div className="flex flex-wrap gap-2">
+                                        <button
+                                            type="button"
+                                            className="btn btn-primary text-xs py-1 px-2.5"
+                                            disabled={installStatus?.status === 'running'}
+                                            onClick={() => void triggerToolInstall(
+                                                'family_sep_cpu',
+                                                'Vocal-Stem Separator (ONNX CPU)',
+                                                'Installs audio-separator[cpu], onnxruntime, and UVR-MDX-NET-Voc_FT.onnx in an isolated venv.',
+                                            )}
+                                        >
+                                            Install CPU
+                                        </button>
+                                        <button
+                                            type="button"
+                                            className="btn btn-secondary text-xs py-1 px-2.5"
+                                            disabled={installStatus?.status === 'running'}
+                                            onClick={() => void triggerToolInstall(
+                                                'family_sep_directml',
+                                                'Vocal-Stem Separator (AMD/Intel DirectML)',
+                                                'Installs audio-separator + onnxruntime-directml for Windows AMD/Intel GPUs in an isolated venv.',
+                                            )}
+                                        >
+                                            Install AMD/Intel (DirectML)
+                                        </button>
+                                        <button
+                                            type="button"
+                                            className="btn btn-secondary text-xs py-1 px-2.5"
+                                            disabled={installStatus?.status === 'running'}
+                                            onClick={() => void triggerToolInstall(
+                                                'family_sep_cuda',
+                                                'Vocal-Stem Separator (NVIDIA CUDA fp32)',
+                                                'Installs audio-separator[gpu] + onnxruntime-gpu (strict fp32) in an isolated venv.',
+                                            )}
+                                        >
+                                            Install NVIDIA (CUDA)
+                                        </button>
+                                    </div>
                                     {familySetup?.separator_install_commands && (
                                         <details className="text-xs">
                                             <summary className="cursor-pointer text-[var(--text-muted)]">Install commands (CPU / AMD DirectML / NVIDIA CUDA)</summary>
