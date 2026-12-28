@@ -219,6 +219,9 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
     const [connectingCatalogue, setConnectingCatalogue] = useState(false);
     const [pendingCredentialTarget, setPendingCredentialTarget] = useState<string | null>(null);
     const [showFamilySetup, setShowFamilySetup] = useState(false);
+    const [geminiModels, setGeminiModels] = useState(GEMINI_MODEL_OPTIONS);
+    const [refreshingModels, setRefreshingModels] = useState(false);
+    const [modelRefreshMessage, setModelRefreshMessage] = useState('');
     const [familySetup, setFamilySetup] = useState<{
         detected: Array<{ label: string; python: string; snapshot: string | null }>;
         timing_install_command: string;
@@ -291,6 +294,22 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
             setFamilySetupNotice('Could not check Family setup.');
         } finally {
             setCheckingFamilySetup(false);
+        }
+    };
+
+    const refreshGeminiModels = async () => {
+        setRefreshingModels(true);
+        setModelRefreshMessage('');
+        try {
+            const response = await fetch('/system/gemini/models/refresh', { method: 'POST' });
+            const payload = await response.json();
+            if (!response.ok) throw new Error(payload.detail || 'Gemini models could not be updated.');
+            setGeminiModels(payload.models);
+            setModelRefreshMessage('Model list updated. Choose a model and save Settings to use it.');
+        } catch (error) {
+            setModelRefreshMessage(error instanceof Error ? error.message : 'Gemini models could not be updated.');
+        } finally {
+            setRefreshingModels(false);
         }
     };
     const savedConfig = useRef('');
@@ -710,15 +729,19 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                         <div>
                             <h4 className="font-semibold text-indigo-100">Gemini model selection and fallback</h4>
                             <p className="mt-1 text-xs text-indigo-100/70">Choose the primary model and up to two models RipWeaver may try in order when capacity is exhausted.</p>
+                            <button type="button" className="btn btn-secondary mt-3 text-sm" onClick={() => void refreshGeminiModels()} disabled={refreshingModels}>
+                                {refreshingModels ? 'Updating AI models…' : 'Update AI models'}
+                            </button>
+                            {modelRefreshMessage && <p className="mt-2 text-xs text-indigo-100" role="status">{modelRefreshMessage}</p>}
                         </div>
                         <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
                             <label className="space-y-2 rounded-lg border border-indigo-300/15 bg-black/10 p-3">
                                 <span className="flex items-center gap-2 text-sm font-medium text-indigo-100"><span className="rounded-full bg-indigo-400/20 px-2 py-0.5 text-xs">1</span>Primary model</span>
                                 <select value={config.gemini_model} onChange={(event) => handleChange('gemini_model', event.target.value)} className="w-full rounded-lg border border-indigo-300/25 bg-slate-950 px-3 py-2 text-white focus:outline-none focus:ring-2 focus:ring-indigo-400">
-                                    {!GEMINI_MODEL_OPTIONS.some((option) => option.value === config.gemini_model) && (
+                                    {!geminiModels.some((option) => option.value === config.gemini_model) && (
                                         <option className="bg-slate-950 text-white" value={config.gemini_model}>{config.gemini_model} (saved custom model)</option>
                                     )}
-                                    {GEMINI_MODEL_OPTIONS.map((option) => <option className="bg-slate-950 text-white" key={option.value} value={option.value}>{option.label}</option>)}
+                                    {geminiModels.map((option) => <option className="bg-slate-950 text-white" key={option.value} value={option.value}>{option.label}</option>)}
                                 </select>
                             </label>
                             {[0, 1].map((index) => (
@@ -726,10 +749,10 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                     <span className="flex items-center gap-2 text-sm font-medium text-indigo-100"><span className="rounded-full bg-indigo-400/20 px-2 py-0.5 text-xs">{index + 2}</span>{index === 0 ? 'First fallback model' : 'Second fallback model'}</span>
                                     <select value={config.gemini_fallback_models?.[index] || ''} onChange={(event) => handleGeminiFallbackChange(index, event.target.value)} className="w-full rounded-lg border border-indigo-300/25 bg-slate-950 px-3 py-2 text-white focus:outline-none focus:ring-2 focus:ring-indigo-400">
                                         <option className="bg-slate-950 text-white" value="">None</option>
-                                        {config.gemini_fallback_models?.[index] && !GEMINI_MODEL_OPTIONS.some((option) => option.value === config.gemini_fallback_models[index]) && (
+                                        {config.gemini_fallback_models?.[index] && !geminiModels.some((option) => option.value === config.gemini_fallback_models[index]) && (
                                             <option className="bg-slate-950 text-white" value={config.gemini_fallback_models[index]}>{config.gemini_fallback_models[index]} (saved custom model)</option>
                                         )}
-                                        {GEMINI_MODEL_OPTIONS.map((option) => <option className="bg-slate-950 text-white" key={option.value} value={option.value}>{option.label}</option>)}
+                                        {geminiModels.map((option) => <option className="bg-slate-950 text-white" key={option.value} value={option.value}>{option.label}</option>)}
                                     </select>
                                 </label>
                             ))}

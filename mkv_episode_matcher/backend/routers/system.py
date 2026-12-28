@@ -312,6 +312,24 @@ def get_config():
     return _public_config(manager.load())
 
 
+@router.post("/gemini/models/refresh", dependencies=[Depends(require_local_control)])
+def refresh_gemini_models():
+    from mkv_episode_matcher.core.environment import load_environment_settings
+    from mkv_episode_matcher.media.gemini_catalog import (
+        GeminiCatalogError,
+        list_gemini_models,
+    )
+
+    settings = load_environment_settings()
+    api_key = settings.gemini_primary_api_key or settings.gemini_paid_api_key
+    try:
+        return {"models": list_gemini_models(api_key)}
+    except GeminiCatalogError as exc:
+        raise HTTPException(
+            status_code=502 if api_key else 409, detail=str(exc)
+        ) from None
+
+
 @router.get("/family/setup", dependencies=[Depends(require_local_control)])
 def get_family_setup():
     from mkv_episode_matcher.media.family_setup import detected_timing_tools
