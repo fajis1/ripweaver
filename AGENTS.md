@@ -1,5 +1,27 @@
 # Codex Repository Guide
 
+> [!CAUTION]
+> **STOP — LEGACY / REFERENCE CHECKOUT ONLY (`v1.3.6`, stale `main`)**
+>
+> **Do NOT implement new RipWeaver features, fixes, or test-instance updates
+> in this `mkv-episode-matcher` checkout.**
+>
+> The active live RipWeaver test worktree launched by the Desktop `RipWeaver`
+> and `RipWeaver Test` shortcuts is:
+>
+> - Path: `the sibling ripweaver-test worktree (../ripweaver-test)`
+> - Branch: `codex/windows-drive-provisional-fallback` (`v1.4.x`, includes
+>   `Media Triage`, disc routing, movie extras identity, Family Review, External
+>   GPU / AI Server, and opt-in Family Plan sharing)
+> - Checkpoint channel: `-Channel test` (`origin/wip/test`)
+>
+> **Mandatory pre-edit gate:** Before editing or running tests in ANY RipWeaver
+> repository, run and confirm:
+> `git rev-parse --show-toplevel; git branch --show-current; git describe --tags --abbrev=0`
+> If the top-level directory is `mkv-episode-matcher` and the user did not
+> explicitly ask to touch the legacy `main` checkout, **STOP immediately** and
+> work in `the sibling ripweaver-test worktree (../ripweaver-test)` instead.
+
 This file applies to the entire repository. Read it before inspecting, testing,
 or changing the project.
 
