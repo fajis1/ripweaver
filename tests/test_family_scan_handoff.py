@@ -495,3 +495,102 @@ def test_fallback_timing_runtime_autodetects_and_queue_hides_discarded(
         family_router.FamilyReviewStore(root=orch_dir)
     )
     assert [row["media_id"] for row in res["items"]] == ["keep-me"]
+
+
+def test_hash_cache_and_cpu_gated_prehash(tmp_path, monkeypatch):
+    import hashlib
+    import threading
+
+    from mkv_episode_matcher.backend import family_scan as fs
+
+    cache_path = tmp_path / "orchestration" / "family-hash-cache.json"
+    movie = tmp_path / "movie.mkv"
+    movie.write_bytes(b"first-content-123456")
+    expected = hashlib.sha256(b"first-content-123456").hexdigest()
+    stop = threading.Event()
+
+    # First call computes & caches digest; second call hits cache immediately.
+    assert fs._hash_file_cached(movie, cache_path, stop) == expected
+    assert fs._lookup_cached_hash(movie, cache_path) == expected
+
+    # Modifying size invalidates cache and recomputes digest.
+    movie.write_bytes(b"updated-longer-content-987654321")
+    updated_expected = hashlib.sha256(b"updated-longer-content-987654321").hexdigest()
+    assert fs._lookup_cached_hash(movie, cache_path) is None
+    assert fs._hash_file_cached(movie, cache_path, stop) == updated_expected
+
+    # Pre-hasher skips when CPU >= threshold or active hash is running, and caches when idle.
+    preview, _, staging = _preview(tmp_path)
+    jobs = OrchestrationStore(tmp_path / "jobs.sqlite3")
+    job = jobs.create_job(preview, idempotency_key="prehash-job")
+    fp = re.search(r"/([0-9a-f]{16})/", job.preview["jobs"][0]["staging_destination"])[
+        1
+    ]
+    jobs.authorize(
+        job.job_id,
+        expected_plan_sha256=job.plan_sha256,
+        idempotency_key="prehash-auth",
+    )
+    jobs.queue(job.job_id, idempotency_key="prehash-queue")
+    jobs.claim_for_dispatch(job.job_id, idempotency_key="prehash-run")
+    jobs.register_family_scan_inputs(job.job_id, ((fp, "prehash-item"),))
+    jobs.complete(job.job_id, idempotency_key="prehash-done", completed_count=1)
+
+    staged_mkv = staging / "prehash-item.mkv"
+    staged_mkv.write_bytes(b"prehash-synthetic-mkv")
+    rip_json = tmp_path / "prehash.rip.json"
+    rip_json.write_text(
+        json.dumps({
+            "mode": "verified-rip-contract",
+            "media_id": "prehash-item",
+            "source_path": str(staged_mkv),
+            "source_size_bytes": staged_mkv.stat().st_size,
+            "disc_fingerprint": fp,
+        }),
+        encoding="utf-8",
+    )
+    id_json = tmp_path / "prehash.id.json"
+    id_json.write_text(
+        json.dumps({
+            "mode": "identified-episode-contract",
+            "source_path": str(staged_mkv),
+            "family_main_feature": True,
+        }),
+        encoding="utf-8",
+    )
+    item = SimpleNamespace(
+        media_id="prehash-item",
+        stage="transcode",
+        state="queued",
+        artifact=build_artifact("identify", id_json),
+    )
+    pipeline = SimpleNamespace(
+        get=lambda _: item,
+        rip_artifact=lambda _: build_artifact("rip", rip_json),
+        is_paused=lambda: False,
+    )
+    worker = FamilyScanWorker(jobs, pipeline)
+    cfg = SimpleNamespace(
+        automatic_processing_enabled=True,
+        automatic_family_scan=True,
+        rip_output_root=staging,
+        deletion_staging_root=None,
+        cache_dir=tmp_path / "cache",
+    )
+    worker_cache = cfg.cache_dir.parent / "orchestration" / "family-hash-cache.json"
+
+    monkeypatch.setattr(fs, "_cpu_busy_pct", lambda: 90.0)
+    assert worker.prehash_one(cfg) is False
+    assert fs._lookup_cached_hash(staged_mkv, worker_cache) is None
+
+    monkeypatch.setattr(fs, "_cpu_busy_pct", lambda: 20.0)
+    worker._active_hashing.set()
+    assert worker.prehash_one(cfg) is False
+    worker._active_hashing.clear()
+
+    assert worker.prehash_one(cfg) is True
+    assert (
+        fs._lookup_cached_hash(staged_mkv, worker_cache)
+        == hashlib.sha256(b"prehash-synthetic-mkv").hexdigest()
+    )
+    assert worker.prehash_one(cfg) is False  # Already cached.
