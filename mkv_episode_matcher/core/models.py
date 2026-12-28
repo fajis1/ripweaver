@@ -166,8 +166,18 @@ class Config(BaseModel):
     external_ollama_url: str | None = None
     external_llm_url: str | None = None
     external_llm_model: str | None = None
+    external_audio_sep_url: str | None = None
+    external_audio_sep_model: str = "bs-roformer-v1"
+    family_audio_mute_mode: Literal["full", "stem"] = "stem"
+    family_surround_mute_mode: Literal["center_only", "full_mix"] = "center_only"
+    family_audio_fade_ms: int = Field(default=20, ge=10, le=50)
 
-    @field_validator("external_asr_url", "external_ollama_url", "external_llm_url")
+    @field_validator(
+        "external_asr_url",
+        "external_ollama_url",
+        "external_llm_url",
+        "external_audio_sep_url",
+    )
     @classmethod
     def validate_external_urls(cls, value: str | None) -> str | None:
         if value is None or not str(value).strip():
@@ -183,7 +193,10 @@ class Config(BaseModel):
             raise ValueError(str(exc)) from exc
 
     @field_validator(
-        "external_asr_matching_model", "external_asr_family_model", "external_llm_model"
+        "external_asr_matching_model",
+        "external_asr_family_model",
+        "external_llm_model",
+        "external_audio_sep_model",
     )
     @classmethod
     def validate_external_models(cls, value: str | None) -> str | None:
@@ -275,7 +288,11 @@ class Config(BaseModel):
     @field_validator("auto_delete_short_rip_seconds", mode="before")
     @classmethod
     def validate_auto_delete_short_rip_seconds(cls, value: int) -> int:
-        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 600:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not 0 <= value <= 600
+        ):
             raise ValueError("Auto-delete short-rip cutoff must be 0 to 600 seconds")
         return value
 

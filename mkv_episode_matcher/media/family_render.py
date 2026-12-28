@@ -16,6 +16,11 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Literal
 
+from mkv_episode_matcher.media.family_audio_stem import (
+    PreparedStemSlices,
+    StemAudioOptions,
+    prepare_stem_muted_slices,
+)
 from mkv_episode_matcher.media.family_filter import (
     Edit,
     FamilyFilterError,
@@ -273,20 +278,86 @@ def _mute_expression(mutes: list[Edit], sample_rate: int) -> str:
     return f"if(lt(n,{start}),{before},if(lt(n,{end}),1,{after}))"
 
 
+def _build_stem_splice_graph(
+    stem_slices: PreparedStemSlices,
+    duration_ms: int,
+    audio_index: int,
+    sample_rate: int,
+) -> str:
+    total_samples = round(duration_ms * sample_rate / 1000)
+    layout_suffix = (
+        f":channel_layouts={stem_slices.channel_layout}"
+        if stem_slices.channel_layout
+        else ""
+    )
+    fmt = f"aformat=sample_fmts=fltp:sample_rates={sample_rate}{layout_suffix}"
+    segments: list[tuple[str, int, int]] = []
+    cursor = 0
+    for win in stem_slices.windows:
+        if cursor < win.start_sample:
+            segments.append(("orig", cursor, win.start_sample))
+        segments.append(("stem", win.packed_offset, win.packed_end))
+        cursor = win.end_sample
+    if cursor < total_samples:
+        segments.append(("orig", cursor, total_samples))
+
+    orig_segs = [idx for idx, (kind, _, _) in enumerate(segments) if kind == "orig"]
+    stem_segs = [idx for idx, (kind, _, _) in enumerate(segments) if kind == "stem"]
+    graph: list[str] = []
+    if len(orig_segs) == 1:
+        graph.append(f"[0:{audio_index}]{fmt}[orig_src_0]")
+        orig_map = {orig_segs[0]: "[orig_src_0]"}
+    elif len(orig_segs) > 1:
+        labels = "".join(f"[orig_src_{i}]" for i in range(len(orig_segs)))
+        graph.append(f"[0:{audio_index}]{fmt},asplit={len(orig_segs)}{labels}")
+        orig_map = {seg_idx: f"[orig_src_{i}]" for i, seg_idx in enumerate(orig_segs)}
+    else:
+        orig_map = {}
+
+    if len(stem_segs) == 1:
+        graph.append(f"[1:a]{fmt}[stem_src_0]")
+        stem_map = {stem_segs[0]: "[stem_src_0]"}
+    else:
+        labels = "".join(f"[stem_src_{i}]" for i in range(len(stem_segs)))
+        graph.append(f"[1:a]{fmt},asplit={len(stem_segs)}{labels}")
+        stem_map = {seg_idx: f"[stem_src_{i}]" for i, seg_idx in enumerate(stem_segs)}
+
+    for seg_idx, (kind, start_s, end_s) in enumerate(segments):
+        src_label = orig_map[seg_idx] if kind == "orig" else stem_map[seg_idx]
+        dst_label = "[muted]" if len(segments) == 1 else f"[mseg_{seg_idx}]"
+        graph.append(
+            f"{src_label}atrim=start_sample={start_s}:end_sample={end_s},"
+            f"asettb=1/{sample_rate},asetpts=N{dst_label}"
+        )
+    if len(segments) > 1:
+        joins = "".join(f"[mseg_{i}]" for i in range(len(segments)))
+        graph.append(f"{joins}concat=n={len(segments)}:v=0:a=1[muted]")
+    return ";".join(graph)
+
+
 def _filter_graph(
     edits: tuple[Edit, ...],
     duration_ms: int,
     video_index: int,
     audio_index: int,
     sample_rate: int,
+    *,
+    stem_slices: PreparedStemSlices | None = None,
 ) -> str:
     graph = []
     skips = [edit for edit in edits if edit.action == "skip"]
     mutes = [edit for edit in edits if edit.action == "mute"]
     audio = f"[0:{audio_index}]"
     if mutes:
-        mute = _mute_expression(mutes, sample_rate)
-        graph.append(f"{audio}aeval=exprs='if({mute},0,val(ch))':c=same[muted]")
+        if stem_slices is not None and stem_slices.used_stem_separation:
+            graph.append(
+                _build_stem_splice_graph(
+                    stem_slices, duration_ms, audio_index, sample_rate
+                )
+            )
+        else:
+            mute = _mute_expression(mutes, sample_rate)
+            graph.append(f"{audio}aeval=exprs='if({mute},0,val(ch))':c=same[muted]")
         audio = "[muted]"
     if not skips:
         return ";".join(graph)
@@ -492,6 +563,40 @@ def _audio_language_options(audio: dict, count: int) -> list[str]:
     return options
 
 
+def _maybe_prepare_stem_slices(
+    *,
+    ffmpeg: Path,
+    source: Path,
+    audio_stream: dict,
+    edits: tuple[Edit, ...],
+    duration_ms: int,
+    work: Path,
+    stem_options: StemAudioOptions | None,
+    timeout: int,
+    progress_callback: Callable[..., None] | None,
+) -> PreparedStemSlices | None:
+    if stem_options is None or stem_options.mode != "stem":
+        return None
+    mutes = [edit for edit in edits if edit.action == "mute"]
+    if not mutes:
+        return None
+    return prepare_stem_muted_slices(
+        ffmpeg=ffmpeg,
+        source=source,
+        audio_stream=audio_stream,
+        mutes=mutes,
+        duration_ms=duration_ms,
+        work=work,
+        options=stem_options,
+        timeout=timeout,
+        progress_callback=(
+            (lambda stage, pct=None: _emit_progress(progress_callback, stage, pct))
+            if progress_callback is not None
+            else None
+        ),
+    )
+
+
 def render_family_mkv(  # noqa: C901
     source: Path,
     destination: Path,
@@ -504,6 +609,7 @@ def render_family_mkv(  # noqa: C901
     allow_incomplete: bool = False,
     timeout: int = 21_600,
     progress_callback: Callable[..., None] | None = None,
+    stem_options: StemAudioOptions | None = None,
 ) -> None:
     """Produce a new staged MKV. Preserve the original and any failed partial."""
     if not confirm_render:
@@ -545,6 +651,18 @@ def render_family_mkv(  # noqa: C901
     )
     options.extend(_audio_language_options(info.audio, 1))
     work.mkdir()
+    stem_slices = _maybe_prepare_stem_slices(
+        ffmpeg=ffmpeg,
+        source=source,
+        audio_stream=info.audio,
+        edits=edits,
+        duration_ms=revision.evidence.duration_ms,
+        work=work,
+        stem_options=stem_options,
+        timeout=timeout,
+        progress_callback=progress_callback,
+    )
+    use_stem = bool(stem_slices and stem_slices.used_stem_separation)
     cmd = [
         str(ffmpeg),
         "-v",
@@ -559,11 +677,15 @@ def render_family_mkv(  # noqa: C901
         "2",
         "-i",
         str(source),
+    ]
+    if use_stem and stem_slices is not None:
+        cmd.extend(["-i", str(stem_slices.packed_wav_path)])
+    cmd.extend([
         "-map_metadata",
         "-1",
         "-map_chapters",
         "-1",
-    ]
+    ])
     if edits:
         try:
             sample_rate = int(info.audio["sample_rate"])
@@ -579,6 +701,7 @@ def render_family_mkv(  # noqa: C901
             info.video["index"],
             info.audio["index"],
             sample_rate,
+            stem_slices=stem_slices if use_stem else None,
         )
         with graph_path.open("x", encoding="ascii") as stream:
             stream.write(graph)
@@ -638,6 +761,8 @@ def render_family_mkv(  # noqa: C901
     partial.unlink()
     if edits:
         graph_path.unlink()
+    if stem_slices is not None:
+        stem_slices.packed_wav_path.unlink(missing_ok=True)
     work.rmdir()
 
 
@@ -762,6 +887,8 @@ def _profile_graph(
     sample_rate: int,
     scale_height: int | None,
     audio_count: int,
+    *,
+    stem_slices: PreparedStemSlices | None = None,
 ) -> tuple[str, str, list[str]]:
     pieces: list[str] = []
     skips = any(edit.action == "skip" for edit in edits)
@@ -774,6 +901,7 @@ def _profile_graph(
                 info.video["index"],
                 info.audio["index"],
                 sample_rate,
+                stem_slices=stem_slices,
             )
         )
     video = "[video]" if skips else f"[0:{info.video['index']}]"
@@ -904,6 +1032,7 @@ def _single_pass_render(
     profile: HandBrakeProfile,
     timeout: int,
     progress_callback: Callable[..., None] | None = None,
+    stem_options: StemAudioOptions | None = None,
 ) -> None:
     if profile.nlmeans_preset is not None:
         raise FamilyFilterError(
@@ -918,12 +1047,30 @@ def _single_pass_render(
         sample_rate = int(info.audio["sample_rate"])
     except (KeyError, TypeError, ValueError) as exc:
         raise FamilyFilterError("The selected track has no usable sample rate") from exc
-    graph, video_label, audio_labels = _profile_graph(
-        edits, info, revision.evidence.duration_ms, sample_rate, scale_height, len(plan)
-    )
     partial = work / "output.partial.mkv"
     graph_path = work / "filters.txt"
     work.mkdir()
+    stem_slices = _maybe_prepare_stem_slices(
+        ffmpeg=ffmpeg,
+        source=source,
+        audio_stream=info.audio,
+        edits=edits,
+        duration_ms=revision.evidence.duration_ms,
+        work=work,
+        stem_options=stem_options,
+        timeout=timeout,
+        progress_callback=progress_callback,
+    )
+    use_stem = bool(stem_slices and stem_slices.used_stem_separation)
+    graph, video_label, audio_labels = _profile_graph(
+        edits,
+        info,
+        revision.evidence.duration_ms,
+        sample_rate,
+        scale_height,
+        len(plan),
+        stem_slices=stem_slices if use_stem else None,
+    )
     cmd = [
         str(ffmpeg),
         "-v",
@@ -938,11 +1085,15 @@ def _single_pass_render(
         "2",
         "-i",
         str(source),
+    ]
+    if use_stem and stem_slices is not None:
+        cmd.extend(["-i", str(stem_slices.packed_wav_path)])
+    cmd.extend([
         "-map_metadata",
         "-1",
         "-map_chapters",
         "-1",
-    ]
+    ])
     if graph:
         with graph_path.open("x", encoding="ascii") as stream:
             stream.write(graph)
@@ -998,6 +1149,8 @@ def _single_pass_render(
     partial.unlink()
     if graph:
         graph_path.unlink()
+    if stem_slices is not None:
+        stem_slices.packed_wav_path.unlink(missing_ok=True)
     work.rmdir()
 
 
@@ -1016,6 +1169,7 @@ def _two_pass_render(
     timeout: int,
     progress_callback: Callable[..., None] | None,
     handbrake_runner,
+    stem_options: StemAudioOptions | None = None,
 ) -> None:
     if handbrake_executable is None or not handbrake_executable.is_file():
         raise FamilyFilterError("HandBrakeCLI is required for 2-Pass rendering")
@@ -1044,6 +1198,7 @@ def _two_pass_render(
         allow_incomplete=allow_incomplete,
         timeout=timeout,
         progress_callback=_pass1_progress if progress_callback else None,
+        stem_options=stem_options,
     )
     stereo_only = int(info.audio.get("channels") or 2) <= 2
     hb_profile = replace(
@@ -1111,6 +1266,7 @@ def render_family_with_profile(
     timeout: int = 21_600,
     progress_callback: Callable[..., None] | None = None,
     handbrake_runner=execute_handbrake_job,
+    stem_options: StemAudioOptions | None = None,
 ) -> None:
     """Render a Family MKV with a saved RipWeaver HandBrake profile."""
     if not confirm_render:
@@ -1153,6 +1309,7 @@ def render_family_with_profile(
             profile=handbrake_profile,
             timeout=timeout,
             progress_callback=progress_callback,
+            stem_options=stem_options,
         )
         return
     _two_pass_render(
@@ -1169,4 +1326,5 @@ def render_family_with_profile(
         timeout=timeout,
         progress_callback=progress_callback,
         handbrake_runner=handbrake_runner,
+        stem_options=stem_options,
     )

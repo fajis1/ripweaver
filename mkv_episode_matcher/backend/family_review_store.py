@@ -2437,10 +2437,17 @@ class FamilyReviewStore:
         progress,
         runner,
         profile_runner,
+        stem_options=None,
     ) -> None:
         if staging_dir is not None:
             staging_dir.mkdir(parents=True, exist_ok=False)
         if use_profile:
+            profile_kwargs: dict[str, object] = {}
+            if stem_options is not None and (
+                profile_runner is render_family_with_profile
+                or "stem_options" in inspect.signature(profile_runner).parameters
+            ):
+                profile_kwargs["stem_options"] = stem_options
             profile_runner(
                 source,
                 target,
@@ -2453,6 +2460,7 @@ class FamilyReviewStore:
                 confirm_render=True,
                 allow_incomplete=allow_incomplete,
                 progress_callback=progress,
+                **profile_kwargs,
             )
         else:
             runner_kwargs: dict[str, object] = {}
@@ -2469,6 +2477,15 @@ class FamilyReviewStore:
                 )
             ):
                 runner_kwargs["progress_callback"] = progress
+            if stem_options is not None and (
+                runner is render_family_mkv
+                or "stem_options" in runner_params
+                or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in runner_params.values()
+                )
+            ):
+                runner_kwargs["stem_options"] = stem_options
             runner(
                 source,
                 target,
@@ -2552,6 +2569,7 @@ class FamilyReviewStore:
         jellyfin_destination: Path | None = None,
         jellyfin_root: Path | None = None,
         destination_relative: str | None = None,
+        stem_options=None,
     ) -> dict:
         use_profile, profile = self._validate_render_mode(
             confirm_render, profile, render_mode, handbrake_profile
@@ -2622,6 +2640,7 @@ class FamilyReviewStore:
                     progress=_progress,
                     runner=runner,
                     profile_runner=profile_runner,
+                    stem_options=stem_options,
                 )
             except Exception as exc:
                 final_status = "failed"

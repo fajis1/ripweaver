@@ -1017,7 +1017,7 @@ function FamilyEditorView() {
                           Open for Review
                         </button>
                       )}
-                      {item.state === 'waiting' && (
+                      {(item.state === 'waiting' || item.state === 'failed') && (
                         <button
                           type="button"
                           disabled={isBusyItem}

@@ -479,7 +479,7 @@ class OrchestrationStore:
                     """SELECT input.media_id FROM family_scan_inputs AS input JOIN jobs USING (job_id)
                        LEFT JOIN family_scan_preferences AS pref
                        ON pref.job_id = input.job_id AND pref.fingerprint = input.fingerprint
-                       WHERE input.state = 'scanning' OR (input.state = 'waiting'
+                       WHERE input.state = 'scanning' OR (input.state IN ('waiting', 'failed')
                          AND jobs.state IN ('running', 'completed', 'pause_requested', 'paused')
                          AND COALESCE(pref.enabled, ?) = 1)""",
                     (default,),
@@ -496,19 +496,19 @@ class OrchestrationStore:
             )
 
     def release_waiting_family_scans(self) -> list[str]:
-        """Skip all waiting/scanning Family jobs so held movies proceed straight to transcode."""
+        """Skip all waiting/scanning/failed Family jobs so held movies proceed straight to transcode."""
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
                 "SELECT job_id, fingerprint, media_id FROM family_scan_inputs "
-                "WHERE state IN ('waiting', 'scanning')"
+                "WHERE state IN ('waiting', 'scanning', 'failed')"
             ).fetchall()
             if not rows:
                 db.commit()
                 return []
             db.execute(
                 "UPDATE family_scan_inputs SET state = 'skipped' "
-                "WHERE state IN ('waiting', 'scanning')"
+                "WHERE state IN ('waiting', 'scanning', 'failed')"
             )
             pairs = {(row["job_id"], row["fingerprint"]) for row in rows}
             for job_id, fingerprint in pairs:
@@ -582,12 +582,12 @@ class OrchestrationStore:
             return True
 
     def skip_family_scan(self, job_id: str, media_id: str) -> bool:
-        """Skip a waiting Family scan so the movie proceeds directly to transcoding."""
+        """Skip a waiting or failed Family scan so the movie proceeds directly to transcoding."""
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 """SELECT fingerprint FROM family_scan_inputs
-                   WHERE job_id = ? AND media_id = ? AND state = 'waiting'""",
+                   WHERE job_id = ? AND media_id = ? AND state IN ('waiting', 'failed')""",
                 (job_id, media_id),
             ).fetchone()
             if row is None:

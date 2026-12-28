@@ -543,7 +543,9 @@ class FamilyScanWorker:
             error_label = (
                 str(exc) if isinstance(exc, FamilyFilterError) else type(exc).__name__
             )
-            logger.warning("Family scan failed: {}", type(exc).__name__)
+            logger.warning(
+                "Family scan failed: {} ({})", type(exc).__name__, error_label
+            )
             _set_scan_progress(
                 job_id,
                 media_id,

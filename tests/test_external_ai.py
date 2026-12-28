@@ -42,8 +42,8 @@ def test_validate_trusted_ai_url_and_model_id():
         validate_trusted_ai_url("http://127.0.0.1:11438/") == "http://127.0.0.1:11438"
     )
     assert (
-        validate_trusted_ai_url("http://192.168.90.246:11438")
-        == "http://192.168.90.246:11438"
+        validate_trusted_ai_url("http://192.168.1.50:11438")
+        == "http://192.168.1.50:11438"
     )
     assert validate_trusted_ai_url("http://gpu-box.local:11438") == (
         "http://gpu-box.local:11438"

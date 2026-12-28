@@ -177,7 +177,9 @@ def retry_family_queue_item(job_id: str, media_id: str) -> dict[str, object]:
 @router.post("/queue/{job_id}/{media_id}/skip")
 def skip_family_queue_item(job_id: str, media_id: str) -> dict[str, object]:
     if not get_orchestration_store().skip_family_scan(job_id, media_id):
-        raise HTTPException(status_code=404, detail="Family queue item is not waiting")
+        raise HTTPException(
+            status_code=404, detail="Family queue item is not waiting or failed"
+        )
     clear_family_scan_progress(job_id, media_id)
     return {"skipped": True}
 
@@ -553,6 +555,23 @@ def _record_plan_after_render(
         pass
 
 
+def _build_stem_options(cfg):
+    if getattr(cfg, "family_audio_mute_mode", "full") != "stem":
+        return None
+    from mkv_episode_matcher.media.family_audio_stem import (
+        StemAudioOptions,
+        build_default_separator,
+    )
+
+    return StemAudioOptions(
+        mode="stem",
+        surround_mode=getattr(cfg, "family_surround_mute_mode", "center_only"),
+        fade_ms=int(getattr(cfg, "family_audio_fade_ms", 20)),
+        separator=build_default_separator(cfg),
+        fallback_to_full_mute=True,
+    )
+
+
 @router.post("/sessions/{session_id}/render")
 def start_render(session_id: str, body: RenderRequest, store: StoreDep) -> dict:
     try:
@@ -593,6 +612,7 @@ def start_render(session_id: str, body: RenderRequest, store: StoreDep) -> dict:
             if not body.destination_path or not body.destination_path.strip():
                 raise FamilyFilterError("Enter a destination MKV path")
             custom_dest = Path(body.destination_path)
+        stem_options = _build_stem_options(cfg)
         result = store.start_render(
             session_id,
             revision_sha256=body.revision_sha256,
@@ -608,6 +628,7 @@ def start_render(session_id: str, body: RenderRequest, store: StoreDep) -> dict:
             jellyfin_destination=jf_target,
             jellyfin_root=jf_root,
             destination_relative=dest_rel,
+            stem_options=stem_options,
         )
         _record_plan_after_render(store, session_id, body, cfg)
         return result

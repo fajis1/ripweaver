@@ -300,9 +300,36 @@ def render(
     cut_profile: Annotated[
         str, typer.Option(help="lossless (FFV1) or compatible (lossy H.264)")
     ] = "lossless",
+    audio_mute_mode: Annotated[
+        str,
+        typer.Option(
+            "--audio-mute-mode",
+            help="full (silence all channels) or stem (vocal-stem mute)",
+        ),
+    ] = "full",
+    surround_mode: Annotated[
+        str,
+        typer.Option(
+            "--surround-mode",
+            help="center-only (isolate FC on surround) or full-mix",
+        ),
+    ] = "center-only",
+    audio_fade_ms: Annotated[int, typer.Option("--audio-fade-ms", min=10, max=50)] = 20,
+    separator_url: Annotated[
+        str | None,
+        typer.Option(
+            "--separator-url",
+            help="Optional private LAN CT 101 RoFormer separator base URL",
+        ),
+    ] = None,
     timeout: Annotated[int, typer.Option(min=1, max=86_400)] = 21_600,
 ) -> None:
     """Render one approved edit revision to a new staged Family MKV."""
+    from mkv_episode_matcher.media.family_audio_stem import (
+        RemoteStemSeparator,
+        StemAudioOptions,
+        build_default_separator,
+    )
     from mkv_episode_matcher.media.family_render import render_family_mkv
 
     try:
@@ -312,9 +339,33 @@ def render(
             )
         if cut_profile not in ("lossless", "compatible"):
             raise FamilyFilterError("Choose lossless or compatible for the cut profile")
+        if audio_mute_mode not in ("full", "stem"):
+            raise FamilyFilterError("Choose full or stem for --audio-mute-mode")
+        if surround_mode not in ("center-only", "full-mix"):
+            raise FamilyFilterError(
+                "Choose center-only or full-mix for --surround-mode"
+            )
         revision, digest = load_record(revision_file, FamilyRevision)
         if revision_sha256 != digest:
             raise FamilyFilterError("The exact Family revision digest did not match")
+        stem_options: StemAudioOptions | None = None
+        if audio_mute_mode == "stem":
+            from types import SimpleNamespace
+
+            sep = (
+                RemoteStemSeparator(separator_url)
+                if separator_url
+                else build_default_separator(SimpleNamespace())
+            )
+            stem_options = StemAudioOptions(
+                mode="stem",
+                surround_mode=(
+                    "center_only" if surround_mode == "center-only" else "full_mix"
+                ),
+                fade_ms=audio_fade_ms,
+                separator=sep,
+                fallback_to_full_mute=True,
+            )
         render_family_mkv(
             source,
             destination,
@@ -324,6 +375,7 @@ def render(
             profile=cut_profile,
             confirm_render=confirm_render,
             timeout=timeout,
+            stem_options=stem_options,
         )
     except (FamilyFilterError, OSError) as exc:
         _abort(exc)

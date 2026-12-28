@@ -87,7 +87,7 @@ for Bonsai; its legacy F16 Ollama entry is unusable for PrismML's ternary GGUF.
 ## Guarded ASR & Forced-Alignment endpoint (CT 101, `:11438`)
 
 Verified live behind `gpu-arbiter` on private LAN port **`:11438`** (forwarding
-to loopback `127.0.0.1:11439`). Add `-L 127.0.0.1:11438:192.168.90.246:11438`
+to loopback `127.0.0.1:11439`). Add `-L 127.0.0.1:11438:<lan-host>:11438`
 alongside the existing tunnel forwards so Windows connects to
 `http://127.0.0.1:11438`.
 

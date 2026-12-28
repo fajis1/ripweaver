@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import ipaddress
 import json
 import math
@@ -11,11 +12,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
 MAX_AUDIO_BYTES = 125_829_120  # 120 MiB (~60 min 16 kHz mono PCM16 WAV)
+MAX_SEP_RESPONSE_BYTES = 256 * 1024 * 1024  # 256 MiB cap for batched float32 stem zips
 _MAX_URL_LENGTH = 256
 _MAX_MODEL_LENGTH = 200
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
@@ -447,3 +450,228 @@ def align_remote_audio(
             isinstance(raw_item, dict) and raw_item.get("aligned", True)
         )
     return _refine_with_aligned(words, aligned_rows, duration)
+
+
+def _build_multipart_files_body(
+    fields: list[tuple[str, str]],
+    files: list[tuple[str, str, bytes]],
+) -> tuple[bytes, str]:
+    boundary = f"----RipWeaver{uuid.uuid4().hex}"
+    chunks: list[bytes] = []
+    for name, value in fields:
+        chunks.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{value}\r\n"
+            ).encode()
+        )
+    for field_name, filename, content in files:
+        chunks.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'
+                "Content-Type: audio/wav\r\n\r\n"
+            ).encode()
+        )
+        chunks.append(content)
+        chunks.append(b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode())
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+def _read_binary_response(
+    request: urllib.request.Request, *, timeout: float, max_bytes: int
+) -> bytes:
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            status = getattr(response, "status", 200)
+            if status >= 400:
+                raise ExternalAIError(f"External server returned HTTP {status}")
+            payload = response.read(max_bytes + 1)
+    except urllib.error.HTTPError as exc:
+        raise ExternalAIError(f"External server returned HTTP {exc.code}") from None
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise ExternalAIError(
+            f"External server unreachable ({type(exc).__name__})"
+        ) from None
+    if len(payload) > max_bytes:
+        raise ExternalAIError("External server response exceeded size limit")
+    return payload
+
+
+def _read_zip_members(
+    raw_zip: bytes, *, max_total_bytes: int = MAX_SEP_RESPONSE_BYTES
+) -> dict[str, bytes]:
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_zip), mode="r") as archive:
+            total = 0
+            members: dict[str, bytes] = {}
+            for info in archive.infolist():
+                if info.is_dir():
+                    continue
+                name = info.filename.replace("\\", "/").split("/")[-1]
+                total += info.file_size
+                if total > max_total_bytes:
+                    raise ExternalAIError("Separator archive exceeded size limit")
+                data = archive.read(info)
+                if len(data) > max_total_bytes:
+                    raise ExternalAIError(
+                        "Separator archive member exceeded size limit"
+                    )
+                members[name] = data
+            return members
+    except zipfile.BadZipFile:
+        raise ExternalAIError(
+            "External separator returned invalid zip archive"
+        ) from None
+
+
+def probe_external_audio_sep(
+    base_url: str,
+    *,
+    project_id: str = "ripweaver",
+    timeout: float = 4.0,
+) -> dict[str, Any]:
+    """Non-waking probe of /health and /v1/models on an external audio-separation server."""
+    url = validate_trusted_ai_url(base_url)
+    if not url:
+        return {
+            "reachable": False,
+            "sleeping": None,
+            "loaded_models": [],
+            "models": [],
+            "error": "No URL configured",
+        }
+    headers = {"X-Project-Id": project_id, "Accept": "application/json"}
+    sleeping: bool | None = None
+    loaded_models: list[str] = []
+    try:
+        health = _read_json_response(
+            urllib.request.Request(f"{url}/health", headers=headers, method="GET"),
+            timeout=timeout,
+        )
+        if isinstance(health.get("sleeping"), bool):
+            sleeping = health["sleeping"]
+        if isinstance(health.get("loaded_models"), list):
+            loaded_models = [
+                item for item in health["loaded_models"] if isinstance(item, str)
+            ]
+    except ExternalAIError as exc:
+        return {
+            "reachable": False,
+            "sleeping": None,
+            "loaded_models": [],
+            "models": [],
+            "error": str(exc),
+        }
+    models: list[str] = []
+    try:
+        listing = _read_json_response(
+            urllib.request.Request(f"{url}/v1/models", headers=headers, method="GET"),
+            timeout=timeout,
+        )
+        models = _extract_model_ids(listing)
+    except ExternalAIError:
+        pass
+    return {
+        "reachable": True,
+        "sleeping": sleeping,
+        "loaded_models": loaded_models,
+        "models": models,
+        "error": None,
+    }
+
+
+def separate_remote_audio(
+    base_url: str,
+    wav_bytes: bytes,
+    *,
+    model: str = "bs-roformer-v1",
+    project_id: str = "ripweaver",
+    timeout: float = 300.0,
+) -> tuple[bytes, bytes]:
+    """Send one pcm_f32le slice WAV to /v1/audio/separate and return (vocals, instrumental)."""
+    url = validate_trusted_ai_url(base_url)
+    if not url:
+        raise ExternalAIError("No external audio separator URL is configured")
+    model_id = validate_external_model_id(model)
+    if not wav_bytes or len(wav_bytes) > MAX_AUDIO_BYTES:
+        raise ExternalAIError("Audio slice size is outside the server limit")
+    body, content_type = _build_multipart_files_body(
+        fields=[("model", str(model_id)), ("output_format", "wav_f32")],
+        files=[("file", "slice.wav", wav_bytes)],
+    )
+    request = urllib.request.Request(
+        f"{url}/v1/audio/separate",
+        data=body,
+        headers={
+            "Content-Type": content_type,
+            "Accept": "application/zip",
+            "X-Project-Id": project_id,
+        },
+        method="POST",
+    )
+    raw_zip = _read_binary_response(
+        request, timeout=timeout, max_bytes=MAX_SEP_RESPONSE_BYTES
+    )
+    members = _read_zip_members(raw_zip)
+    if "vocals.wav" not in members or "instrumental.wav" not in members:
+        raise ExternalAIError(
+            "External separator archive missing vocals.wav or instrumental.wav"
+        )
+    return members["vocals.wav"], members["instrumental.wav"]
+
+
+def separate_remote_audio_batch(
+    base_url: str,
+    slices_wav_bytes: list[bytes],
+    *,
+    model: str = "bs-roformer-v1",
+    project_id: str = "ripweaver",
+    timeout: float = 600.0,
+) -> list[tuple[bytes, bytes]]:
+    """Send multiple pcm_f32le slices to /v1/audio/separate-batch in one arbiter turn."""
+    if not slices_wav_bytes:
+        return []
+    url = validate_trusted_ai_url(base_url)
+    if not url:
+        raise ExternalAIError("No external audio separator URL is configured")
+    model_id = validate_external_model_id(model)
+    total_in = 0
+    files: list[tuple[str, str, bytes]] = []
+    for idx, data in enumerate(slices_wav_bytes):
+        if not data:
+            raise ExternalAIError("Empty audio slice cannot be separated")
+        total_in += len(data)
+        if total_in > MAX_SEP_RESPONSE_BYTES:
+            raise ExternalAIError("Batched audio slices exceed server size limit")
+        files.append(("files[]", f"slice_{idx:03d}.wav", data))
+    body, content_type = _build_multipart_files_body(
+        fields=[("model", str(model_id)), ("output_format", "wav_f32")],
+        files=files,
+    )
+    request = urllib.request.Request(
+        f"{url}/v1/audio/separate-batch",
+        data=body,
+        headers={
+            "Content-Type": content_type,
+            "Accept": "application/zip",
+            "X-Project-Id": project_id,
+        },
+        method="POST",
+    )
+    raw_zip = _read_binary_response(
+        request, timeout=timeout, max_bytes=MAX_SEP_RESPONSE_BYTES
+    )
+    members = _read_zip_members(raw_zip)
+    results: list[tuple[bytes, bytes]] = []
+    for idx in range(len(slices_wav_bytes)):
+        v_key = f"{idx:03d}_vocals.wav"
+        i_key = f"{idx:03d}_instrumental.wav"
+        if v_key not in members or i_key not in members:
+            raise ExternalAIError(
+                f"External separator batch archive missing {v_key} or {i_key}"
+            )
+        results.append((members[v_key], members[i_key]))
+    return results

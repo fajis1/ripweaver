@@ -306,3 +306,33 @@ def test_family_queue_api_routes(tmp_path, monkeypatch):
         family_router.retry_family_queue_item(job.job_id, mid)
     assert caught.value.status_code == 404
     assert family_router.skip_family_queue_item(job.job_id, mid) == {"skipped": True}
+
+
+def test_failed_family_scan_stays_held_until_explicit_skip_or_release(tmp_path):
+    store = OrchestrationStore(tmp_path / "jobs.sqlite3")
+    preview, _, _ = _preview(tmp_path)
+    job = store.create_job(preview, idempotency_key="failed-hold-job")
+    fingerprint = re.search(
+        r"/([0-9a-f]{16})/", job.preview["jobs"][0]["staging_destination"]
+    )[1]
+    store.authorize(
+        job.job_id,
+        expected_plan_sha256=job.plan_sha256,
+        idempotency_key="failed-hold-auth",
+    )
+    store.queue(job.job_id, idempotency_key="failed-hold-queue")
+    store.claim_for_dispatch(job.job_id, idempotency_key="failed-hold-run")
+    store.register_family_scan_inputs(job.job_id, ((fingerprint, "movie-failed"),))
+    store.complete(job.job_id, idempotency_key="failed-hold-done", completed_count=1)
+    store.settle_family_scan(job.job_id, "movie-failed", "failed")
+
+    assert "movie-failed" in store.pending_family_media_ids(default=True)
+    assert "movie-failed" not in store.pending_family_media_ids(default=False)
+
+    assert store.skip_family_scan(job.job_id, "movie-failed") is True
+    assert "movie-failed" not in store.pending_family_media_ids(default=True)
+
+    assert store.requeue_family_scan(job.job_id, "movie-failed") is True
+    store.settle_family_scan(job.job_id, "movie-failed", "failed")
+    assert store.release_waiting_family_scans() == ["movie-failed"]
+    assert "movie-failed" not in store.pending_family_media_ids(default=True)
