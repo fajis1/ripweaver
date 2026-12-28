@@ -345,6 +345,27 @@ def run_local_analyzer(
     _finish_analysis(scan)
 
 
+def _resolve_fallback_timing_runtime(config) -> tuple[Path | None, Path | None]:
+    """Return configured timing runtime or auto-detected local ReScript fallback."""
+    py_raw = getattr(config, "family_timing_python", None)
+    snap_raw = getattr(config, "family_crisper_snapshot", None)
+    if py_raw:
+        return Path(py_raw), Path(snap_raw) if snap_raw else None
+    if not getattr(config, "external_ai_fallback_local", True):
+        return None, None
+    from mkv_episode_matcher.media.family_setup import detected_timing_tools
+
+    for tool in detected_timing_tools():
+        try:
+            candidate_py = Path(tool["python"])
+            candidate_snap = Path(tool["snapshot"]) if tool.get("snapshot") else None
+            check_timing_runtime(candidate_py, candidate_snap)
+            return candidate_py, candidate_snap
+        except (FamilyFilterError, KeyError, OSError, TypeError):
+            continue
+    return None, None
+
+
 def run_builtin_analyzer(
     config,
     source: Path,
@@ -381,10 +402,11 @@ def run_builtin_analyzer(
     except (KeyError, TypeError, ValueError) as exc:
         raise FamilyFilterError("Missing source timeline metadata") from exc
     external_enabled = bool(getattr(config, "external_ai_enabled", False))
+    timing_python, snapshot = _resolve_fallback_timing_runtime(config)
     worker = LocalMovieAnalysis(
         ffmpeg=Path(ffmpeg).resolve(),
-        timing_python=config.family_timing_python,
-        snapshot=config.family_crisper_snapshot,
+        timing_python=timing_python,
+        snapshot=snapshot,
         environment=tool_environment(),
         stop=stop,
         remote_asr_url=(
@@ -400,6 +422,9 @@ def run_builtin_analyzer(
             getattr(config, "external_ollama_url", None) if external_enabled else None
         ),
     )
+    checkpoint_root = (
+        output_root / f"checkpoints-{scan.source_sha256[:16]}-{scan.audio_index}"
+    )
     collected_words: list[TimedWord] = []
     findings = worker.scan(
         source,
@@ -409,6 +434,7 @@ def run_builtin_analyzer(
         video_index=video["index"],
         progress_callback=progress_callback,
         words_out=collected_words,
+        checkpoint_root=checkpoint_root,
     )
     if progress_callback is not None:
         progress_callback("Saving word timeline & evidence…", 97.0)
@@ -430,6 +456,9 @@ def run_builtin_analyzer(
         ),
     )
     _finish_analysis(scan)
+    import shutil
+
+    shutil.rmtree(checkpoint_root, ignore_errors=True)
     return scan
 
 

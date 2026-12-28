@@ -45,6 +45,78 @@ MAX_ALIGN_CLIP_MS = 120_000
 _SPEECH = re.compile(r"\w")
 _WORKER_STAGES = frozenset({"audio", "transcribe", "align", "refine", "write"})
 _ERROR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+_REMOTE_RETRY_DELAYS: tuple[float, ...] = (3.0, 10.0)
+_VISION_RETRY_DELAYS: tuple[float, ...] = (5.0, 15.0)
+
+
+def _write_scan_chunk_checkpoint(
+    path: Path, findings: list[Finding], words: list[TimedWord]
+) -> None:
+    if path.is_symlink():
+        raise FamilyFilterError("Invalid Family scan checkpoint")
+    payload = json.dumps(
+        {
+            "findings": [item.model_dump() for item in findings],
+            "words": [
+                {
+                    "text": w.text,
+                    "start_ms": w.start_ms,
+                    "end_ms": w.end_ms,
+                    "aligned": w.aligned,
+                }
+                for w in words
+            ],
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, suffix=".partial", delete=False) as temp:
+        staged = Path(temp.name)
+        temp.write(payload)
+    try:
+        staged.replace(path)
+    except OSError:
+        staged.unlink(missing_ok=True)
+        raise
+
+
+def _read_scan_chunk_checkpoint(
+    path: Path, duration: int
+) -> tuple[list[Finding], list[TimedWord]] | None:
+    if not path.exists() or path.is_symlink() or not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        raw_findings = raw.get("findings")
+        raw_words = raw.get("words")
+        if not isinstance(raw_findings, list) or not isinstance(raw_words, list):
+            return None
+        findings = [Finding.model_validate(item) for item in raw_findings]
+        words: list[TimedWord] = []
+        prev_start = 0
+        for item in raw_words:
+            if not isinstance(item, dict):
+                return None
+            text = item.get("text")
+            s = item.get("start_ms")
+            e = item.get("end_ms")
+            aligned = item.get("aligned")
+            if (
+                not isinstance(text, str)
+                or not text
+                or type(s) is not int
+                or type(e) is not int
+                or type(aligned) is not bool
+                or not (prev_start <= s <= e <= duration)
+            ):
+                return None
+            words.append(TimedWord(text=text, start_ms=s, end_ms=e, aligned=aligned))
+            prev_start = s
+        return findings, words
+    except (OSError, UnicodeDecodeError, ValidationError, ValueError):
+        return None
 
 
 class LocalWord(FamilyRecord):
@@ -466,7 +538,7 @@ class LocalMovieAnalysis:
                     progress(end, duration)
         return sorted(transcript, key=lambda word: word.start_ms)
 
-    def scan(
+    def scan(  # noqa: C901
         self,
         source: Path,
         attempt: Path,
@@ -476,41 +548,64 @@ class LocalMovieAnalysis:
         video_index: int,
         progress_callback: Callable[[str, float], None] | None = None,
         words_out: list[TimedWord] | None = None,
+        checkpoint_root: Path | None = None,
     ) -> tuple[Finding, ...]:
         attempt = attempt.resolve()
         deadline = time.monotonic() + _MAX_SCAN_SECONDS
         findings = []
         total_chunks = max(1, math.ceil(duration / CHUNK_MS))
+        if checkpoint_root is not None:
+            checkpoint_root = checkpoint_root.resolve()
+            checkpoint_root.mkdir(parents=True, exist_ok=True)
         with (
             LocalVision(base_url=self.remote_ollama_url) as vision,
             self._timing_process(attempt) as timing,
         ):
             vision.check()
             for idx, start in enumerate(range(0, duration, CHUNK_MS)):
-                if progress_callback is not None:
-                    progress_callback(
-                        f"Transcribing audio chunk {idx + 1}/{total_chunks}…",
-                        round(5.0 + (idx / total_chunks) * 90.0, 1),
-                    )
-                chunk_findings, chunk_words = self._scan_chunk_with_words(
-                    timing,
-                    vision,
-                    source,
-                    attempt,
-                    start=start,
-                    duration=duration,
-                    audio_index=audio_index,
-                    video_index=video_index,
-                    deadline=deadline,
-                    chunk_index=idx,
-                    total_chunks=total_chunks,
-                    progress_callback=progress_callback,
+                chunk_end = min(start + CHUNK_MS, duration)
+                ckpt_path = (
+                    checkpoint_root / f"scan-chunk-{start:09d}.json"
+                    if checkpoint_root is not None
+                    else None
                 )
+                cached = (
+                    _read_scan_chunk_checkpoint(ckpt_path, duration)
+                    if ckpt_path is not None
+                    else None
+                )
+                if cached is not None:
+                    chunk_findings, owned = cached
+                    if progress_callback is not None:
+                        progress_callback(
+                            f"Resuming chunk {idx + 1}/{total_chunks} (cached)…",
+                            round(5.0 + ((idx + 1) / total_chunks) * 90.0, 1),
+                        )
+                else:
+                    if progress_callback is not None:
+                        progress_callback(
+                            f"Transcribing audio chunk {idx + 1}/{total_chunks}…",
+                            round(5.0 + (idx / total_chunks) * 90.0, 1),
+                        )
+                    chunk_findings, chunk_words = self._scan_chunk_with_words(
+                        timing,
+                        vision,
+                        source,
+                        attempt,
+                        start=start,
+                        duration=duration,
+                        audio_index=audio_index,
+                        video_index=video_index,
+                        deadline=deadline,
+                        chunk_index=idx,
+                        total_chunks=total_chunks,
+                        progress_callback=progress_callback,
+                    )
+                    owned = owned_chunk_words(chunk_words, start, chunk_end)
+                    if ckpt_path is not None:
+                        _write_scan_chunk_checkpoint(ckpt_path, chunk_findings, owned)
                 findings.extend(chunk_findings)
                 if words_out is not None:
-                    owned = owned_chunk_words(
-                        chunk_words, start, min(start + CHUNK_MS, duration)
-                    )
                     merge_chunk_words(words_out, owned)
                 if len(findings) > 5000:
                     raise FamilyFilterError(
@@ -546,32 +641,38 @@ class LocalMovieAnalysis:
             self._extract_audio(source, left, right, audio_index, wav)
             words: list[TimedWord] | None = None
             if self.remote_asr_url:
-                try:
-                    remote = transcribe_remote_audio(
-                        self.remote_asr_url,
-                        wav,
-                        model=self.remote_asr_model,
-                        language="en",
-                        verbose_words=True,
-                        project_id="ripweaver",
-                        timeout=300.0,
-                    )
-                    serialized = [
-                        {
-                            "text": row["text"],
-                            "start": row["start"],
-                            "end": row["end"],
-                            "aligned": False,
-                        }
-                        for row in remote["words"]
-                    ]
-                    timed.write_text(json.dumps(serialized), encoding="utf-8")
-                    words = _read_words(timed, left, right)
-                except (ExternalAIError, FamilyFilterError, OSError):
-                    if not (self.fallback_local and self.command is not None):
-                        raise FamilyFilterError(
-                            "External ASR transcription failed and local fallback is unavailable"
-                        ) from None
+                for attempt_idx in range(len(_REMOTE_RETRY_DELAYS) + 1):
+                    try:
+                        remote = transcribe_remote_audio(
+                            self.remote_asr_url,
+                            wav,
+                            model=self.remote_asr_model,
+                            language="en",
+                            verbose_words=True,
+                            project_id="ripweaver",
+                            timeout=300.0,
+                        )
+                        serialized = [
+                            {
+                                "text": row["text"],
+                                "start": row["start"],
+                                "end": row["end"],
+                                "aligned": False,
+                            }
+                            for row in remote["words"]
+                        ]
+                        timed.write_text(json.dumps(serialized), encoding="utf-8")
+                        words = _read_words(timed, left, right)
+                        break
+                    except (ExternalAIError, FamilyFilterError, OSError):
+                        if attempt_idx < len(_REMOTE_RETRY_DELAYS):
+                            self._check_stop(deadline)
+                            self.stop.wait(_REMOTE_RETRY_DELAYS[attempt_idx])
+                            continue
+                        if not (self.fallback_local and self.command is not None):
+                            raise FamilyFilterError(
+                                "External ASR transcription failed and local fallback is unavailable"
+                            ) from None
             if words is None:
                 proc = self._ensure_process(timing, start)
                 words = self._run_worker_request(
@@ -696,7 +797,9 @@ class LocalMovieAnalysis:
                 frames = sorted(directory.glob("frame-*.jpg"))
                 if len(frames) != count:
                     raise FamilyFilterError("A visual window is missing sampled frames")
-                result = vision.classify(frames, [word.text for word in nearby])
+                result = self._classify_with_retry(
+                    vision, frames, [word.text for word in nearby], deadline
+                )
             if result.dialogue:
                 # Nyra tightens only the words a dialogue hit actually names.
                 words = self._tighten_hits(
@@ -858,6 +961,23 @@ class LocalMovieAnalysis:
             self.stop.wait(0.25)
         return _read_words(timed, left, right)
 
+    def _classify_with_retry(
+        self,
+        vision: LocalVision,
+        frames: list[Path],
+        words: list[str],
+        deadline: float,
+    ) -> WindowFindings:
+        for attempt_idx in range(len(_VISION_RETRY_DELAYS) + 1):
+            self._check_stop(deadline)
+            try:
+                return vision.classify(frames, words)
+            except FamilyFilterError:
+                if attempt_idx >= len(_VISION_RETRY_DELAYS):
+                    raise
+                self.stop.wait(_VISION_RETRY_DELAYS[attempt_idx])
+        raise FamilyFilterError("Vision classification failed")
+
     def _align_clip(
         self,
         timing,
@@ -884,21 +1004,26 @@ class LocalMovieAnalysis:
             wav, timed = Path(working) / "input.wav", Path(working) / "words.json"
             self._extract_audio(source, left, right, audio_index, wav)
             if self.remote_asr_url and self.remote_align_enabled:
-                try:
-                    aligned_rows = align_remote_audio(
-                        self.remote_asr_url,
-                        wav,
-                        relative,
-                        project_id="ripweaver",
-                        timeout=300.0,
-                    )
-                    timed.write_text(json.dumps(aligned_rows), encoding="utf-8")
-                    return _read_words(timed, left, right)
-                except (ExternalAIError, FamilyFilterError, OSError):
-                    if not (self.fallback_local and self.command is not None):
-                        raise FamilyFilterError(
-                            "External alignment failed and local fallback is unavailable"
-                        ) from None
+                for attempt_idx in range(len(_REMOTE_RETRY_DELAYS) + 1):
+                    try:
+                        aligned_rows = align_remote_audio(
+                            self.remote_asr_url,
+                            wav,
+                            relative,
+                            project_id="ripweaver",
+                            timeout=300.0,
+                        )
+                        timed.write_text(json.dumps(aligned_rows), encoding="utf-8")
+                        return _read_words(timed, left, right)
+                    except (ExternalAIError, FamilyFilterError, OSError):
+                        if attempt_idx < len(_REMOTE_RETRY_DELAYS):
+                            self._check_stop(deadline)
+                            self.stop.wait(_REMOTE_RETRY_DELAYS[attempt_idx])
+                            continue
+                        if not (self.fallback_local and self.command is not None):
+                            raise FamilyFilterError(
+                                "External alignment failed and local fallback is unavailable"
+                            ) from None
             proc = self._ensure_process(timing, left)
             return self._run_worker_request(
                 proc,

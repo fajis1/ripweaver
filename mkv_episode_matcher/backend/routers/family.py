@@ -135,6 +135,11 @@ def list_family_queue(store: StoreDep) -> dict[str, object]:
         job_id = str(row["job_id"])
         media_id = str(row["media_id"])
         fingerprint = str(row["fingerprint"])
+        try:
+            if pipeline.get(media_id).state == "discarded":
+                continue
+        except Exception:
+            pass
         title_match = re.search(r"-title-(\d+)$", media_id)
         title_index = int(title_match.group(1)) if title_match else None
         progress = get_family_scan_progress(job_id, media_id)

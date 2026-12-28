@@ -627,3 +627,138 @@ def test_transcribe_retries_with_chunked_lcs_on_decoder_overflow(monkeypatch):
 
     with pytest.raises(ValueError, match="unrelated error"):
         _transcribe(Path("fixture.wav"), SimpleNamespace(transcribe=other_failure))
+
+
+def test_remote_asr_retries_transient_then_falls_back_to_local(tmp_path, monkeypatch):
+    monkeypatch.setattr(family_local_analysis, "_REMOTE_RETRY_DELAYS", (0.0, 0.0))
+    monkeypatch.setattr(family_local_analysis, "_extract", lambda *a, **k: None)
+    monkeypatch.setattr(
+        family_local_analysis, "timing_command", lambda *_args: ["fixture"]
+    )
+    attempt = tmp_path / "attempt"
+    attempt.mkdir()
+
+    # Case 1: transient failure recovers on attempt 2 without launching local process.
+    calls = {"remote": 0}
+
+    def flaky_remote(*_a, **_kw):
+        calls["remote"] += 1
+        if calls["remote"] == 1:
+            raise family_local_analysis.ExternalAIError("transient timeout")
+        return {"words": [{"text": "hello", "start": 0.1, "end": 0.3}]}
+
+    monkeypatch.setattr(family_local_analysis, "transcribe_remote_audio", flaky_remote)
+    analysis = LocalMovieAnalysis(
+        ffmpeg=Path("ffmpeg"),
+        timing_python=Path("local-py"),
+        stop=threading.Event(),
+        remote_asr_url="http://127.0.0.1:11438",
+        fallback_local=True,
+    )
+    words = analysis._transcribe_chunk(
+        _FakeTiming(),
+        Path("movie.mkv"),
+        attempt,
+        start=0,
+        duration=10_000,
+        audio_index=1,
+        deadline=time.monotonic() + 60,
+    )
+    assert calls["remote"] == 2
+    assert [w.text for w in words] == ["hello"]
+
+    # Case 2: persistent remote failure falls back cleanly to local timing worker.
+    def always_down(*_a, **_kw):
+        raise family_local_analysis.ExternalAIError("server offline")
+
+    monkeypatch.setattr(family_local_analysis, "transcribe_remote_audio", always_down)
+    words_fb = analysis._transcribe_chunk(
+        _FakeTiming(),
+        Path("movie.mkv"),
+        attempt,
+        start=0,
+        duration=10_000,
+        audio_index=1,
+        deadline=time.monotonic() + 60,
+    )
+    assert [w.text for w in words_fb] == ["fixture"]
+
+
+def test_scan_vision_retry_and_chunk_checkpoint_resume(tmp_path, monkeypatch):
+    monkeypatch.setattr(family_local_analysis, "_VISION_RETRY_DELAYS", (0.0,))
+    monkeypatch.setattr(family_local_analysis, "_extract", lambda *a, **k: None)
+    monkeypatch.setattr(
+        family_local_analysis, "timing_command", lambda *_args: ["fixture"]
+    )
+    monkeypatch.setattr(
+        family_local_analysis,
+        "subprocess",
+        SimpleNamespace(
+            run=subprocess.run,
+            Popen=_FakeTiming,
+            PIPE=subprocess.PIPE,
+            DEVNULL=subprocess.DEVNULL,
+            TimeoutExpired=subprocess.TimeoutExpired,
+        ),
+    )
+    classify_calls = {"count": 0}
+
+    class _FlakyVision(LocalVision):
+        def check(self):
+            pass
+
+        def classify(self, _frames, _words):
+            classify_calls["count"] += 1
+            if classify_calls["count"] == 1:
+                raise FamilyFilterError("temporary Ollama hiccup")
+            return WindowFindings(
+                dialogue=(Candidate(first=0, last=0, uncertain=False),), scenes=()
+            )
+
+    monkeypatch.setattr(family_local_analysis, "LocalVision", _FlakyVision)
+    orig_extract = family_local_analysis._extract
+
+    def _fake_extract(_ff, _src, _start, dur, out):
+        frame_dir = Path(out[-1]).parent
+        for idx in range(max(1, round(dur / 1000))):
+            (frame_dir / f"frame-{idx + 1:02d}.jpg").write_bytes(b"jpg")
+
+    monkeypatch.setattr(family_local_analysis, "_extract", _fake_extract)
+    assert orig_extract is not None
+    attempt = tmp_path / "attempt"
+    attempt.mkdir()
+    ckpt = tmp_path / "ckpt"
+    analysis = LocalMovieAnalysis(
+        ffmpeg=Path("ffmpeg"),
+        timing_python=Path("fixture"),
+        stop=threading.Event(),
+    )
+    words_1: list[TimedWord] = []
+    f1 = analysis.scan(
+        Path("movie.mkv"),
+        attempt,
+        duration=6_000,
+        audio_index=1,
+        video_index=0,
+        words_out=words_1,
+        checkpoint_root=ckpt,
+    )
+    assert classify_calls["count"] == 2
+    assert len(f1) == 1
+    assert len(words_1) == 1
+
+    # Second run resumes from checkpoint without calling vision again.
+    classify_calls["count"] = 0
+    words_2: list[TimedWord] = []
+    f2 = analysis.scan(
+        Path("movie.mkv"),
+        attempt,
+        duration=6_000,
+        audio_index=1,
+        video_index=0,
+        words_out=words_2,
+        checkpoint_root=ckpt,
+    )
+    assert classify_calls["count"] == 0
+    assert f2 == f1
+    assert words_2 == words_1

@@ -440,3 +440,58 @@ def test_organized_and_discarded_family_scan_handoff(tmp_path, monkeypatch, loca
         expected_path = rip_source if location == "staging" else archive_source
         assert calls[0][1] == expected_path
         assert store.family_scan_status(job.job_id)[1] == {fingerprint: "ready"}
+
+
+def test_fallback_timing_runtime_autodetects_and_queue_hides_discarded(
+    tmp_path, monkeypatch
+):
+    from mkv_episode_matcher.backend import family_scan as fs
+    from mkv_episode_matcher.backend.routers import family as family_router
+    from mkv_episode_matcher.core import config_manager
+    from mkv_episode_matcher.core.models import Config
+    from mkv_episode_matcher.media import family_setup
+
+    py_path = tmp_path / "python.exe"
+    snap_dir = tmp_path / "snap"
+    py_path.write_bytes(b"exe")
+    snap_dir.mkdir()
+    monkeypatch.setattr(
+        family_setup,
+        "detected_timing_tools",
+        lambda: [
+            {"label": "ReScript", "python": str(py_path), "snapshot": str(snap_dir)}
+        ],
+    )
+    monkeypatch.setattr(fs, "check_timing_runtime", lambda _p, _s: None)
+    cfg = Config(
+        cache_dir=tmp_path / "cache",
+        external_ai_fallback_local=True,
+        automatic_family_scan=True,
+    )
+    got_py, got_snap = fs._resolve_fallback_timing_runtime(cfg)
+    assert got_py == py_path
+    assert got_snap == snap_dir
+
+    orch_dir = tmp_path / "orchestration"
+    orch_dir.mkdir()
+    jobs = OrchestrationStore(orch_dir / "jobs.sqlite3")
+    preview, _, _ = _preview(tmp_path)
+    job = jobs.create_job(preview, idempotency_key="hide-disc-job")
+    fp = re.search(r"/([0-9a-f]{16})/", job.preview["jobs"][0]["staging_destination"])[
+        1
+    ]
+    jobs.register_family_scan_inputs(job.job_id, ((fp, "keep-me"), (fp, "drop-me")))
+    states = {"keep-me": "queued", "drop-me": "discarded"}
+    pipeline = SimpleNamespace(
+        get=lambda mid: SimpleNamespace(state=states[mid], artifact=None),
+        is_paused=lambda: False,
+    )
+    monkeypatch.setattr(
+        config_manager, "get_config_manager", lambda: SimpleNamespace(load=lambda: cfg)
+    )
+    monkeypatch.setattr(family_router, "get_orchestration_store", lambda: jobs)
+    monkeypatch.setattr(family_router, "get_pipeline_queue_store", lambda: pipeline)
+    res = family_router.list_family_queue(
+        family_router.FamilyReviewStore(root=orch_dir)
+    )
+    assert [row["media_id"] for row in res["items"]] == ["keep-me"]
