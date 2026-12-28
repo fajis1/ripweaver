@@ -1854,6 +1854,13 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
 
   const renderShortTitleReview = (item: PipelineQueueItem) => {
     if (!item.short_title || item.duration_seconds === null) return null;
+    if (item.state === 'discarded' || !item.staged_source_available) {
+      return (
+        <div className="max-w-2xl rounded-lg border border-[var(--border-color)] bg-black/15 px-3 py-2 text-xs text-[var(--text-muted)]">
+          Short title · {formatCollisionDuration(item.duration_seconds)} — Staged MKV deleted and excluded from future rips.
+        </div>
+      );
+    }
     const disposition = (pipelineQueue?.title_dispositions ?? []).find((candidate) => (
       item.disc_fingerprint !== null
       && item.title_index !== null
@@ -4400,11 +4407,13 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                 .map((item) => item.title_index));
               const skippedDiscTitles = (pipelineQueue?.title_dispositions ?? [])
                 .filter((item) => driveFingerprint && item.disc_fingerprint === driveFingerprint && item.disposition === 'skip');
+              const isCollapsedShortSkip = (reason: string) =>
+                reason === 'short_title_auto_deleted' || reason === 'reviewed_short_title';
               const autoDeletedShortTitles = skippedDiscTitles.filter(
-                (item) => item.reason === 'short_title_auto_deleted',
+                (item) => isCollapsedShortSkip(item.reason),
               );
               const forceIgnoredDiscTitles = skippedDiscTitles.filter(
-                (item) => item.reason !== 'short_title_auto_deleted',
+                (item) => !isCollapsedShortSkip(item.reason),
               );
               const safelyPresentTitleIndexes = new Set([
                 ...organizedTitleIndexes,
@@ -4622,10 +4631,10 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                   {drive.has_disc && autoDeletedShortTitles.length > 0 && (
                     <details className="rounded-lg border border-[var(--border-color)] bg-black/15 px-3 py-2 text-xs text-[var(--text-muted)]">
                       <summary className="cursor-pointer select-none font-medium text-white/80 hover:text-white">
-                        {autoDeletedShortTitles.length} short {autoDeletedShortTitles.length === 1 ? 'title' : 'titles'} (&lt; 60s) automatically removed
+                        {autoDeletedShortTitles.length} short {autoDeletedShortTitles.length === 1 ? 'title' : 'titles'} {autoDeletedShortTitles.every((item) => item.reason === 'short_title_auto_deleted') ? '(< 60s) automatically removed' : 'removed / skipped'}
                       </summary>
                       <div className="mt-2 space-y-2">
-                        <p>These clips were shorter than the 60-second auto-delete cutoff (such as menu loops, logos, or warnings) and were automatically removed after ripping. Restore an individual title only if you want to include it in a future rip.</p>
+                        <p>These clips were short non-feature titles (auto-deleted under 60s or reviewed and removed) and are excluded from future rips. Restore an individual title only if you want to include it in a future rip.</p>
                         <div className="flex flex-wrap gap-1.5">
                           {autoDeletedShortTitles.map((skipped) => (
                             <button key={`${skipped.disc_fingerprint}-${skipped.title_index}`} type="button" className="btn btn-secondary text-xs py-1 px-2" disabled={controlling || preparingDrive === drive.drive_index} onClick={() => restoreSkippedDiscTitle(skipped, drive, job)}>
@@ -4853,9 +4862,14 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                       )}
                     </div>
                   )}
-                  {drive.has_disc && (discResultItems.length > 0 || forceIgnoredDiscTitles.length > 0 || missingInventoryTitleIndexes.length > 0 || unavailableInventoryTitleIndexes.length > 0) && (
+                  {(() => {
+                    const visibleDiscResultItems = discResultItems.filter(
+                      (item) => !(item.state === 'discarded' && item.short_title && !item.staged_source_available),
+                    );
+                    if (!(drive.has_disc && (visibleDiscResultItems.length > 0 || forceIgnoredDiscTitles.length > 0 || missingInventoryTitleIndexes.length > 0 || unavailableInventoryTitleIndexes.length > 0))) return null;
+                    return (
                     <details open={driveRipComplete || Boolean(failedRipJob) || undefined} className="rounded-lg border border-blue-400/30 bg-blue-500/10 p-3 text-sm text-blue-100">
-                      <summary className="cursor-pointer font-semibold">All ripped titles and identification results ({discResultItems.length})</summary>
+                      <summary className="cursor-pointer font-semibold">All ripped titles and identification results ({visibleDiscResultItems.length})</summary>
                       <div className="mt-3 space-y-2">
                         {missingInventoryTitleIndexes.length > 0 && (
                           <div className="rounded border border-amber-300/35 bg-amber-500/10 p-2 text-xs text-amber-100">{reripJob ? 'Current inventory titles not safely present yet' : 'Planned titles awaiting their first rip'}: {missingInventoryTitleIndexes.join(', ')}.</div>
@@ -4863,7 +4877,7 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                         {unavailableInventoryTitleIndexes.length > 0 && (
                           <div className="rounded border border-red-300/35 bg-red-500/10 p-2 text-xs text-red-100">Previously reported but absent from the current inventory: {unavailableInventoryTitleIndexes.join(', ')}.</div>
                         )}
-                        {discResultItems.map((item) => {
+                        {visibleDiscResultItems.map((item) => {
                           const skipped = typeof item.title_index === 'number' && skippedTitleIndexes.has(item.title_index);
                           const skipReason = skippedDiscTitles.find((candidate) => candidate.title_index === item.title_index)?.reason;
                           const attempts = item.identification_attempts ?? [];
@@ -4921,7 +4935,8 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                         ))}
                       </div>
                     </details>
-                  )}
+                    );
+                  })()}
                   {drive.has_disc && driveAlreadyComplete && !driveRipComplete && job?.preview && (
                     <div className="rounded-lg border border-green-400/40 bg-green-500/15 p-3 text-sm text-green-100 space-y-2">
                       <div className="font-semibold">Nothing needs to be ripped</div>
@@ -6749,8 +6764,10 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
 
           {(() => {
             const allSkipped = preview.skipped_titles ?? [];
-            const autoShort = allSkipped.filter((item) => item.reason === 'short_title_auto_deleted');
-            const otherSkipped = allSkipped.filter((item) => item.reason !== 'short_title_auto_deleted');
+            const isShortSkip = (reason: string) =>
+              reason === 'short_title_auto_deleted' || reason === 'reviewed_short_title';
+            const autoShort = allSkipped.filter((item) => isShortSkip(item.reason));
+            const otherSkipped = allSkipped.filter((item) => !isShortSkip(item.reason));
             return (
               <>
                 {otherSkipped.length > 0 && (
@@ -6777,10 +6794,10 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                 {autoShort.length > 0 && (
                   <details className="rounded-lg border border-[var(--border-color)] bg-black/15 px-3 py-2 text-xs text-[var(--text-muted)]">
                     <summary className="cursor-pointer select-none font-medium text-white/80 hover:text-white">
-                      {autoShort.length} short {autoShort.length === 1 ? 'title' : 'titles'} (&lt; 60s) automatically removed
+                      {autoShort.length} short {autoShort.length === 1 ? 'title' : 'titles'} {autoShort.every((item) => item.reason === 'short_title_auto_deleted') ? '(< 60s) automatically removed' : 'removed / skipped'}
                     </summary>
                     <div className="mt-2 space-y-2">
-                      <p>These clips were shorter than the 60-second auto-delete cutoff (such as menu loops, logos, or warnings) and were automatically removed after ripping. Restore an individual title only if you want to include it in a future rip.</p>
+                      <p>These clips were short non-feature titles (auto-deleted under 60s or reviewed and removed) and are excluded from future rips. Restore an individual title only if you want to include it in a future rip.</p>
                       <div className="flex flex-wrap gap-1.5">
                         {autoShort.map((skipped) => (
                           <button key={`${skipped.disc_fingerprint}-${skipped.title_index}`} type="button" className="btn btn-secondary text-xs py-1 px-2" disabled={controlling} onClick={() => restoreSkippedDiscTitle(skipped)}>
