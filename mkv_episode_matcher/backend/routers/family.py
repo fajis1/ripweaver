@@ -37,7 +37,7 @@ from mkv_episode_matcher.disc.ripweaver_catalogue import (
     RipWeaverCatalogueError,
 )
 from mkv_episode_matcher.media.family_filter import Category, FamilyFilterError
-from mkv_episode_matcher.media.ffprobe_runner import resolve_ffprobe_path
+from mkv_episode_matcher.media.ffprobe_runner import FFprobeError, resolve_ffprobe_path
 from mkv_episode_matcher.media.handbrake import (
     HandBrakeError,
     HandBrakeProfile,
@@ -290,12 +290,24 @@ def preview_clip(
 ) -> FileResponse:
     try:
         ffmpeg = resolve_ffmpeg_path(None)
+        ffprobe: Path | None = None
+        stem_options = None
+        if mode == "edited":
+            cfg = get_config_manager().load()
+            if getattr(cfg, "family_preview_stem_mute", True):
+                stem_options = _build_stem_options(cfg)
+            try:
+                ffprobe = resolve_ffprobe_path(None)
+            except FFprobeError:
+                ffprobe = None
         clip = store.render_preview_clip(
             session_id,
             start_ms=start_ms,
             end_ms=end_ms,
             mode=mode,
             ffmpeg=ffmpeg,
+            ffprobe=ffprobe,
+            stem_options=stem_options,
         )
     except KeyError:
         raise HTTPException(status_code=404, detail="Session not found") from None

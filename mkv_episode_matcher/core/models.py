@@ -171,6 +171,17 @@ class Config(BaseModel):
     family_audio_mute_mode: Literal["full", "stem"] = "stem"
     family_surround_mute_mode: Literal["center_only", "full_mix"] = "center_only"
     family_audio_fade_ms: int = Field(default=20, ge=10, le=50)
+    family_audio_sep_python: Path | None = None
+    family_audio_sep_backend: Literal[
+        "auto",
+        "remote",
+        "local_onnx_cpu",
+        "local_directml",
+        "local_cuda",
+        "local_demucs",
+    ] = "auto"
+    family_audio_sep_model: str = "UVR-MDX-NET-Voc_FT.onnx"
+    family_preview_stem_mute: bool = True
 
     @field_validator(
         "external_asr_url",
@@ -197,6 +208,7 @@ class Config(BaseModel):
         "external_asr_family_model",
         "external_llm_model",
         "external_audio_sep_model",
+        "family_audio_sep_model",
     )
     @classmethod
     def validate_external_models(cls, value: str | None) -> str | None:

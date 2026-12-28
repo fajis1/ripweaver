@@ -68,6 +68,68 @@ def install_timing(
     typer.echo(f"Timing runtime ready. Select it in RipWeaver Settings: {python}")
 
 
+@app.command("install-separator")
+def install_separator(
+    backend: Annotated[
+        str,
+        typer.Option(
+            "--backend",
+            help="ONNX execution backend: cpu, directml, cuda, or coreml",
+        ),
+    ] = "cpu",
+    runtime_dir: Annotated[
+        Path | None, typer.Option(help="New isolated separator runtime directory")
+    ] = None,
+    model: Annotated[
+        str,
+        typer.Option(
+            "--model",
+            help="audio-separator model filename to prefetch",
+        ),
+    ] = "UVR-MDX-NET-Voc_FT.onnx",
+    confirm_install: Annotated[
+        bool,
+        typer.Option(
+            "--confirm-install",
+            help="Download optional audio-separator packages and model weights",
+        ),
+    ] = False,
+) -> None:
+    """Set up isolated local vocal-stem separation (ONNX CPU/DirectML/CUDA/CoreML)."""
+    from mkv_episode_matcher.media.family_setup import (
+        default_separator_runtime,
+        install_separator_runtime,
+    )
+
+    normalized = backend.strip().lower()
+    if normalized not in ("auto", "cpu", "directml", "cuda", "coreml"):
+        _abort(
+            FamilyFilterError(
+                "Choose auto, cpu, directml, cuda, or coreml for --backend"
+            )
+        )
+        return
+    if not confirm_install:
+        _abort(
+            FamilyFilterError(
+                "Run with --confirm-install to download the optional audio separator tools"
+            )
+        )
+        return
+    try:
+        python = install_separator_runtime(
+            runtime_dir or default_separator_runtime(),
+            backend=normalized,  # type: ignore[arg-type]
+            model_filename=model,
+        )
+    except (FamilyFilterError, OSError) as exc:
+        _abort(exc)
+        return
+    typer.echo(
+        f"Audio separator runtime ({normalized}) ready. Select it in RipWeaver Settings: {python}"
+    )
+
+
 @app.command("plan")
 def plan(
     evidence_file: Path,

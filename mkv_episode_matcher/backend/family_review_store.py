@@ -325,6 +325,82 @@ def _subtract_ranges(
     return kept
 
 
+def _clip_relative_mutes_ms(
+    edits: tuple[Edit, ...], start_ms: int, end_ms: int
+) -> list[tuple[int, int]]:
+    duration_ms = end_ms - start_ms
+    mutes_ms: list[tuple[int, int]] = []
+    for edit in edits:
+        if edit.action == "skip" or edit.end_ms <= start_ms or edit.start_ms >= end_ms:
+            continue
+        rel_s = max(0, edit.start_ms - start_ms)
+        rel_e = min(duration_ms, edit.end_ms - start_ms)
+        if rel_e > rel_s:
+            mutes_ms.append((rel_s, rel_e))
+    return mutes_ms
+
+
+def _probe_audio_layout(
+    ffprobe: Path | None, source: Path, audio_index: int
+) -> str | None:
+    if ffprobe is None:
+        return None
+    from mkv_episode_matcher.media.family_audio_stem import sanitize_channel_layout
+
+    try:
+        probed = _probe(ffprobe, source)
+        for stream in probed.get("streams", []):
+            if int(stream.get("index", -1)) == audio_index:
+                return sanitize_channel_layout(stream.get("channel_layout"))
+    except (FamilyFilterError, OSError, ValueError, KeyError):
+        return None
+    return None
+
+
+def _require_source_mkv(entry: dict) -> Path:
+    source_raw = entry.get("source_path")
+    if not source_raw:
+        raise FamilyFilterError("Attach a source MKV path to enable clip previews")
+    source = Path(source_raw)
+    if not source.is_file():
+        raise FamilyFilterError("The attached source MKV is unavailable")
+    return source
+
+
+def _preview_no_skip_args(
+    common: list[str],
+    destination: Path,
+    audio_index: int,
+    audio_filters: list[str],
+    replacement_audio_wav: Path | None,
+) -> list[str]:
+    encode = [
+        "-vf",
+        "scale='min(960,iw)':-2",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "24",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-ac",
+        "2",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+        str(destination),
+    ]
+    if replacement_audio_wav is not None:
+        return [*common, "-map", "0:V:0", "-map", "1:a:0", *encode]
+    af = ",".join(audio_filters) if audio_filters else "anull"
+    return [*common, "-map", "0:V:0", "-map", f"0:{audio_index}", "-af", af, *encode]
+
+
 def _preview_ffmpeg_args(
     source: Path,
     destination: Path,
@@ -334,6 +410,7 @@ def _preview_ffmpeg_args(
     audio_index: int,
     edits: tuple[Edit, ...],
     mode: Literal["original", "edited"],
+    replacement_audio_wav: Path | None = None,
 ) -> list[str]:
     duration_ms = end_ms - start_ms
     common = [
@@ -347,36 +424,12 @@ def _preview_ffmpeg_args(
         _fmt_sec(duration_ms),
         "-i",
         str(source),
-        "-sn",
-        "-dn",
     ]
+    if replacement_audio_wav is not None:
+        common.extend(["-i", str(replacement_audio_wav)])
+    common.extend(["-sn", "-dn"])
     if mode == "original":
-        return [
-            *common,
-            "-map",
-            "0:V:0",
-            "-map",
-            f"0:{audio_index}",
-            "-vf",
-            "scale='min(960,iw)':-2",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "24",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-ac",
-            "2",
-            "-b:a",
-            "128k",
-            "-movflags",
-            "+faststart",
-            str(destination),
-        ]
+        return _preview_no_skip_args(common, destination, audio_index, [], None)
 
     mutes: list[tuple[int, int]] = []
     skips: list[tuple[int, int]] = []
@@ -387,10 +440,7 @@ def _preview_ffmpeg_args(
         rel_e = min(duration_ms, edit.end_ms - start_ms)
         if rel_e <= rel_s:
             continue
-        if edit.action == "skip":
-            skips.append((rel_s, rel_e))
-        else:
-            mutes.append((rel_s, rel_e))
+        (skips if edit.action == "skip" else mutes).append((rel_s, rel_e))
 
     audio_filters = [
         f"volume=0:enable='between(t,{s / 1000:.3f},{e / 1000:.3f})'" for s, e in mutes
@@ -426,42 +476,20 @@ def _preview_ffmpeg_args(
             str(destination),
         ]
     if not skips:
-        af = ",".join(audio_filters) if audio_filters else "anull"
-        return [
-            *common,
-            "-map",
-            "0:V:0",
-            "-map",
-            f"0:{audio_index}",
-            "-vf",
-            "scale='min(960,iw)':-2",
-            "-af",
-            af,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "24",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-ac",
-            "2",
-            "-b:a",
-            "128k",
-            "-movflags",
-            "+faststart",
-            str(destination),
-        ]
+        return _preview_no_skip_args(
+            common, destination, audio_index, audio_filters, replacement_audio_wav
+        )
 
     # Mute on the full clip timeline first, then trim/concat kept intervals so
     # both mutes and skips align with the clip-relative presentation clock.
-    af_base = ",".join(audio_filters) if audio_filters else "anull"
+    audio_in_chain = (
+        "[1:a:0]anull[abase]"
+        if replacement_audio_wav is not None
+        else f"[0:{audio_index}]{','.join(audio_filters) if audio_filters else 'anull'}[abase]"
+    )
     graph: list[str] = [
         "[0:V:0]scale='min(960,iw)':-2[vbase]",
-        f"[0:{audio_index}]{af_base}[abase]",
+        audio_in_chain,
     ]
     v_parts: list[str] = []
     a_parts: list[str] = []
@@ -1814,6 +1842,181 @@ class FamilyReviewStore:
         detail["swallowed_ids"] = swallowed_ids
         return detail
 
+    def _load_or_separate_preview_stems(
+        self,
+        *,
+        stem_dir: Path,
+        source: Path,
+        start_ms: int,
+        duration_ms: int,
+        audio_index: int,
+        ffmpeg: Path,
+        ffprobe: Path | None,
+        stem_options,
+    ):
+        import numpy as np
+        import soundfile as sf
+
+        from mkv_episode_matcher.media.family_audio_stem import (
+            _channel_groups_for_slice,
+            resample_and_fit,
+            resolve_layout_spec,
+        )
+
+        orig_wav = stem_dir / "orig.wav"
+        voc_wav = stem_dir / "vocals.wav"
+        inst_wav = stem_dir / "inst.wav"
+        if all(
+            p.is_file() and p.stat().st_size > 0 for p in (orig_wav, voc_wav, inst_wav)
+        ):
+            orig, sr = sf.read(orig_wav, dtype="float32", always_2d=True)
+            voc, _ = sf.read(voc_wav, dtype="float32", always_2d=True)
+            inst, _ = sf.read(inst_wav, dtype="float32", always_2d=True)
+            return orig, voc, inst, int(sr)
+
+        stem_dir.mkdir(parents=True, exist_ok=True)
+        tmp_orig = stem_dir / f"orig-{uuid4().hex[:6]}.partial.wav"
+        extract_cmd = [
+            str(ffmpeg),
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-ss",
+            _fmt_sec(start_ms),
+            "-t",
+            _fmt_sec(duration_ms),
+            "-i",
+            str(source),
+            "-map",
+            f"0:{audio_index}",
+            "-vn",
+            "-sn",
+            "-dn",
+            "-c:a",
+            "pcm_f32le",
+            str(tmp_orig),
+        ]
+        proc = subprocess.run(
+            extract_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode != 0 or not tmp_orig.is_file():
+            tmp_orig.unlink(missing_ok=True)
+            return None
+        orig, sr_raw = sf.read(tmp_orig, dtype="float32", always_2d=True)
+        sr = int(sr_raw)
+        channel_layout = _probe_audio_layout(ffprobe, source, audio_index)
+        layout = resolve_layout_spec(orig.shape[1], channel_layout)
+        groups = _channel_groups_for_slice(layout, stem_options.surround_mode)
+        separated = stem_options.separator.separate_batch([
+            (orig[:, list(g)], sr) for g in groups
+        ])
+        if len(separated) != len(groups):
+            tmp_orig.unlink(missing_ok=True)
+            return None
+        voc = np.zeros_like(orig, dtype=np.float32)
+        inst = orig.copy().astype(np.float32, copy=True)
+        for (v_raw, i_raw, stem_sr), group in zip(separated, groups, strict=True):
+            voc[:, list(group)] = resample_and_fit(
+                v_raw, stem_sr, sr, orig.shape[0], target_channels=len(group)
+            )
+            inst[:, list(group)] = resample_and_fit(
+                i_raw, stem_sr, sr, orig.shape[0], target_channels=len(group)
+            )
+        tmp_voc = stem_dir / f"voc-{uuid4().hex[:6]}.partial.wav"
+        tmp_inst = stem_dir / f"inst-{uuid4().hex[:6]}.partial.wav"
+        sf.write(tmp_voc, voc, sr, format="WAV", subtype="FLOAT")
+        sf.write(tmp_inst, inst, sr, format="WAV", subtype="FLOAT")
+        tmp_orig.replace(orig_wav)
+        tmp_voc.replace(voc_wav)
+        tmp_inst.replace(inst_wav)
+        return orig, voc, inst, sr
+
+    def _build_stem_preview_audio(
+        self,
+        *,
+        session_id: str,
+        source: Path,
+        start_ms: int,
+        end_ms: int,
+        audio_index: int,
+        edits: tuple[Edit, ...],
+        ffmpeg: Path,
+        ffprobe: Path | None,
+        stem_options,
+    ) -> Path | None:
+        if stem_options is None or stem_options.separator is None:
+            return None
+        duration_ms = end_ms - start_ms
+        mutes_ms = _clip_relative_mutes_ms(edits, start_ms, end_ms)
+        if not mutes_ms:
+            return None
+        try:
+            import soundfile as sf
+
+            from mkv_episode_matcher.core.external_ai import ExternalAIError
+            from mkv_episode_matcher.media.family_audio_stem import (
+                apply_ramped_vocal_mute,
+            )
+
+            sep_tag = (
+                getattr(stem_options.separator, "model_filename", None)
+                or getattr(stem_options.separator, "model", None)
+                or getattr(stem_options.separator, "model_name", None)
+                or type(stem_options.separator).__name__
+            )
+            window_key = hashlib.sha256(
+                f"{session_id}:{start_ms}:{end_ms}:{audio_index}:"
+                f"{stem_options.surround_mode}:{sep_tag}".encode()
+            ).hexdigest()[:24]
+            loaded = self._load_or_separate_preview_stems(
+                stem_dir=self.preview_cache / "stems" / window_key,
+                source=source,
+                start_ms=start_ms,
+                duration_ms=duration_ms,
+                audio_index=audio_index,
+                ffmpeg=ffmpeg,
+                ffprobe=ffprobe,
+                stem_options=stem_options,
+            )
+            if loaded is None:
+                return None
+            orig, voc, inst, sr = loaded
+            mutes_samples = [
+                (
+                    max(0, round(s_ms * sr / 1000)),
+                    min(orig.shape[0], round(e_ms * sr / 1000)),
+                )
+                for s_ms, e_ms in mutes_ms
+            ]
+            mixed = apply_ramped_vocal_mute(
+                voc,
+                inst,
+                orig,
+                mutes_samples,
+                sr,
+                fade_ms=stem_options.fade_ms,
+                boundary_fade_ms=0,
+            )
+            out_wav = self.preview_cache / f"preview-audio-{uuid4().hex[:8]}.wav"
+            sf.write(out_wav, mixed, sr, format="WAV", subtype="FLOAT")
+            return out_wav
+        except (
+            FamilyFilterError,
+            ExternalAIError,
+            OSError,
+            ValueError,
+            RuntimeError,
+            subprocess.SubprocessError,
+        ):
+            return None
+
     def render_preview_clip(
         self,
         session_id: str,
@@ -1822,26 +2025,86 @@ class FamilyReviewStore:
         end_ms: int,
         mode: Literal["original", "edited"],
         ffmpeg: Path,
+        ffprobe: Path | None = None,
+        stem_options=None,
     ) -> Path:
         entry = self._entry(session_id)
-        source_raw = entry.get("source_path")
-        if not source_raw:
-            raise FamilyFilterError("Attach a source MKV path to enable clip previews")
-        source = Path(source_raw)
-        if not source.is_file():
-            raise FamilyFilterError("The attached source MKV is unavailable")
+        source = _require_source_mkv(entry)
         revision, digest = self._load_revision(entry)
         duration = revision.evidence.duration_ms
         if not 0 <= start_ms < end_ms <= duration or end_ms - start_ms > MAX_PREVIEW_MS:
             raise FamilyFilterError("Preview clip must be between 1ms and 45 seconds")
-        cache_key = hashlib.sha256(
-            f"{session_id}:{digest}:{start_ms}:{end_ms}:{mode}".encode()
+        edits = effective_edits(revision)
+        has_mute = bool(_clip_relative_mutes_ms(edits, start_ms, end_ms))
+        want_stem = (
+            mode == "edited"
+            and has_mute
+            and stem_options is not None
+            and stem_options.separator is not None
+        )
+        full_key = hashlib.sha256(
+            f"{session_id}:{digest}:{start_ms}:{end_ms}:{mode}:full".encode()
         ).hexdigest()[:24]
+        stem_key = (
+            hashlib.sha256(
+                f"{session_id}:{digest}:{start_ms}:{end_ms}:{mode}:stem:"
+                f"{stem_options.surround_mode}:{stem_options.fade_ms}".encode()
+            ).hexdigest()[:24]
+            if want_stem
+            else full_key
+        )
         self.preview_cache.mkdir(parents=True, exist_ok=True)
-        cached = self.preview_cache / f"{cache_key}.mp4"
+        early = self.preview_cache / f"{stem_key if want_stem else full_key}.mp4"
+        if early.is_file() and early.stat().st_size > 0:
+            return early
+
+        audio_wav = (
+            self._build_stem_preview_audio(
+                session_id=session_id,
+                source=source,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                audio_index=revision.evidence.audio_stream_index,
+                edits=edits,
+                ffmpeg=ffmpeg,
+                ffprobe=ffprobe,
+                stem_options=stem_options,
+            )
+            if want_stem
+            else None
+        )
+        cached = self.preview_cache / f"{stem_key if audio_wav else full_key}.mp4"
         if cached.is_file() and cached.stat().st_size > 0:
+            if audio_wav is not None:
+                audio_wav.unlink(missing_ok=True)
             return cached
-        partial = self.preview_cache / f"{cache_key}-{uuid4().hex[:6]}.partial.mp4"
+        self._encode_preview_mp4(
+            cached=cached,
+            source=source,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            audio_index=revision.evidence.audio_stream_index,
+            edits=edits,
+            mode=mode,
+            ffmpeg=ffmpeg,
+            audio_wav=audio_wav,
+        )
+        return cached
+
+    def _encode_preview_mp4(
+        self,
+        *,
+        cached: Path,
+        source: Path,
+        start_ms: int,
+        end_ms: int,
+        audio_index: int,
+        edits: tuple[Edit, ...],
+        mode: Literal["original", "edited"],
+        ffmpeg: Path,
+        audio_wav: Path | None,
+    ) -> None:
+        partial = cached.with_name(f"{cached.stem}-{uuid4().hex[:6]}.partial.mp4")
         command = [
             str(ffmpeg),
             *_preview_ffmpeg_args(
@@ -1849,9 +2112,10 @@ class FamilyReviewStore:
                 partial,
                 start_ms=start_ms,
                 end_ms=end_ms,
-                audio_index=revision.evidence.audio_stream_index,
-                edits=effective_edits(revision),
+                audio_index=audio_index,
+                edits=edits,
                 mode=mode,
+                replacement_audio_wav=audio_wav,
             ),
         ]
         try:
@@ -1867,11 +2131,13 @@ class FamilyReviewStore:
         except (OSError, subprocess.TimeoutExpired) as exc:
             partial.unlink(missing_ok=True)
             raise FamilyFilterError("Could not render clip preview") from exc
+        finally:
+            if audio_wav is not None:
+                audio_wav.unlink(missing_ok=True)
         if result.returncode != 0 or not partial.is_file():
             partial.unlink(missing_ok=True)
             raise FamilyFilterError("FFmpeg failed to render the clip preview")
         partial.replace(cached)
-        return cached
 
     def render_waveform(
         self,

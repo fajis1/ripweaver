@@ -40,6 +40,13 @@ interface Config {
     family_analyzer_path?: string;
     family_timing_python?: string;
     family_crisper_snapshot?: string;
+    family_audio_mute_mode?: 'full' | 'stem';
+    family_surround_mute_mode?: 'center_only' | 'full_mix';
+    family_audio_fade_ms?: number;
+    family_audio_sep_python?: string;
+    family_audio_sep_backend?: 'auto' | 'remote' | 'local_onnx_cpu' | 'local_directml' | 'local_cuda' | 'local_demucs';
+    family_audio_sep_model?: string;
+    family_preview_stem_mute?: boolean;
     external_ai_enabled?: boolean;
     external_ai_fallback_local?: boolean;
     external_asr_url?: string;
@@ -49,6 +56,8 @@ interface Config {
     external_ollama_url?: string;
     external_llm_url?: string;
     external_llm_model?: string;
+    external_audio_sep_url?: string;
+    external_audio_sep_model?: string;
     automatic_gemini_ambiguity_fallback: boolean;
     automatic_ai_extra_titles: boolean;
     automatic_organization_enabled: boolean;
@@ -227,6 +236,13 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
         detected: Array<{ label: string; python: string; snapshot: string | null }>;
         timing_install_command: string;
         vision_install_command: string;
+        separator_detected?: Array<{ label: string; python: string; model_dir: string | null }>;
+        separator_install_commands?: {
+            cpu: string;
+            directml: string;
+            cuda: string;
+            coreml: string;
+        };
     } | null>(null);
     const [familySetupNotice, setFamilySetupNotice] = useState('');
     const [checkingFamilySetup, setCheckingFamilySetup] = useState(false);
@@ -235,6 +251,7 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
         asr?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
         ollama?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
         llm?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
+        audio_sep?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
     } | null>(null);
     const [externalAIError, setExternalAIError] = useState('');
 
@@ -251,6 +268,7 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                     external_asr_url: config.external_asr_url || null,
                     external_ollama_url: config.external_ollama_url || null,
                     external_llm_url: config.external_llm_url || null,
+                    external_audio_sep_url: config.external_audio_sep_url || null,
                 }),
             });
             const payload = await response.json();
@@ -918,6 +936,111 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                     </p>
                                     {familySetup && <code className="block select-all break-all rounded bg-black/30 p-2 text-xs">{familySetup.vision_install_command}</code>}
                                 </div>
+                                <div className="space-y-2 border-t border-[var(--border-color)] pt-3">
+                                    <h4 className="font-medium">Vocal-Stem Audio Muting (keep music &amp; SFX)</h4>
+                                    <p className="text-xs text-[var(--text-muted)]">
+                                        Mute only spoken vocals during flagged words while keeping background music and sound effects. Choose an isolated local runtime (ONNX CPU, DirectML for AMD/Intel GPUs, CUDA for NVIDIA GPUs) or a remote CT 101 RoFormer server below.
+                                    </p>
+                                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                                        <label className="block">
+                                            <span className="text-xs text-[var(--text-muted)]">Mute Mode</span>
+                                            <select
+                                                value={config.family_audio_mute_mode || 'stem'}
+                                                onChange={(event) => handleChange('family_audio_mute_mode', event.target.value)}
+                                                className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                            >
+                                                <option value="stem">Vocal-stem mute (keep music &amp; SFX)</option>
+                                                <option value="full">Full-track silence (volume=0)</option>
+                                            </select>
+                                        </label>
+                                        <label className="block">
+                                            <span className="text-xs text-[var(--text-muted)]">Surround Track Strategy</span>
+                                            <select
+                                                value={config.family_surround_mute_mode || 'center_only'}
+                                                onChange={(event) => handleChange('family_surround_mute_mode', event.target.value)}
+                                                className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                            >
+                                                <option value="center_only">Center channel only (fastest, preserves surrounds)</option>
+                                                <option value="full_mix">All non-LFE channels (if dialogue bleeds)</option>
+                                            </select>
+                                        </label>
+                                        <label className="block">
+                                            <span className="text-xs text-[var(--text-muted)]">Separator Engine</span>
+                                            <select
+                                                value={config.family_audio_sep_backend || 'auto'}
+                                                onChange={(event) => handleChange('family_audio_sep_backend', event.target.value)}
+                                                className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                            >
+                                                <option value="auto">Auto (Remote if enabled, else local)</option>
+                                                <option value="remote">Remote RoFormer Server (with local fallback)</option>
+                                                <option value="local_onnx_cpu">Local ONNX CPU (universal, no GPU needed)</option>
+                                                <option value="local_directml">Local DirectML (Windows AMD / Intel GPU)</option>
+                                                <option value="local_cuda">Local CUDA (NVIDIA GPU, strict fp32)</option>
+                                                <option value="local_demucs">Local Demucs (htdemucs fp32)</option>
+                                            </select>
+                                        </label>
+                                        <label className="block">
+                                            <span className="text-xs text-[var(--text-muted)]">Local Separator Model Filename</span>
+                                            <input
+                                                type="text"
+                                                value={config.family_audio_sep_model || 'UVR-MDX-NET-Voc_FT.onnx'}
+                                                onChange={(event) => handleChange('family_audio_sep_model', event.target.value)}
+                                                className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                            />
+                                        </label>
+                                    </div>
+                                    <label className="block">
+                                        <input
+                                            type="checkbox"
+                                            className="mr-3"
+                                            checked={config.family_preview_stem_mute !== false}
+                                            onChange={(event) => handleChange('family_preview_stem_mute', event.target.checked)}
+                                        />
+                                        Use vocal-stem muting inside Family Review &ldquo;Edited (After)&rdquo; clip previews (caches stems per window)
+                                    </label>
+                                    {familySetup?.separator_detected?.map((tool) => (
+                                        <button
+                                            key={tool.python}
+                                            type="button"
+                                            className="btn btn-secondary mr-2"
+                                            onClick={() => {
+                                                setConfig({ ...config, family_audio_sep_python: tool.python });
+                                                setFamilySetupNotice('Audio separator runtime selected. Save Settings to apply.');
+                                            }}
+                                        >
+                                            Use {tool.label}
+                                        </button>
+                                    ))}
+                                    <label className="block">
+                                        Audio separator Python executable
+                                        <input
+                                            type="text"
+                                            value={config.family_audio_sep_python || ''}
+                                            onChange={(event) => handleChange('family_audio_sep_python', event.target.value)}
+                                            className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2"
+                                        />
+                                        {toolErrors.family_audio_sep_python && <span className="block text-xs text-red-400">{toolErrors.family_audio_sep_python}</span>}
+                                    </label>
+                                    {familySetup?.separator_install_commands && (
+                                        <details className="text-xs">
+                                            <summary className="cursor-pointer text-[var(--text-muted)]">Install commands (CPU / AMD DirectML / NVIDIA CUDA)</summary>
+                                            <div className="mt-2 space-y-2">
+                                                <div>
+                                                    <span className="text-[var(--text-muted)]">CPU (universal):</span>
+                                                    <code className="mt-1 block select-all break-all rounded bg-black/30 p-2">{familySetup.separator_install_commands.cpu}</code>
+                                                </div>
+                                                <div>
+                                                    <span className="text-[var(--text-muted)]">Windows AMD / Intel GPU (DirectML):</span>
+                                                    <code className="mt-1 block select-all break-all rounded bg-black/30 p-2">{familySetup.separator_install_commands.directml}</code>
+                                                </div>
+                                                <div>
+                                                    <span className="text-[var(--text-muted)]">NVIDIA GPU (CUDA, fp32):</span>
+                                                    <code className="mt-1 block select-all break-all rounded bg-black/30 p-2">{familySetup.separator_install_commands.cuda}</code>
+                                                </div>
+                                            </div>
+                                        </details>
+                                    )}
+                                </div>
                                 <button type="button" className="btn btn-secondary" disabled={checkingFamilySetup} onClick={() => void checkFamilySetup()}>
                                     {checkingFamilySetup ? 'Checking…' : 'Check Family setup'}
                                 </button>
@@ -1029,6 +1152,26 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                     className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
                                 />
                             </label>
+                            <label className="block">
+                                <span className="text-xs text-[var(--text-muted)]">External Audio Separator URL (optional)</span>
+                                <input
+                                    type="url"
+                                    placeholder="http://127.0.0.1:11440"
+                                    value={config.external_audio_sep_url || ''}
+                                    onChange={(event) => handleChange('external_audio_sep_url', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                />
+                            </label>
+                            <label className="block">
+                                <span className="text-xs text-[var(--text-muted)]">External Separator Model ID</span>
+                                <input
+                                    type="text"
+                                    placeholder="bs-roformer-v1"
+                                    value={config.external_audio_sep_model || 'bs-roformer-v1'}
+                                    onChange={(event) => handleChange('external_audio_sep_model', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                />
+                            </label>
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
                             <button
@@ -1044,10 +1187,10 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                         {externalAIError && <p className="text-xs text-red-300">{externalAIError}</p>}
                         {externalAIStatus && (
                             <div className="space-y-1 rounded-lg border border-[var(--border-color)] bg-black/20 p-2.5 text-xs">
-                                {(['asr', 'ollama', 'llm'] as const).map((key) => {
+                                {(['asr', 'ollama', 'llm', 'audio_sep'] as const).map((key) => {
                                     const entry = externalAIStatus[key];
                                     if (!entry) return null;
-                                    const label = key === 'asr' ? 'ASR' : key === 'ollama' ? 'Ollama' : 'LLM';
+                                    const label = key === 'asr' ? 'ASR' : key === 'ollama' ? 'Ollama' : key === 'llm' ? 'LLM' : 'Audio Sep';
                                     return (
                                         <div key={key} className={entry.reachable ? 'text-emerald-200' : 'text-amber-200'}>
                                             <strong>{label}:</strong>{' '}

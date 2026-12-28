@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import math
 import re
 import subprocess
@@ -946,17 +947,228 @@ class LocalDemucsSeparator:
         return results
 
 
-def build_default_separator(config) -> StemSeparator | None:
-    """Select CT 101 remote RoFormer separator if enabled, else local warm backend."""
-    if getattr(config, "external_ai_enabled", False):
-        remote_url = getattr(config, "external_audio_sep_url", None)
-        if remote_url:
-            model = (
-                getattr(config, "external_audio_sep_model", None) or "bs-roformer-v1"
+class IsolatedAudioSeparator:
+    """Subprocess wrapper around an isolated multi-backend audio-separator venv."""
+
+    def __init__(
+        self,
+        python_path: Path,
+        *,
+        backend: str = "auto",
+        model_filename: str = "UVR-MDX-NET-Voc_FT.onnx",
+        model_dir: Path | None = None,
+        timeout: int = 1800,
+    ) -> None:
+        self.python_path = Path(python_path)
+        self.backend = backend
+        self.model_filename = model_filename
+        self.model_dir = Path(model_dir) if model_dir is not None else None
+        self.timeout = timeout
+
+    def separate(
+        self, audio: np.ndarray, sample_rate: int
+    ) -> tuple[np.ndarray, np.ndarray, int]:
+        return self.separate_batch([(audio, sample_rate)])[0]
+
+    def separate_batch(
+        self, items: list[tuple[np.ndarray, int]]
+    ) -> list[tuple[np.ndarray, np.ndarray, int]]:
+        if not items:
+            return []
+        from mkv_episode_matcher.media.family_setup import (
+            separator_command,
+            tool_environment,
+        )
+
+        cmd_base = separator_command(
+            self.python_path,
+            backend=self.backend,
+            model_filename=self.model_filename,
+            model_dir=self.model_dir,
+        )
+        with TemporaryDirectory(prefix="rw-sep-iso-") as tmp:
+            tmp_dir = Path(tmp)
+            manifest_items: list[dict[str, str]] = []
+            for idx, (audio, sr) in enumerate(items):
+                arr = np.asarray(audio, dtype=np.float32)
+                if arr.ndim == 1:
+                    arr = arr[:, None]
+                in_wav = tmp_dir / f"in_{idx:03d}.wav"
+                voc_wav = tmp_dir / f"voc_{idx:03d}.wav"
+                inst_wav = tmp_dir / f"inst_{idx:03d}.wav"
+                sf.write(in_wav, arr, sr, format="WAV", subtype="FLOAT")
+                manifest_items.append({
+                    "input": str(in_wav),
+                    "vocals": str(voc_wav),
+                    "instrumental": str(inst_wav),
+                })
+            manifest_path = tmp_dir / "manifest.json"
+            manifest_path.write_text(
+                json.dumps({"items": manifest_items}), encoding="utf-8"
             )
-            return RemoteStemSeparator(remote_url, model=model, project_id="ripweaver")
+            cmd = [*cmd_base, "--batch", str(manifest_path)]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=self.timeout,
+                    env=tool_environment(),
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise FamilyFilterError(
+                    f"Isolated audio separator failed ({type(exc).__name__})"
+                ) from exc
+            if proc.returncode:
+                detail = (proc.stderr or "").strip()[:240]
+                raise FamilyFilterError(
+                    f"Isolated audio separator failed (exit {proc.returncode})"
+                    + (f": {detail}" if detail else "")
+                )
+            results: list[tuple[np.ndarray, np.ndarray, int]] = []
+            for entry in manifest_items:
+                voc_path = Path(entry["vocals"])
+                inst_path = Path(entry["instrumental"])
+                if not voc_path.is_file() or not inst_path.is_file():
+                    raise FamilyFilterError(
+                        "Isolated audio separator did not emit both stem WAVs"
+                    )
+                voc, voc_sr = sf.read(voc_path, dtype="float32", always_2d=True)
+                inst, inst_sr = sf.read(inst_path, dtype="float32", always_2d=True)
+                if not np.all(np.isfinite(voc)) or not np.all(np.isfinite(inst)):
+                    raise FamilyFilterError(
+                        "Isolated audio separator emitted non-finite samples"
+                    )
+                if voc_sr != inst_sr:
+                    inst = resample_and_fit(
+                        inst,
+                        inst_sr,
+                        voc_sr,
+                        voc.shape[0],
+                        target_channels=voc.shape[1],
+                    )
+                results.append((voc, inst, int(voc_sr)))
+            return results
+
+
+class FallbackStemSeparator:
+    """Try a primary separator and transparently fall back to a local backend."""
+
+    def __init__(self, primary: StemSeparator, fallback: StemSeparator) -> None:
+        self.primary = primary
+        self.fallback = fallback
+
+    def separate(
+        self, audio: np.ndarray, sample_rate: int
+    ) -> tuple[np.ndarray, np.ndarray, int]:
+        try:
+            return self.primary.separate(audio, sample_rate)
+        except (FamilyFilterError, ExternalAIError, OSError, ValueError):
+            return self.fallback.separate(audio, sample_rate)
+
+    def separate_batch(
+        self, items: list[tuple[np.ndarray, int]]
+    ) -> list[tuple[np.ndarray, np.ndarray, int]]:
+        if not items:
+            return []
+        try:
+            return self.primary.separate_batch(items)
+        except (FamilyFilterError, ExternalAIError, OSError, ValueError):
+            return self.fallback.separate_batch(items)
+
+
+def _resolve_isolated_python(config) -> Path | None:
+    raw = getattr(config, "family_audio_sep_python", None)
+    if raw:
+        candidate = Path(raw)
+        if candidate.is_file():
+            return candidate
+        return None
+    from mkv_episode_matcher.media.family_setup import detected_separator_tools
+
+    tools = detected_separator_tools()
+    if tools and tools[0].get("python"):
+        candidate = Path(str(tools[0]["python"]))
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _build_local_separator(config, *, backend_choice: str) -> StemSeparator | None:
+    model_name = (
+        getattr(config, "family_audio_sep_model", None) or "UVR-MDX-NET-Voc_FT.onnx"
+    )
+    if backend_choice == "local_demucs":
+        if importlib.util.find_spec("demucs") is not None:
+            return LocalDemucsSeparator()
+        return None
+    worker_backend_map = {
+        "local_onnx_cpu": "cpu",
+        "local_directml": "directml",
+        "local_cuda": "cuda",
+        "local_coreml": "coreml",
+        "auto": "auto",
+    }
+    worker_backend = worker_backend_map.get(backend_choice, "auto")
+    iso_python = _resolve_isolated_python(config)
+    if iso_python is not None:
+        return IsolatedAudioSeparator(
+            iso_python,
+            backend=worker_backend,
+            model_filename=model_name,
+        )
     if importlib.util.find_spec("audio_separator") is not None:
-        return LocalAudioSeparator()
+        return LocalAudioSeparator(model_filename=model_name, use_autocast=False)
     if importlib.util.find_spec("demucs") is not None:
         return LocalDemucsSeparator()
     return None
+
+
+def build_default_separator(config) -> StemSeparator | None:
+    """Select separator honoring family_audio_sep_backend and remote fallback."""
+    backend_choice = (
+        str(getattr(config, "family_audio_sep_backend", None) or "auto").strip().lower()
+    )
+    remote_url = getattr(config, "external_audio_sep_url", None)
+    remote_enabled = bool(getattr(config, "external_ai_enabled", False)) and bool(
+        remote_url
+    )
+    fallback_local = bool(getattr(config, "external_ai_fallback_local", True))
+
+    remote_sep: StemSeparator | None = None
+    if remote_url and (remote_enabled or backend_choice == "remote"):
+        remote_model = (
+            getattr(config, "external_audio_sep_model", None) or "bs-roformer-v1"
+        )
+        remote_sep = RemoteStemSeparator(
+            str(remote_url), model=remote_model, project_id="ripweaver"
+        )
+
+    if backend_choice == "remote":
+        if remote_sep is None:
+            return None
+        if fallback_local:
+            local_fb = _build_local_separator(config, backend_choice="auto")
+            if local_fb is not None:
+                return FallbackStemSeparator(remote_sep, local_fb)
+        return remote_sep
+
+    if backend_choice in (
+        "local_onnx_cpu",
+        "local_directml",
+        "local_cuda",
+        "local_coreml",
+        "local_demucs",
+    ):
+        return _build_local_separator(config, backend_choice=backend_choice)
+
+    # "auto": prefer enabled remote RoFormer with local fallback, else local backend.
+    local_sep = _build_local_separator(config, backend_choice="auto")
+    if remote_sep is not None:
+        if fallback_local and local_sep is not None:
+            return FallbackStemSeparator(remote_sep, local_sep)
+        return remote_sep
+    return local_sep

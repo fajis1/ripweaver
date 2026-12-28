@@ -624,3 +624,89 @@ def test_prepare_stem_falls_back_gracefully_when_separator_fails(tmp_path):
     )
     assert result.used_stem_separation is False
     assert result.fallback_reason is not None
+
+
+def test_fallback_stem_separator_uses_local_when_primary_fails():
+    from mkv_episode_matcher.media.family_audio_stem import FallbackStemSeparator
+
+    calls = []
+
+    class _FailingPrimary:
+        def separate(self, audio, sample_rate):
+            calls.append("primary")
+            raise OSError("remote down")
+
+        def separate_batch(self, items):
+            calls.append("primary_batch")
+            raise OSError("remote down")
+
+    class _GoodFallback:
+        def separate(self, audio, sample_rate):
+            calls.append("fallback")
+            return audio * 0.5, audio * 0.5, sample_rate
+
+        def separate_batch(self, items):
+            calls.append("fallback_batch")
+            return [(a * 0.5, a * 0.5, sr) for a, sr in items]
+
+    sep = FallbackStemSeparator(_FailingPrimary(), _GoodFallback())
+    clip = np.ones((200, 1), dtype=np.float32)
+    voc, inst, sr = sep.separate(clip, 48_000)
+    assert sr == 48_000
+    assert np.allclose(voc, 0.5)
+    assert np.allclose(inst, 0.5)
+    batch = sep.separate_batch([(clip, 48_000), (clip, 48_000)])
+    assert len(batch) == 2
+    assert calls == ["primary", "fallback", "primary_batch", "fallback_batch"]
+
+
+def test_build_default_separator_honors_backend_modes(tmp_path):
+    from types import SimpleNamespace
+
+    from mkv_episode_matcher.media.family_audio_stem import (
+        FallbackStemSeparator,
+        IsolatedAudioSeparator,
+        RemoteStemSeparator,
+        build_default_separator,
+    )
+
+    fake_py = tmp_path / "python.exe"
+    fake_py.write_bytes(b"")
+
+    cfg_cpu = SimpleNamespace(
+        family_audio_sep_backend="local_onnx_cpu",
+        family_audio_sep_python=fake_py,
+        family_audio_sep_model="UVR-MDX-NET-Voc_FT.onnx",
+        external_ai_enabled=True,
+        external_audio_sep_url="http://127.0.0.1:11440",
+        external_audio_sep_model="bs-roformer-v1",
+        external_ai_fallback_local=True,
+    )
+    sep_cpu = build_default_separator(cfg_cpu)
+    assert isinstance(sep_cpu, IsolatedAudioSeparator)
+    assert sep_cpu.backend == "cpu"
+
+    cfg_dml = SimpleNamespace(**{
+        **cfg_cpu.__dict__,
+        "family_audio_sep_backend": "local_directml",
+    })
+    sep_dml = build_default_separator(cfg_dml)
+    assert isinstance(sep_dml, IsolatedAudioSeparator)
+    assert sep_dml.backend == "directml"
+
+    cfg_auto_fb = SimpleNamespace(**{
+        **cfg_cpu.__dict__,
+        "family_audio_sep_backend": "auto",
+    })
+    sep_auto = build_default_separator(cfg_auto_fb)
+    assert isinstance(sep_auto, FallbackStemSeparator)
+    assert isinstance(sep_auto.primary, RemoteStemSeparator)
+    assert isinstance(sep_auto.fallback, IsolatedAudioSeparator)
+
+    cfg_remote_only = SimpleNamespace(**{
+        **cfg_cpu.__dict__,
+        "family_audio_sep_backend": "remote",
+        "external_ai_fallback_local": False,
+    })
+    sep_remote = build_default_separator(cfg_remote_only)
+    assert isinstance(sep_remote, RemoteStemSeparator)
