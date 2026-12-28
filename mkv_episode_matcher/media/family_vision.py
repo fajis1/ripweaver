@@ -147,11 +147,30 @@ class LocalVision:
             raise FamilyFilterError(
                 "The local model did not return complete timed findings"
             ) from exc
-        _validate_indices(findings.scenes, len(frames))
-        _validate_indices(findings.dialogue, len(words))
-        return findings
+        return WindowFindings(
+            dialogue=_sanitize_indices(findings.dialogue, len(words)),
+            scenes=_sanitize_indices(findings.scenes, len(frames)),
+        )
 
 
-def _validate_indices(ranges: tuple[Candidate, ...], limit: int) -> None:
-    if any(part.first > part.last or part.last >= limit for part in ranges):
-        raise FamilyFilterError("The local model returned an out-of-range finding")
+def _sanitize_indices(
+    ranges: tuple[Candidate, ...], limit: int
+) -> tuple[Candidate, ...]:
+    if limit <= 0:
+        return ()
+    cleaned: list[Candidate] = []
+    for part in ranges:
+        first, last = part.first, part.last
+        clamped = False
+        if first > last:
+            first, last = last, first
+            clamped = True
+        if first >= limit:
+            continue
+        if last >= limit:
+            last = limit - 1
+            clamped = True
+        cleaned.append(
+            Candidate(first=first, last=last, uncertain=part.uncertain or clamped)
+        )
+    return tuple(cleaned)

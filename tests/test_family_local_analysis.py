@@ -762,3 +762,92 @@ def test_scan_vision_retry_and_chunk_checkpoint_resume(tmp_path, monkeypatch):
     assert classify_calls["count"] == 0
     assert f2 == f1
     assert words_2 == words_1
+
+
+def test_sanitize_vision_indices_clamps_swaps_and_drops():
+    from mkv_episode_matcher.media.family_vision import _sanitize_indices
+
+    # Empty input drops all hallucinated ranges.
+    assert _sanitize_indices((Candidate(first=0, last=0, uncertain=False),), 0) == ()
+
+    # Off-by-one last gets clamped and marked uncertain; inverted swaps and marks uncertain;
+    # completely out-of-range gets dropped.
+    raw = (
+        Candidate(first=0, last=2, uncertain=False),
+        Candidate(first=1, last=3, uncertain=False),
+        Candidate(first=2, last=1, uncertain=False),
+        Candidate(first=5, last=6, uncertain=False),
+    )
+    sanitized = _sanitize_indices(raw, 3)
+    assert sanitized == (
+        Candidate(first=0, last=2, uncertain=False),
+        Candidate(first=1, last=2, uncertain=True),
+        Candidate(first=1, last=2, uncertain=True),
+    )
+
+
+def test_align_clip_clamps_boundary_straddle_and_tighten_falls_back(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(family_local_analysis, "_REMOTE_RETRY_DELAYS", (0.0,))
+    monkeypatch.setattr(family_local_analysis, "_extract", lambda *a, **k: None)
+    attempt = tmp_path / "attempt"
+    attempt.mkdir()
+
+    # Simulate exact Dark of the Moon boundary: window 209920..226850ms, word ends at 227100ms,
+    # and remote aligner overshoots clip end by 80ms.
+    left, right = 209_920, 226_850
+    clip_sec = (right - left) / 1000.0
+    straddle_words = [
+        TimedWord("hello", 210_000, 210_400, False),
+        TimedWord("world", 226_400, 227_100, False),
+    ]
+    seen_relative: list[list[dict[str, object]]] = []
+
+    def fake_align(_url, _wav, rel, **_kw):
+        seen_relative.append(rel)
+        return [
+            {"text": "hello", "start": 0.08, "end": 0.45, "aligned": True},
+            {"text": "world", "start": 16.48, "end": clip_sec + 0.08, "aligned": True},
+        ]
+
+    monkeypatch.setattr(family_local_analysis, "align_remote_audio", fake_align)
+    analysis = LocalMovieAnalysis(
+        ffmpeg=Path("ffmpeg"),
+        timing_python=None,
+        stop=threading.Event(),
+        remote_asr_url="http://127.0.0.1:11438",
+        fallback_local=False,
+    )
+    aligned = analysis._align_clip(
+        None,
+        Path("movie.mkv"),
+        attempt,
+        left=left,
+        right=right,
+        clip_words=straddle_words,
+        audio_index=1,
+        deadline=time.monotonic() + 60,
+    )
+    assert seen_relative[0][-1]["end"] <= clip_sec
+    assert len(aligned) == 2
+    assert aligned[-1].end_ms <= right
+
+    # _tighten_hits preserves original unaligned words instead of crashing the movie scan.
+    monkeypatch.setattr(
+        analysis,
+        "_align_range",
+        lambda *_a, **_kw: (_ for _ in ()).throw(FamilyFilterError("bad single clip")),
+    )
+    kept = analysis._tighten_hits(
+        None,
+        Path("movie.mkv"),
+        attempt,
+        words=straddle_words,
+        nearby_indices=[0, 1],
+        hits=(Candidate(first=0, last=0, uncertain=False),),
+        duration=300_000,
+        audio_index=1,
+        deadline=time.monotonic() + 60,
+    )
+    assert kept == straddle_words

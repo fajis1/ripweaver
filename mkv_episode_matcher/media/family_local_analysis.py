@@ -49,6 +49,45 @@ _REMOTE_RETRY_DELAYS: tuple[float, ...] = (3.0, 10.0)
 _VISION_RETRY_DELAYS: tuple[float, ...] = (5.0, 15.0)
 
 
+def _clamp_remote_words(
+    rows: list[dict[str, object]],
+    clip_sec: float,
+    *,
+    max_overshoot: float = 0.5,
+) -> list[dict[str, object]]:
+    """Clamp minor codec/boundary overshoot (<= 0.5s) while leaving wild errors intact."""
+    clamped: list[dict[str, object]] = []
+    prev_start = 0.0
+    for row in rows:
+        raw_start = row.get("start")
+        raw_end = row.get("end")
+        if (
+            isinstance(raw_start, bool)
+            or isinstance(raw_end, bool)
+            or not isinstance(raw_start, int | float)
+            or not isinstance(raw_end, int | float)
+        ):
+            clamped.append(dict(row))
+            continue
+        start = float(raw_start)
+        end = float(raw_end)
+        if not (math.isfinite(start) and math.isfinite(end)):
+            clamped.append(dict(row))
+            continue
+        if end > clip_sec + max_overshoot or start > clip_sec + max_overshoot:
+            # Leave wildly out-of-range timings untouched so _read_words rejects them.
+            clamped.append(dict(row))
+            continue
+        start = min(clip_sec, max(prev_start, start))
+        end = min(clip_sec, max(start, end))
+        updated = dict(row)
+        updated["start"] = start
+        updated["end"] = end
+        clamped.append(updated)
+        prev_start = start
+    return clamped
+
+
 def _write_scan_chunk_checkpoint(
     path: Path, findings: list[Finding], words: list[TimedWord]
 ) -> None:
@@ -652,15 +691,18 @@ class LocalMovieAnalysis:
                             project_id="ripweaver",
                             timeout=300.0,
                         )
-                        serialized = [
-                            {
-                                "text": row["text"],
-                                "start": row["start"],
-                                "end": row["end"],
-                                "aligned": False,
-                            }
-                            for row in remote["words"]
-                        ]
+                        serialized = _clamp_remote_words(
+                            [
+                                {
+                                    "text": row["text"],
+                                    "start": row["start"],
+                                    "end": row["end"],
+                                    "aligned": False,
+                                }
+                                for row in remote["words"]
+                            ],
+                            max(0.0, (right - left) / 1000.0),
+                        )
                         timed.write_text(json.dumps(serialized), encoding="utf-8")
                         words = _read_words(timed, left, right)
                         break
@@ -844,16 +886,21 @@ class LocalMovieAnalysis:
             words[selected[-1]].end_ms + SCAN_ALIGN_PADDING_MS,
             left + MAX_ALIGN_CLIP_MS,
         )
-        return self._align_range(
-            timing,
-            source,
-            attempt,
-            words=words,
-            left=left,
-            right=right,
-            audio_index=audio_index,
-            deadline=deadline,
-        )
+        try:
+            return self._align_range(
+                timing,
+                source,
+                attempt,
+                words=words,
+                left=left,
+                right=right,
+                audio_index=audio_index,
+                deadline=deadline,
+            )
+        except FamilyFilterError:
+            # Keep unaligned words (conservatively marked uncertain with wider padding)
+            # instead of aborting an entire multi-hour movie scan on one alignment clip.
+            return words
 
     def _align_range(
         self,
@@ -991,27 +1038,36 @@ class LocalMovieAnalysis:
         deadline: float,
     ) -> list[TimedWord]:
         self._check_stop(deadline)
-        relative = [
-            {
+        clip_sec = max(0.0, (right - left) / 1000.0)
+        relative: list[dict[str, object]] = []
+        prev_rel_start = 0.0
+        for word in clip_words:
+            rel_start = min(
+                clip_sec, max(prev_rel_start, (word.start_ms - left) / 1000.0)
+            )
+            rel_end = min(clip_sec, max(rel_start, (word.end_ms - left) / 1000.0))
+            relative.append({
                 "text": word.text,
-                "start": max(0.0, (word.start_ms - left) / 1000),
-                "end": max(0.0, (word.end_ms - left) / 1000),
+                "start": rel_start,
+                "end": rel_end,
                 "aligned": word.aligned,
-            }
-            for word in clip_words
-        ]
+            })
+            prev_rel_start = rel_start
         with TemporaryDirectory(prefix="align-", dir=attempt) as working:
             wav, timed = Path(working) / "input.wav", Path(working) / "words.json"
             self._extract_audio(source, left, right, audio_index, wav)
             if self.remote_asr_url and self.remote_align_enabled:
                 for attempt_idx in range(len(_REMOTE_RETRY_DELAYS) + 1):
                     try:
-                        aligned_rows = align_remote_audio(
-                            self.remote_asr_url,
-                            wav,
-                            relative,
-                            project_id="ripweaver",
-                            timeout=300.0,
+                        aligned_rows = _clamp_remote_words(
+                            align_remote_audio(
+                                self.remote_asr_url,
+                                wav,
+                                relative,
+                                project_id="ripweaver",
+                                timeout=300.0,
+                            ),
+                            clip_sec,
                         )
                         timed.write_text(json.dumps(aligned_rows), encoding="utf-8")
                         return _read_words(timed, left, right)
