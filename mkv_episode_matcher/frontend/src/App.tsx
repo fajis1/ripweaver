@@ -51,6 +51,7 @@ function App() {
   // Disc processing is the primary workflow. The legacy folder matcher remains
   // available from the Library Scan navigation item.
   const [currentView, setCurrentView] = useState('rip-pipeline');
+  const [focusQueueMediaId, setFocusQueueMediaId] = useState<string | null>(null);
   const [workflowState, setWorkflowState] = useState<WorkflowState>('IDLE');
   const [scannedFiles, setScannedFiles] = useState<ScannedFile[]>([]);
   const [jobId, setJobId] = useState<string | null>(null);
@@ -337,11 +338,27 @@ function App() {
   // Render content based on view
   const renderContent = () => {
     if (currentView === 'rip-pipeline') {
-      return <RipPipelineView onOpenSettings={() => setCurrentView('settings')} />;
+      return (
+        <RipPipelineView
+          onOpenSettings={() => setCurrentView('settings')}
+          onOpenQueue={(mediaId?: string) => {
+            setFocusQueueMediaId(mediaId ?? null);
+            setCurrentView('pipeline-queue');
+          }}
+        />
+      );
     }
 
     if (currentView === 'pipeline-queue') {
-      return <RipPipelineView queueOnly onOpenSettings={() => setCurrentView('settings')} onOpenDashboard={() => setCurrentView('rip-pipeline')} />;
+      return (
+        <RipPipelineView
+          queueOnly
+          focusMediaId={focusQueueMediaId}
+          onFocusMediaHandled={() => setFocusQueueMediaId(null)}
+          onOpenSettings={() => setCurrentView('settings')}
+          onOpenDashboard={() => setCurrentView('rip-pipeline')}
+        />
+      );
     }
 
     if (currentView === 'pipeline-errors') {

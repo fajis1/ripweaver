@@ -986,11 +986,14 @@ const pipelineStageClass = (item: PipelineQueueItem, stage: typeof pipelineStage
 interface RipPipelineViewProps {
   onOpenSettings?: () => void;
   onOpenDashboard?: () => void;
+  onOpenQueue?: (mediaId?: string) => void;
+  focusMediaId?: string | null;
+  onFocusMediaHandled?: () => void;
   queueOnly?: boolean;
   attentionOnly?: boolean;
 }
 
-const RipPipelineView = ({ onOpenSettings, onOpenDashboard, queueOnly = false, attentionOnly = false }: RipPipelineViewProps) => {
+const RipPipelineView = ({ onOpenSettings, onOpenDashboard, onOpenQueue, focusMediaId = null, onFocusMediaHandled, queueOnly = false, attentionOnly = false }: RipPipelineViewProps) => {
   const [reportText, setReportText] = useState('');
   const [seriesName, setSeriesName] = useState('');
   const [season, setSeason] = useState('1');
@@ -3172,9 +3175,11 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
       const preparedMatchingScope = pipelineQueue?.disc_matching_scopes?.find((scope) => (
         discFingerprint && scope.disc_fingerprint === discFingerprint
       ));
+      const recoveryIndexes = preparedRecoveryScope?.required_title_indexes;
+      const matchingIndexes = preparedMatchingScope?.relevant_title_indexes;
       const expectedTitleIndexes = new Set(
-        preparedRecoveryScope?.required_title_indexes
-        ?? preparedMatchingScope?.relevant_title_indexes
+        (recoveryIndexes && recoveryIndexes.length > 0 ? recoveryIndexes : undefined)
+        ?? (matchingIndexes && matchingIndexes.length > 0 ? matchingIndexes : undefined)
         ?? job?.preview?.jobs
           .filter((item) => item.drive_index === drive.drive_index)
           .map((item) => item.title_index)
@@ -3468,6 +3473,44 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
     .filter((item) => !showLikelyRemovableOnly || item.likely_removable)
     .sort((left, right) => Number(right.likely_removable) - Number(left.likely_removable));
   const visibleAttentionDiscGroups = attentionOnly ? attentionDiscGroups(visiblePipelineItems) : [];
+
+  useEffect(() => {
+    if (!queueOnly || !focusMediaId || !pipelineQueue) return;
+    const match = visiblePipelineItems.find((item) => item.media_id === focusMediaId);
+    if (!match) return;
+    let groupKey = 'Other';
+    if (queueGroupBy === 'disc') {
+      groupKey = match.disc_fingerprint ? `Disc: ${match.disc_fingerprint}` : (match.media_id.startsWith('triage') ? 'Triage (Loose Files)' : 'Unknown Disc');
+    } else if (queueGroupBy === 'status') {
+      if (match.state === 'review_required' || match.state === 'failed') groupKey = 'Needs Human Intervention';
+      else if (match.state === 'running') groupKey = 'Currently Processing';
+      else if (match.state === 'queued') groupKey = 'Queued';
+      else if (match.state === 'completed') groupKey = 'Completed';
+    } else if (queueGroupBy === 'error') {
+      if (match.state !== 'review_required' && match.state !== 'failed') groupKey = 'Running smoothly';
+      else if (match.review_code?.includes('match') || match.review_code?.includes('identify')) groupKey = 'Matching / Naming Errors';
+      else if (match.review_code?.includes('transcode') || match.review_code?.includes('HandBrake')) groupKey = 'Encoding Errors';
+      else if (match.review_code) groupKey = `Error: ${match.review_code}`;
+      else groupKey = 'Unknown Errors';
+    } else if (queueGroupBy === 'folder') {
+      groupKey = match.media_id.startsWith('triage') ? 'Media Triage Folder' : (match.location_relative ? `Folder: ${match.location_relative.split('/')[0]}` : 'MakeMKV Rips');
+    }
+    setExpandedGroups((current) => {
+      if (current.has(groupKey)) return current;
+      const next = new Set(current);
+      next.add(groupKey);
+      return next;
+    });
+    const timer = window.setTimeout(() => {
+      const element = document.getElementById(pipelineItemElementId(focusMediaId));
+      if (element) {
+        element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        element.focus({ preventScroll: true });
+      }
+      onFocusMediaHandled?.();
+    }, 80);
+    return () => window.clearTimeout(timer);
+  }, [focusMediaId, onFocusMediaHandled, pipelineQueue, queueGroupBy, queueOnly, visiblePipelineItems]);
 
     // Build groups for queueOnly mode based on queueGroupBy
     const getQueueGroups = (): AttentionDiscGroup[] => {
@@ -4920,6 +4963,17 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                                 </div>
                               )}
                               {item.short_title && <div className="mt-2">{renderShortTitleReview(item)}</div>}
+                              {!skipped && ['queued', 'running'].includes(item.state) && onOpenQueue && (
+                                <button
+                                  type="button"
+                                  className="btn btn-primary mt-2 text-xs"
+                                  onClick={() => onOpenQueue(item.media_id)}
+                                >
+                                  {item.stage === 'transcode'
+                                    ? 'View transcode progress in Queue'
+                                    : `View ${item.stage} progress in Queue`}
+                                </button>
+                              )}
                               {!skipped && item.state === 'review_required' && job && (
                                 <button type="button" className="btn btn-secondary mt-2 text-xs" onClick={() => selectDriveJob(job, pipelineItemElementId(item.media_id))}>Open review</button>
                               )}
