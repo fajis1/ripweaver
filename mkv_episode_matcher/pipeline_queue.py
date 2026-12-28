@@ -327,6 +327,30 @@ def enqueue_verified_rip_results(  # noqa: C901
     queued: list[QueuedPipelineItem] = []
     for job in jobs:
         result = results_by_id[job.job_id]
+        if result.output_count == 0 and result.output_bytes == 0:
+            identity_override = (identity_overrides or {}).get(job.job_id)
+            basename_match = _RIP_BASENAME.fullmatch(job.output_basename or "")
+            skip_fp: str | None = None
+            skip_idx: int | None = None
+            if identity_override is not None:
+                skip_fp, skip_idx = identity_override
+            elif basename_match is not None:
+                skip_fp = basename_match.group(1)
+                skip_idx = int(basename_match.group(2))
+            if isinstance(skip_fp, str) and isinstance(skip_idx, int):
+                reviewed_skip = store.title_dispositions(skip_fp).get(skip_idx)
+                if (reviewed_skip or {}).get("disposition") != "include":
+                    skip_reason = (
+                        "short_title_auto_deleted"
+                        if (
+                            auto_delete_short_rip_seconds > 0
+                            and job.duration_seconds is not None
+                            and 0 <= job.duration_seconds < auto_delete_short_rip_seconds
+                        )
+                        else "likely_disc_menu"
+                    )
+                    store.remember_title_skip(skip_fp, skip_idx, reason=skip_reason)
+            continue
         source = resolve_final_output(output_root, job)
         if source is None:
             if job.output_basename is None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,6 +41,7 @@ class RipExecutionOptions:
     timeout_seconds: int = 7200
     max_drives: int | None = None
     physical_disc_execution_enabled: bool = True
+    ignore_short_failures_under_seconds: int = 0
 
 
 class _PipelineHandoff:
@@ -165,18 +167,32 @@ class ProductionRipExecutor:
         expected_ids = {job.job_id for job in bound.manifest.jobs}
         handoff = _PipelineHandoff(bound, expected_ids, self.completion_sink)
 
+        kwargs: dict[str, object] = {
+            "batch_plans": bound.batch_plans,
+            "timeout_seconds": self.options.timeout_seconds,
+            "cancel_file": run_directory / "STOP",
+            "max_drives": self.options.max_drives,
+            "on_event": self.progress_sink,
+            "on_result": handoff.offer,
+        }
+        if self.options.ignore_short_failures_under_seconds > 0:
+            try:
+                params = inspect.signature(self.queue_runner).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "ignore_short_failures_under_seconds" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                kwargs["ignore_short_failures_under_seconds"] = (
+                    self.options.ignore_short_failures_under_seconds
+                )
         try:
             results = self.queue_runner(
                 executable,
                 bound.output_root,
                 bound.manifest.jobs,
                 run_directory,
-                batch_plans=bound.batch_plans,
-                timeout_seconds=self.options.timeout_seconds,
-                cancel_file=run_directory / "STOP",
-                max_drives=self.options.max_drives,
-                on_event=self.progress_sink,
-                on_result=handoff.offer,
+                **kwargs,
             )
         except ParallelRipError as exc:
             completed_results = list(exc.completed_results)

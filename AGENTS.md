@@ -46,7 +46,11 @@ These rules are non-negotiable:
   including 0-second menu clips) on 2026-12-27. This applies strictly to
   verified rip staging MKVs inside the configured rip output root and must never
   touch Media Triage (`triage-`) files, media-library files, or titles with an
-  explicit `include` disposition.
+  explicit `include` disposition. Failure, truncation, or absence of titles
+  shorter than `auto_delete_short_rip_seconds` (default 60 seconds, including
+  0-second menu clips) must not fail a single-open batch or per-title rip as
+  long as every title at or above that threshold (and every unknown-duration
+  title) verifies cleanly.
 - TV staging must preserve matcher context:
   `TV Shows/<Canonical Series>/Season XX/<isolated disc/title staging>`.
   The matcher must search ancestor folders for season context. A box-set volume

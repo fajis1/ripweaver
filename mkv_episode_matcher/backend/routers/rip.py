@@ -5267,6 +5267,11 @@ def execute_rip_job(
                 # exact-count, separately confirmed API boundary. The queue
                 # chooses one single-open operation per eligible drive.
                 physical_disc_execution_enabled=True,
+                ignore_short_failures_under_seconds=getattr(
+                    config,
+                    "auto_delete_short_rip_seconds",
+                    DEFAULT_AUTO_DELETE_SHORT_RIP_SECONDS,
+                ),
             ),
             queue_runner=queue_runner,
             completion_sink=enqueue_results,

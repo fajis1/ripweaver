@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from datetime import datetime
 from pathlib import Path
 from threading import Lock
 
+from mkv_episode_matcher.core.datetime_compat import UTC
 from mkv_episode_matcher.disc.batch_ripper import (
     SingleOpenBatchPlan,
     run_single_open_batch,
@@ -67,6 +70,16 @@ def _group_and_validate(
     return job_list, jobs_by_drive
 
 
+def _accepts_kwarg(fn: Callable[..., object], name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+
+
 def _run_drive(
     executable: Path,
     output_root: Path,
@@ -81,6 +94,7 @@ def _run_drive(
     on_result: ResultSink | None,
     job_runner: JobRunner,
     batch_runner: BatchRunner,
+    ignore_short_failures_under_seconds: int = 0,
 ) -> list[RipResult]:
     def publish(result: RipResult) -> None:
         if on_result is None:
@@ -102,14 +116,23 @@ def _run_drive(
             job_count=len(drive_jobs),
             minimum_length_seconds=batch_plan.minimum_length_seconds,
         )
+        batch_kwargs: dict[str, object] = {
+            "timeout_seconds": timeout_seconds,
+            "cancel_file": cancel_file,
+            "on_event": on_event,
+        }
+        if ignore_short_failures_under_seconds > 0 and _accepts_kwarg(
+            batch_runner, "ignore_short_failures_under_seconds"
+        ):
+            batch_kwargs["ignore_short_failures_under_seconds"] = (
+                ignore_short_failures_under_seconds
+            )
         results = batch_runner(
             executable,
             output_root,
             batch_plan,
             event_log,
-            timeout_seconds=timeout_seconds,
-            cancel_file=cancel_file,
-            on_event=on_event,
+            **batch_kwargs,
         )
         # A single-open batch is publishable only after the adapter verifies the
         # complete isolated output set. At that point each MKV can enter the
@@ -126,15 +149,41 @@ def _run_drive(
     )
     results: list[RipResult] = []
     for job in drive_jobs:
-        result = job_runner(
-            executable,
-            output_root,
-            job,
-            event_log,
-            timeout_seconds=timeout_seconds,
-            cancel_file=cancel_file,
-            on_event=on_event,
+        is_short = (
+            ignore_short_failures_under_seconds > 0
+            and job.duration_seconds is not None
+            and 0 <= job.duration_seconds < ignore_short_failures_under_seconds
         )
+        try:
+            result = job_runner(
+                executable,
+                output_root,
+                job,
+                event_log,
+                timeout_seconds=timeout_seconds,
+                cancel_file=cancel_file,
+                on_event=on_event,
+            )
+        except RipError as exc:
+            if not is_short:
+                raise
+            event_log.write(
+                "short_title_rip_failure_ignored",
+                job_id=job.job_id,
+                title_index=job.title_index,
+                duration_seconds=job.duration_seconds,
+                error_type=type(exc).__name__,
+            )
+            now = datetime.now(UTC).isoformat()
+            result = RipResult(
+                job_id=job.job_id,
+                return_code=0,
+                output_count=0,
+                output_bytes=0,
+                warning_count=0,
+                started_at=now,
+                finished_at=now,
+            )
         results.append(result)
         publish(result)
     return results
@@ -153,6 +202,7 @@ def run_auto_rip_queue(
     on_result: ResultSink | None = None,
     job_runner: JobRunner = run_rip_job,
     batch_runner: BatchRunner = run_single_open_batch,
+    ignore_short_failures_under_seconds: int = 0,
 ) -> list[RipResult]:
     """Run drives sequentially, selecting one safe strategy for each drive."""
 
@@ -181,6 +231,9 @@ def run_auto_rip_queue(
                         on_result=on_result,
                         job_runner=job_runner,
                         batch_runner=batch_runner,
+                        ignore_short_failures_under_seconds=(
+                            ignore_short_failures_under_seconds
+                        ),
                     )
                 )
         except RipError as exc:
@@ -208,6 +261,7 @@ def run_parallel_auto_rip_queue(
     on_result: ResultSink | None = None,
     job_runner: JobRunner = run_rip_job,
     batch_runner: BatchRunner = run_single_open_batch,
+    ignore_short_failures_under_seconds: int = 0,
 ) -> list[RipResult]:
     """Run one isolated worker per drive with a preselected safe strategy."""
 
@@ -264,6 +318,9 @@ def run_parallel_auto_rip_queue(
                     on_result=record_result,
                     job_runner=job_runner,
                     batch_runner=batch_runner,
+                    ignore_short_failures_under_seconds=(
+                        ignore_short_failures_under_seconds
+                    ),
                 )
                 drive_log.write(
                     "drive_worker_completed",
