@@ -427,3 +427,41 @@ def test_resolve_guided_advisory_reads_gemini_primary_and_merges_dtdd():
     assert "Dorm scene" in cues
     assert "Are there sexual scenes" in cues
     assert "Carly stairs scene" in cues
+
+
+def test_tool_catalog_includes_local_vision_scout_and_isolated_worker(tmp_path: Path):
+    from mkv_episode_matcher.backend.tool_installer import (
+        TOOL_CATALOG,
+        ToolInstallManager,
+    )
+    from mkv_episode_matcher.media.family_vision_scout import LocalOnnxVisionScout
+
+    ids = {spec.tool_id for spec in TOOL_CATALOG}
+    assert "family_vision_scout_cpu" in ids
+    catalog = ToolInstallManager().get_catalog({})
+    assert "vision_scout_installed" in catalog["family_runtimes"]
+
+    fake_py = tmp_path / "python.exe"
+    fake_py.write_bytes(b"")
+    frame = tmp_path / "frame.jpg"
+    frame.write_bytes(b"\xff\xd8jpg")
+    scout = LocalOnnxVisionScout(nudenet_threshold=0.45, python_path=fake_py)
+    assert LocalOnnxVisionScout.is_available(fake_py) is True
+
+    fake_proc = SimpleNamespace(
+        returncode=0,
+        stdout=json.dumps([{"index": 0, "score": 0.72, "label": "buttocks_exposed"}]),
+    )
+    with patch(
+        "mkv_episode_matcher.media.family_vision_scout.subprocess.run",
+        return_value=fake_proc,
+    ) as run_mock:
+        hits = scout.score_frames([(frame, 12_000)])
+    assert hits == [
+        ScoutFrameHit(
+            frame_index=0, timestamp_ms=12_000, score=0.72, reason="buttocks_exposed"
+        )
+    ]
+    cmd = run_mock.call_args.args[0]
+    assert "--score-manifest" in cmd
+    assert str(fake_py) == cmd[0]

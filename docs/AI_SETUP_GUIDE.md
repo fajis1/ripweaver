@@ -130,14 +130,35 @@ If the user wants automated profanity/scene review:
    - Local desktop default: `ollama pull qwen3-vl:4b-instruct`
    - Dedicated GPU server (recommended when VRAM allows): `qwen3-vl:8b-instruct`
 3. **Scan speed mode (Global Default → Per-Disc → Per-Video / Entire-Disc):**
-   - `split_dialogue_vision` *(Recommended on dedicated GPU servers)*: Runs
-     Pass 1 audio warm → Pass 2 text-only dialogue → Pass 3 single-pass
-     changing-frame vision (~4–6× faster, zero model swapping).
+   - `guided_vision` *(Fastest visual)*: Uses opt-in title/year advisory hints
+     (Gemini Google Search Parents Guide, DoesTheDogDie, AngelFin JSON, or
+     offline pasted bullets) + optional fast Vision Scout (NudeNet / SigLIP) to
+     run **1 fps** vision only on flagged/anchored windows (with a configurable
+     coarse-to-fine safety net fallback).
+   - `coarse_to_fine` *(100% local, no internet)*: Sweeps with a fast Vision
+     Scout (if installed/configured) or a coarse Ollama pass (default 1 frame /
+     12s) and zooms in at **1 fps** on flagged scenes.
+   - `split_dialogue_vision` *(Recommended on dedicated GPU servers without
+     Vision Scout)*: Runs Pass 1 audio warm → Pass 2 text-only dialogue → Pass 3
+     single-pass changing-frame vision (~4–6× faster, zero model swapping).
    - `balanced`: 1 frame / 2s + static/dark frame dedup (~2–3× faster).
    - `fast_vision`: 1 frame / 3s + static/dark frame dedup (~3–4× faster).
    - `audio_only`: Dialogue review only, no video frames (~40 min/movie).
    - `thorough`: 1 frame / 1s, every frame (slowest).
-4. **Vocal-stem muting (mutes flagged words while keeping music & SFX):**
+4. **Optional Guided Vision sources & Vision Scout pre-filter:**
+   - **Gemini Parents Guide lookup (title & year only):** Get a free API key at
+     <https://aistudio.google.com/app/apikey> and enable inside **Settings →
+     Family Planning**. No video, transcript, or local path is sent.
+   - **DoesTheDogDie community triggers (title & year only):** Get a free API
+     key at <https://www.doesthedogdie.com/profile> and save it in **Settings →
+     Family Planning** (stored only in local `.env`).
+   - **AngelFin community filters (offline import):** Download filter JSONs from
+     <https://angelfin.media> (plugin home: <https://angelfin.app>) and import
+     them per movie inside **Family Review → Queue → Scene hints**.
+   - **Local Vision Scout (NudeNet ONNX CPU, ~25 MB):** Click **Install Local
+     Vision Scout (NudeNet CPU)** inside **Settings → Family Planning**
+     (`family_vision_scout_cpu`) for a lightweight isolated CPU pre-filter.
+5. **Vocal-stem muting (mutes flagged words while keeping music & SFX):**
    Install an isolated local runtime matching the user's machine:
    - Universal CPU: `mkv-match family-filter install-separator --backend cpu --confirm-install`
    - Windows AMD / Intel GPU: `mkv-match family-filter install-separator --backend directml --confirm-install`
@@ -145,14 +166,15 @@ If the user wants automated profanity/scene review:
    - Apple Silicon: `mkv-match family-filter install-separator --backend coreml --confirm-install`
    Toggle **Use vocal-stem muting inside Family Review previews** to audition
    edits with cached stems before rendering.
-5. **Optional External GPU / AI Server (trusted LAN or SSH tunnel):**
-   Users can point **Settings → External GPU / AI Server** at loopback/tunnel
-   or private-LAN servers for ASR (`/v1/audio/transcriptions` + `/v1/audio/align`),
-   Ollama vision, OpenAI-compatible LLM, and audio separation
+6. **Optional External GPU / AI Server (trusted LAN or SSH tunnel):**
+   Users can point **Settings → External GPU / AI** at loopback/tunnel or
+   private-LAN servers for ASR (`/v1/audio/transcriptions` + `/v1/audio/align`),
+   Ollama vision, OpenAI-compatible LLM, audio separation
    (`/v1/audio/separate-batch`, e.g. `bs-roformer-v1`,
-   `mel-band-roformer-vocals`, `mdx-voc-ft`). Use `ripweaver_check_external_ai`
-   for non-waking health checks. Automatic local CPU fallback stays enabled by
-   default.
+   `mel-band-roformer-vocals`, `mdx-voc-ft`), and Vision Scout
+   (`/v1/vision/scout-batch`, NudeNet + SigLIP, e.g. `:11442`). Use
+   `ripweaver_check_external_ai` for non-waking health checks. Automatic local
+   fallback stays enabled by default.
 
 ### Step 7: Common Troubleshooting
 - **"The selected executable file does not exist":** Re-run **Detect installed

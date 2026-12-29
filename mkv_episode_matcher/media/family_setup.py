@@ -313,3 +313,88 @@ def check_separator_runtime(python: Path, *, backend: str = "auto") -> None:
         stage="Offline audio separator setup check",
         timeout=30,
     )
+
+
+VISION_SCOUT_PACKAGES = ("nudenet", "onnxruntime")
+
+
+def default_vision_scout_runtime() -> Path:
+    base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share")
+    return base / "RipWeaver" / "family-vision-scout"
+
+
+def vision_scout_worker_script() -> Path:
+    return Path(__file__).with_name("family_scout_worker.py")
+
+
+def detected_vision_scout_tools() -> list[dict[str, str]]:
+    installed = runtime_python(default_vision_scout_runtime())
+    if installed.is_file():
+        return [
+            {
+                "label": "RipWeaver Local Vision Scout (NudeNet CPU)",
+                "python": str(installed),
+            }
+        ]
+    return []
+
+
+def check_vision_scout_runtime(python: Path) -> None:
+    if (
+        not python.is_absolute()
+        or not python.is_file()
+        or not _PYTHON_NAMES.fullmatch(python.name)
+    ):
+        raise FamilyFilterError(
+            "Select the Python executable in the Vision Scout runtime"
+        )
+    worker = vision_scout_worker_script()
+    if not worker.is_file():
+        raise FamilyFilterError("Vision Scout worker script is missing")
+    _run(
+        [str(python), "-I", "-X", "utf8", "-B", str(worker), "--check"],
+        stage="Local Vision Scout runtime check",
+        timeout=60,
+    )
+
+
+def install_vision_scout_runtime(target: Path, *, python_version: str = "3.12") -> Path:
+    uv = shutil.which("uv")
+    if not uv:
+        raise FamilyFilterError("Install uv first, then open a new terminal")
+    if target.exists() or target.is_symlink() or not target.is_absolute():
+        raise FamilyFilterError(
+            "Choose a new absolute directory for the Vision Scout runtime"
+        )
+    worker = vision_scout_worker_script()
+    if not worker.is_file():
+        raise FamilyFilterError("Vision Scout worker script is missing")
+    target.mkdir(parents=True, exist_ok=False)
+    _run(
+        [uv, "--no-config", "venv", "--python", python_version, str(target)],
+        stage="Vision Scout Python environment creation",
+        timeout=600,
+    )
+    python = runtime_python(target)
+    _run(
+        [
+            uv,
+            "--no-config",
+            "pip",
+            "install",
+            "--python",
+            str(python),
+            "--default-index",
+            "https://pypi.org/simple",
+            *VISION_SCOUT_PACKAGES,
+        ],
+        stage="Local Vision Scout (NudeNet CPU) installation",
+        timeout=900,
+    )
+    _run(
+        [str(python), "-I", "-X", "utf8", "-B", str(worker), "--prefetch"],
+        stage="Local Vision Scout model download",
+        timeout=600,
+    )
+    check_vision_scout_runtime(python)
+    return python

@@ -17,12 +17,16 @@ from mkv_episode_matcher.media.family_filter import FamilyFilterError
 from mkv_episode_matcher.media.family_setup import (
     check_separator_runtime,
     check_timing_runtime,
+    check_vision_scout_runtime,
     default_runtime,
     default_separator_runtime,
+    default_vision_scout_runtime,
     detected_separator_tools,
     detected_timing_tools,
+    detected_vision_scout_tools,
     install_separator_runtime,
     install_timing_runtime,
+    install_vision_scout_runtime,
     runtime_python,
     tool_environment,
 )
@@ -177,6 +181,14 @@ TOOL_CATALOG: tuple[ToolInstallSpec, ...] = (
         required=False,
         description="Strict fp32 CUDA separation for NVIDIA GPUs (no bf16).",
         separator_backend="cuda",
+    ),
+    ToolInstallSpec(
+        tool_id="family_vision_scout_cpu",
+        label="Local Vision Scout (NudeNet ONNX CPU)",
+        kind="family",
+        required=False,
+        description="Lightweight CPU pre-filter (~25 MB) that flags explicit/revealing frames before Qwen Vision.",
+        official_url="https://github.com/notAI-tech/NudeNet",
     ),
     ToolInstallSpec(
         tool_id="core_bundle",
@@ -356,6 +368,7 @@ class ToolInstallManager:
             "family_runtimes": {
                 "timing_installed": timing_found,
                 "separator_installed": sep_found,
+                "vision_scout_installed": bool(detected_vision_scout_tools()),
                 "uv_installed": bool(extras.get("uv")),
                 "ollama_installed": bool(extras.get("ollama")),
             },
@@ -555,6 +568,28 @@ class ToolInstallManager:
                 tool_id=spec.tool_id,
                 label=spec.label,
                 message=f"Vocal-stem separator ({spec.separator_backend}) installed.",
+                installed_path=str(python_path),
+            )
+            return
+        if spec.tool_id == "family_vision_scout_cpu":
+            target = default_vision_scout_runtime()
+            existing = runtime_python(target)
+            if existing.is_file():
+                check_vision_scout_runtime(existing)
+                self._set_status(
+                    status="completed",
+                    tool_id=spec.tool_id,
+                    label=spec.label,
+                    message="Local Vision Scout (NudeNet CPU) runtime is already installed.",
+                    installed_path=str(existing),
+                )
+                return
+            python_path = install_vision_scout_runtime(target)
+            self._set_status(
+                status="completed",
+                tool_id=spec.tool_id,
+                label=spec.label,
+                message="Local Vision Scout (NudeNet ONNX CPU) installed.",
                 installed_path=str(python_path),
             )
             return

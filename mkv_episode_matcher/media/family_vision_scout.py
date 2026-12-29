@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Protocol
 
 from mkv_episode_matcher.core.external_ai import (
@@ -107,15 +110,35 @@ class RemoteVisionScout:
         return hits
 
 
-class LocalOnnxVisionScout:
-    """Optional local NudeNet ONNX detector (zero dependency if not installed)."""
+def _resolve_scout_python(explicit: Path | None = None) -> Path | None:
+    if explicit is not None:
+        return explicit if explicit.is_file() else None
+    from mkv_episode_matcher.media.family_setup import (
+        default_vision_scout_runtime,
+        runtime_python,
+    )
 
-    def __init__(self, *, nudenet_threshold: float = 0.45) -> None:
+    candidate = runtime_python(default_vision_scout_runtime())
+    return candidate if candidate.is_file() else None
+
+
+class LocalOnnxVisionScout:
+    """Optional local NudeNet ONNX detector (isolated venv or in-process)."""
+
+    def __init__(
+        self,
+        *,
+        nudenet_threshold: float = 0.45,
+        python_path: Path | None = None,
+    ) -> None:
         self.nudenet_threshold = float(nudenet_threshold)
+        self.python_path = python_path
         self._detector = None
 
     @staticmethod
-    def is_available() -> bool:
+    def is_available(python_path: Path | None = None) -> bool:
+        if _resolve_scout_python(python_path) is not None:
+            return True
         try:
             import nudenet  # noqa: F401
 
@@ -134,9 +157,85 @@ class LocalOnnxVisionScout:
             self._detector = NudeDetector()
         return self._detector
 
+    def _score_via_isolated_worker(
+        self, python: Path, frames: list[tuple[Path, int]]
+    ) -> list[ScoutFrameHit]:
+        from mkv_episode_matcher.media.family_setup import vision_scout_worker_script
+
+        worker = vision_scout_worker_script()
+        if not worker.is_file():
+            raise VisionScoutUnavailableError("Vision Scout worker script is missing")
+        with TemporaryDirectory(prefix="scout-") as tmp:
+            manifest = Path(tmp) / "frames.json"
+            manifest.write_text(
+                json.dumps([str(path.resolve()) for path, _ts in frames]),
+                encoding="utf-8",
+            )
+            try:
+                proc = subprocess.run(
+                    [
+                        str(python),
+                        "-I",
+                        "-X",
+                        "utf8",
+                        "-B",
+                        str(worker),
+                        "--score-manifest",
+                        str(manifest),
+                        "--threshold",
+                        f"{self.nudenet_threshold:.4f}",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=300,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise VisionScoutUnavailableError(
+                    "Local Vision Scout worker could not run"
+                ) from exc
+        if proc.returncode != 0:
+            raise VisionScoutUnavailableError("Local Vision Scout worker failed")
+        try:
+            rows = json.loads(proc.stdout)
+        except ValueError as exc:
+            raise VisionScoutUnavailableError(
+                "Local Vision Scout worker returned invalid JSON"
+            ) from exc
+        if not isinstance(rows, list):
+            return []
+        hits: list[ScoutFrameHit] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            idx = row.get("index")
+            score = row.get("score")
+            if (
+                type(idx) is not int
+                or not (0 <= idx < len(frames))
+                or not isinstance(score, int | float)
+                or isinstance(score, bool)
+            ):
+                continue
+            hits.append(
+                ScoutFrameHit(
+                    frame_index=idx,
+                    timestamp_ms=int(frames[idx][1]),
+                    score=float(score),
+                    reason=str(row.get("label") or "nudenet")[:80],
+                )
+            )
+        return hits
+
     def score_frames(self, frames: list[tuple[Path, int]]) -> list[ScoutFrameHit]:
         if not frames:
             return []
+        isolated_python = _resolve_scout_python(self.python_path)
+        if isolated_python is not None:
+            return self._score_via_isolated_worker(isolated_python, frames)
         detector = self._get_detector()
         hits: list[ScoutFrameHit] = []
         for idx, (path, ts_ms) in enumerate(frames):

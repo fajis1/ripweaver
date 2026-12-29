@@ -1271,6 +1271,14 @@ function FamilyEditorView() {
                                   }}
                                 />
                               </label>
+                              <a
+                                href="https://angelfin.media"
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-[11px] text-indigo-300 underline hover:text-white"
+                              >
+                                Get filters at angelfin.media →
+                              </a>
                               <button
                                 type="button"
                                 disabled={isBusyItem}

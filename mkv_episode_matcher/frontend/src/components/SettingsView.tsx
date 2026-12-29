@@ -320,6 +320,7 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
         family_runtimes?: {
             timing_installed: boolean;
             separator_installed: boolean;
+            vision_scout_installed?: boolean;
             uv_installed: boolean;
             ollama_installed: boolean;
         };
@@ -1234,18 +1235,48 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                             <span className="mt-1 block text-xs text-[var(--text-muted)]">Applies to all new scans unless overridden on an individual disc (Disc Dashboard) or single video (Family Planning Queue).</span>
                         </label>
                         <div className="max-w-xl space-y-3 rounded-lg border border-[var(--border-color)] bg-black/15 p-3">
-                            <label className="block">
-                                <input
-                                    type="checkbox"
-                                    className="mr-2.5"
-                                    checked={Boolean(config.family_advisory_search_enabled)}
-                                    onChange={(event) => handleChange('family_advisory_search_enabled', event.target.checked)}
-                                />
-                                <span className="font-medium">Allow Gemini Google Search Parents Guide lookup for Guided Vision (Title &amp; Year only)</span>
-                                <span className="mt-1 block text-xs text-[var(--text-muted)]">
-                                    Opt-in only. Sends only the cleaned movie title and release year to look up public Parents Guide scene cues—never your MKV file, transcript, or local paths. You can also paste offline hints per movie in the Family Planning Queue.
-                                </span>
-                            </label>
+                            <div className="space-y-1.5">
+                                <label className="block">
+                                    <input
+                                        type="checkbox"
+                                        className="mr-2.5"
+                                        checked={Boolean(config.family_advisory_search_enabled)}
+                                        onChange={(event) => handleChange('family_advisory_search_enabled', event.target.checked)}
+                                    />
+                                    <span className="font-medium">Allow Gemini Google Search Parents Guide lookup for Guided Vision (Title &amp; Year only)</span>
+                                </label>
+                                <p className="text-xs text-[var(--text-muted)]">
+                                    Opt-in only. Sends only the cleaned movie title and release year to look up public Parents Guide scene cues—never your MKV file, transcript, or local paths.
+                                </p>
+                                {(() => {
+                                    const geminiReady = Boolean(
+                                        config.credential_status?.['gemini-primary']?.configured
+                                        || config.credential_status?.['gemini-paid']?.configured,
+                                    );
+                                    return (
+                                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                                            <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${geminiReady ? 'bg-emerald-500/20 text-emerald-200' : 'bg-amber-500/20 text-amber-200'}`}>
+                                                {geminiReady ? 'Gemini key configured ✓' : 'No Gemini key saved yet'}
+                                            </span>
+                                            <a
+                                                href="https://aistudio.google.com/app/apikey"
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="text-indigo-300 underline hover:text-white"
+                                            >
+                                                Get free Gemini API key (Google AI Studio) →
+                                            </a>
+                                            <button
+                                                type="button"
+                                                className="text-cyan-200 underline hover:text-white"
+                                                onClick={() => openCredentialSetting('gemini-primary')}
+                                            >
+                                                Configure key
+                                            </button>
+                                        </div>
+                                    );
+                                })()}
+                            </div>
                             <div className="space-y-2 border-t border-[var(--border-color)] pt-2.5">
                                 <label className="block">
                                     <input
@@ -1273,6 +1304,14 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                         className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-1.5 text-xs text-white"
                                     />
                                 </label>
+                                <a
+                                    href="https://www.doesthedogdie.com/profile"
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-block text-xs text-indigo-300 underline hover:text-white"
+                                >
+                                    Get free DoesTheDogDie API key (doesthedogdie.com/profile) →
+                                </a>
                             </div>
                             <div className="space-y-2 border-t border-[var(--border-color)] pt-2.5">
                                 <label className="block">
@@ -1287,6 +1326,54 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                         Scores the movie quickly in batches and sends only flagged windows to Qwen 8B. Falls back cleanly to the coarse-to-fine sweep if unavailable.
                                     </span>
                                 </label>
+                                {(() => {
+                                    const remoteReady = Boolean(config.external_ai_enabled && config.external_vision_scout_url);
+                                    const localReady = Boolean(toolsCatalog?.family_runtimes?.vision_scout_installed);
+                                    return (
+                                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                                            <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                                remoteReady
+                                                    ? 'bg-cyan-500/20 text-cyan-200'
+                                                    : localReady
+                                                        ? 'bg-emerald-500/20 text-emerald-200'
+                                                        : 'bg-zinc-600/30 text-zinc-300'
+                                            }`}>
+                                                {remoteReady
+                                                    ? 'Remote Vision Scout configured'
+                                                    : localReady
+                                                        ? 'Local NudeNet CPU installed ✓'
+                                                        : 'Optional — not installed (falls back to Ollama coarse sweep)'}
+                                            </span>
+                                            <button
+                                                type="button"
+                                                className={localReady ? 'btn btn-secondary text-[11px] py-0.5 px-2' : 'btn btn-primary text-[11px] py-0.5 px-2'}
+                                                disabled={installStatus?.status === 'running'}
+                                                onClick={() => void triggerToolInstall(
+                                                    'family_vision_scout_cpu',
+                                                    'Local Vision Scout (NudeNet ONNX CPU)',
+                                                    'Creates a small isolated Python environment (~25 MB) with NudeNet + ONNX Runtime CPU to pre-filter movie frames locally before Qwen Vision.',
+                                                )}
+                                            >
+                                                {localReady ? 'Re-check Local Scout' : 'Install Local Vision Scout (NudeNet CPU)'}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                className="text-cyan-200 underline hover:text-white"
+                                                onClick={() => selectSection('external-ai')}
+                                            >
+                                                Configure External GPU Scout →
+                                            </button>
+                                            <a
+                                                href="https://github.com/notAI-tech/NudeNet"
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="text-indigo-300 underline hover:text-white"
+                                            >
+                                                NudeNet project →
+                                            </a>
+                                        </div>
+                                    );
+                                })()}
                                 <label className="block max-w-sm">
                                     <span className="text-xs text-[var(--text-muted)]">Scout Frame Interval</span>
                                     <select
@@ -1316,6 +1403,18 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                     <option value="0">Advisory cues only (skip coarse net in Guided mode)</option>
                                 </select>
                             </label>
+                            <div className="border-t border-[var(--border-color)] pt-2.5 text-xs text-[var(--text-muted)]">
+                                <span className="font-medium text-white">AngelFin community filters:</span>{' '}
+                                You can import AngelFin JSON filter files per movie inside{' '}
+                                <strong className="text-white">Family Review → Queue → Scene hints</strong>.{' '}
+                                <a href="https://angelfin.app" target="_blank" rel="noopener noreferrer" className="text-indigo-300 underline hover:text-white">
+                                    angelfin.app
+                                </a>
+                                {' · '}
+                                <a href="https://angelfin.media" target="_blank" rel="noopener noreferrer" className="text-indigo-300 underline hover:text-white">
+                                    angelfin.media →
+                                </a>
+                            </div>
                         </div>
                         <p className="text-xs text-[var(--text-muted)]">Runs locally after RipWeaver verifies and identifies the main feature. You can turn it off for a disc from its drive card during the rip.</p>
                         <button type="button" className="btn btn-secondary" onClick={() => showFamilySetup ? setShowFamilySetup(false) : void openFamilySetup()}>

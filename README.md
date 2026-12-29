@@ -43,6 +43,15 @@ installed vs missing and print the exact commands for your OS. See
 [docs/installation.md](docs/installation.md) for Linux (`apt`) and macOS
 (`brew`) commands as well as optional Family Planning runtime installs.
 
+> **Optional Guided Family Planning add-ons** (all links and 1-click installs
+> live inside **Settings → Family Planning**):
+> [Google AI Studio](https://aistudio.google.com/app/apikey) (free Gemini key
+> for title-only Parents Guide lookup),
+> [DoesTheDogDie](https://www.doesthedogdie.com/profile) (free trigger API key),
+> [AngelFin](https://angelfin.media) (community filter JSON import), and
+> [NudeNet](https://github.com/notAI-tech/NudeNet) (1-click local CPU Vision
+> Scout pre-filter).
+
 ### 2. Install & Launch
 The easiest Windows installation is the portable release:
 
