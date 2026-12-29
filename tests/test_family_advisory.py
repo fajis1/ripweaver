@@ -494,7 +494,7 @@ def test_orchestration_store_scan_modes_and_scene_hints(tmp_path: Path):
     with pytest.raises(RipError):
         store.set_family_scene_hints(job.job_id, media_id, r"C:\Movies\secret.mkv")
     with pytest.raises(RipError):
-        store.set_family_scene_hints(job.job_id, media_id, "x" * 32001)
+        store.set_family_scene_hints(job.job_id, media_id, "x" * 256001)
 
     with patch.object(family_router, "get_orchestration_store", return_value=store):
         resp = family_router.update_family_queue_scene_hints(

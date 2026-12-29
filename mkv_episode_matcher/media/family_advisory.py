@@ -39,7 +39,8 @@ _ANGELFIN_KEEP_CAT_RE = re.compile(
     r"intimacy|lingerie|underwear|nsfw|erotic|kissing)"
 )
 _ANGELFIN_AUDIO_ONLY_CAT_RE = re.compile(
-    r"(?i)(?:language|profanity|swearing|curse|slur|blasphemy)"
+    r"(?i)(?:language|profanity|swearing|curse|slur|blasphemy|"
+    r"violence|substance|drug|alcohol|tobacco|misc|bodily|fright|scary|gore|blood)"
 )
 _TS_RANGE_RE = re.compile(
     r"(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\s*(?:[-–—]+|\bto\b)\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})",
@@ -546,7 +547,10 @@ def lookup_movie_advisory_dtdd(
 
 
 def _segment_ms_bounds(seg: dict[str, object]) -> tuple[int, int] | None:
-    if "start_ms" in seg and "end_ms" in seg:
+    if "startMs" in seg and "endMs" in seg:
+        raw_s, raw_e = seg.get("startMs"), seg.get("endMs")
+        scale = 1.0
+    elif "start_ms" in seg and "end_ms" in seg:
         raw_s, raw_e = seg.get("start_ms"), seg.get("end_ms")
         scale = 1.0
     elif "start_seconds" in seg and "end_seconds" in seg:
@@ -566,12 +570,48 @@ def _segment_ms_bounds(seg: dict[str, object]) -> tuple[int, int] | None:
 
 def _keep_angelfin_segment(seg: dict[str, object]) -> bool:
     category = str(seg.get("category") or "").strip()
-    action = str(seg.get("action") or "").strip().lower()
+    subcategory = str(seg.get("subcategory") or "").strip().lower()
+    action = str(seg.get("recommendedAction") or seg.get("action") or "").strip().lower()
+    if action == "mute" or subcategory == "explicit-words":
+        return False
     if category and _ANGELFIN_KEEP_CAT_RE.search(category):
         return True
     if category and _ANGELFIN_AUDIO_ONLY_CAT_RE.search(category):
         return False
     return action == "skip" or not category
+
+
+def extract_angelfin_work_ids(
+    raw_text: str | None,
+) -> tuple[str | None, int | None]:
+    """Extract validated (imdb_id, tmdb_id) from AngelFin v1 JSON when present."""
+    if not raw_text or not isinstance(raw_text, str):
+        return None, None
+    stripped = raw_text.strip()
+    if not stripped.startswith("{"):
+        return None, None
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        return None, None
+    if not isinstance(parsed, dict):
+        return None, None
+    work = parsed.get("work")
+    if not isinstance(work, dict):
+        return None, None
+    raw_imdb = work.get("imdbId")
+    imdb_id = (
+        raw_imdb.strip()
+        if isinstance(raw_imdb, str) and _IMDB_ID_RE.fullmatch(raw_imdb.strip())
+        else None
+    )
+    raw_tmdb = work.get("tmdbId")
+    tmdb_id = (
+        raw_tmdb
+        if isinstance(raw_tmdb, int) and not isinstance(raw_tmdb, bool) and raw_tmdb > 0
+        else None
+    )
+    return imdb_id, tmdb_id
 
 
 def _parse_angelfin_json(
@@ -583,7 +623,11 @@ def _parse_angelfin_json(
     segments = (
         parsed
         if isinstance(parsed, list)
-        else (parsed.get("segments") if isinstance(parsed, dict) else None)
+        else (
+            parsed.get("entries")
+            if isinstance(parsed, dict) and isinstance(parsed.get("entries"), list)
+            else (parsed.get("segments") if isinstance(parsed, dict) else None)
+        )
     )
     if not isinstance(segments, list):
         return [], ()

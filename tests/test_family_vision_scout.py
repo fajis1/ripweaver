@@ -16,6 +16,7 @@ from mkv_episode_matcher.core.credentials import CREDENTIAL_SPECS
 from mkv_episode_matcher.core.external_ai import ExternalAIError
 from mkv_episode_matcher.media.family_advisory import (
     MovieAdvisory,
+    extract_angelfin_work_ids,
     lookup_movie_advisory_dtdd,
     merge_advisories,
     parse_angelfin_and_timestamp_hints,
@@ -261,6 +262,89 @@ def test_parse_angelfin_json_and_timestamp_ranges():
     assert t_cues == ("Alice dorm scene", "Bedroom scene", "Carly tight outfit")
 
 
+def test_parse_angelfin_v1_schema_and_extract_work_ids():
+    payload = json.dumps({
+        "schemaVersion": 1,
+        "work": {
+            "title": "Example Movie",
+            "year": 2009,
+            "imdbId": "tt1234567",
+            "tmdbId": 9876,
+            "mediaType": "movie",
+        },
+        "edition": {"name": "Streaming cut", "runtimeMs": 7_200_000},
+        "entries": [
+            {
+                "startMs": 100_000,
+                "endMs": 120_000,
+                "category": "sexNudity",
+                "subcategory": "partial-nudity",
+                "recommendedAction": "skip",
+                "label": "Revealing outfit scene",
+            },
+            {
+                "startMs": 200_000,
+                "endMs": 210_000,
+                "category": "sexNudity",
+                "subcategory": "explicit-words",
+                "recommendedAction": "mute",
+                "label": "Crude joke dialogue",
+            },
+            {
+                "startMs": 300_000,
+                "endMs": 315_000,
+                "category": "sexNudity",
+                "subcategory": "explicit-words",
+                "recommendedAction": "skip",
+                "label": "Dialogue-only skip entry",
+            },
+            {
+                "startMs": 400_000,
+                "endMs": 430_000,
+                "category": "violence",
+                "subcategory": "moderate",
+                "recommendedAction": "skip",
+                "label": "Explosion fight",
+            },
+            {
+                "startMs": 500_000,
+                "endMs": 505_000,
+                "category": "language",
+                "subcategory": "general-profanity",
+                "recommendedAction": "mute",
+                "label": "Strong profanity",
+            },
+            {
+                "startMs": 600_000,
+                "endMs": 620_000,
+                "category": "substances",
+                "subcategory": "illegal-drugs",
+                "recommendedAction": "skip",
+                "label": "Drug reference",
+            },
+            {
+                "startMs": 700_000,
+                "endMs": 715_000,
+                "category": "sexNudity",
+                "subcategory": "implied-sex",
+                "recommendedAction": "skip",
+                "label": "Bedroom scene",
+            },
+        ],
+    })
+    assert extract_angelfin_work_ids(payload) == ("tt1234567", 9876)
+    assert extract_angelfin_work_ids(
+        json.dumps({"work": {"imdbId": "invalid", "tmdbId": True}})
+    ) == (None, None)
+    assert extract_angelfin_work_ids("01:00-01:10 Manual cue") == (None, None)
+
+    windows, cues = parse_angelfin_and_timestamp_hints(
+        payload, duration_ms=1_000_000, pad_ms=30_000
+    )
+    assert windows == [(70_000, 150_000), (670_000, 745_000)]
+    assert cues == ("Revealing outfit scene", "Bedroom scene")
+
+
 def test_merge_advisories_prioritizes_highest_severity():
     merged = merge_advisories(
         MovieAdvisory(sex_nudity_severity="none", scene_cues=(), source="doesthedogdie"),
@@ -492,6 +576,57 @@ def test_resolve_guided_advisory_reads_gemini_primary_and_merges_dtdd():
     assert "Dorm scene" in cues
     assert "Are there sexual scenes" in cues
     assert "Carly stairs scene" in cues
+
+
+def test_resolve_guided_advisory_passes_angelfin_work_ids_to_dtdd():
+    cfg = SimpleNamespace(
+        family_dtdd_enabled=True,
+        family_advisory_search_enabled=False,
+        gemini_model="gemini-3.6-flash",
+        gemini_fallback_models=(),
+    )
+    env = SimpleNamespace(
+        doesthedogdie_api_key="dtdd-key",
+        gemini_primary_api_key=None,
+        gemini_paid_api_key=None,
+    )
+    angelfin_json = json.dumps({
+        "schemaVersion": 1,
+        "work": {"title": "Example", "year": 2009, "imdbId": "tt1234567", "tmdbId": 4321},
+        "entries": [
+            {
+                "startMs": 100_000,
+                "endMs": 110_000,
+                "category": "sexNudity",
+                "subcategory": "partial-nudity",
+                "recommendedAction": "skip",
+                "label": "Beach scene",
+            }
+        ],
+    })
+    with (
+        patch(
+            "mkv_episode_matcher.backend.family_scan.load_environment_settings",
+            return_value=env,
+        ),
+        patch(
+            "mkv_episode_matcher.backend.family_scan.lookup_movie_advisory_dtdd",
+            return_value=MovieAdvisory(source="doesthedogdie"),
+        ) as dtdd_mock,
+    ):
+        cues, _severity, direct = _resolve_guided_advisory(
+            cfg,
+            effective_mode="guided_vision",
+            scene_hints=angelfin_json,
+            display_title="Example (2009)",
+            duration_ms=500_000,
+            progress_callback=None,
+        )
+    assert dtdd_mock.called
+    assert dtdd_mock.call_args.kwargs["imdb_id"] == "tt1234567"
+    assert dtdd_mock.call_args.kwargs["tmdb_id"] == 4321
+    assert cues == ("Beach scene",)
+    assert direct == ((70_000, 140_000),)
 
 
 def test_tool_catalog_includes_local_vision_scout_and_isolated_worker(tmp_path: Path):

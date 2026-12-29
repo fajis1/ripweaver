@@ -21,6 +21,7 @@ from mkv_episode_matcher.core.environment import load_environment_settings
 from mkv_episode_matcher.disc.orchestration_store import OrchestrationStore
 from mkv_episode_matcher.media.family_advisory import (
     MovieAdvisory,
+    extract_angelfin_work_ids,
     lookup_movie_advisory_dtdd,
     lookup_movie_advisory_gemini,
     merge_advisories,
@@ -550,6 +551,7 @@ def _resolve_guided_advisory(
     )
     if not clean_title:
         return combined.scene_cues, combined.sex_nudity_severity, tuple(direct_windows)
+    imdb_id, tmdb_id = extract_angelfin_work_ids(scene_hints)
     env = load_environment_settings()
     if bool(getattr(config, "family_dtdd_enabled", False)) and env.doesthedogdie_api_key:
         if progress_callback is not None:
@@ -562,6 +564,8 @@ def _resolve_guided_advisory(
                 clean_title,
                 release_year,
                 api_key=env.doesthedogdie_api_key,
+                imdb_id=imdb_id,
+                tmdb_id=tmdb_id,
                 duration_ms=duration_ms,
             )
             combined = merge_advisories(combined, dtdd_adv)

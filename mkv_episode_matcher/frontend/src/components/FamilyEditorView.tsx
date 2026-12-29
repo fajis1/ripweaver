@@ -420,6 +420,7 @@ function FamilyEditorView() {
   const handleSaveQueueSceneHints = async (
     item: FamilyQueueItem,
     hintsText: string,
+    customStatusNote?: string,
   ) => {
     const key = `${item.job_id}:${item.media_id}`;
     setQueueBusyKey(key);
@@ -443,9 +444,10 @@ function FamilyEditorView() {
         );
       }
       setStatusNote(
-        hintsText.trim()
-          ? `Saved offline scene hints for ${item.display_title}.`
-          : `Cleared scene hints for ${item.display_title}.`,
+        customStatusNote ??
+          (hintsText.trim()
+            ? `Saved offline scene hints for ${item.display_title}.`
+            : `Cleared scene hints for ${item.display_title}.`),
       );
       setHintsDraftByItem((prev) => ({ ...prev, [key]: hintsText.trim() }));
       await loadQueue();
@@ -1272,11 +1274,33 @@ function FamilyEditorView() {
                                     reader.onload = () => {
                                       const text = typeof reader.result === 'string' ? reader.result : '';
                                       if (!text.trim()) return;
+                                      let summaryNote: string | undefined;
+                                      try {
+                                        const parsed = JSON.parse(text) as {
+                                          entries?: unknown[];
+                                          segments?: unknown[];
+                                          work?: { title?: string };
+                                        };
+                                        const list = Array.isArray(parsed?.entries)
+                                          ? parsed.entries
+                                          : Array.isArray(parsed?.segments)
+                                            ? parsed.segments
+                                            : null;
+                                        if (list) {
+                                          const title =
+                                            typeof parsed.work?.title === 'string' && parsed.work.title.trim()
+                                              ? parsed.work.title.trim()
+                                              : item.display_title;
+                                          summaryNote = `Loaded AngelFin filter (${list.length} entries) for ${title}.`;
+                                        }
+                                      } catch {
+                                        // Plain-text hints are saved as-is.
+                                      }
                                       setHintsDraftByItem((prev) => ({
                                         ...prev,
                                         [itemKey]: text,
                                       }));
-                                      void handleSaveQueueSceneHints(item, text);
+                                      void handleSaveQueueSceneHints(item, text, summaryNote);
                                     };
                                     reader.readAsText(file);
                                   }}
