@@ -140,6 +140,7 @@ def discover_tools(*, config=None):
             "ffmpeg_path",
             "ffprobe_path",
             "tesseract_path",
+            "mkvmerge_path",
         ):
             candidate = getattr(config, field, None)
             try:
@@ -177,6 +178,14 @@ def discover_tools(*, config=None):
             or _find_executable(
                 ("tesseract.exe", "tesseract"),
                 (program_files / "Tesseract-OCR" / "tesseract.exe",),
+            ),
+            "mkvmerge_path": configured.get("mkvmerge_path")
+            or _find_executable(
+                ("mkvmerge.exe", "mkvmerge"),
+                (
+                    program_files / "MKVToolNix" / "mkvmerge.exe",
+                    program_files_x86 / "MKVToolNix" / "mkvmerge.exe",
+                ),
             ),
         }
     }
@@ -302,6 +311,7 @@ def _validate_executable_paths(config) -> dict[str, str]:
         "ffmpeg_path": {"ffmpeg.exe", "ffmpeg"},
         "ffprobe_path": {"ffprobe.exe", "ffprobe"},
         "tesseract_path": {"tesseract.exe", "tesseract"},
+        "mkvmerge_path": {"mkvmerge.exe", "mkvmerge"},
     }
     errors = {}
     analyzer = config.family_analyzer_path

@@ -109,6 +109,18 @@ TOOL_CATALOG: tuple[ToolInstallSpec, ...] = (
         config_field="tesseract_path",
     ),
     ToolInstallSpec(
+        tool_id="mkvtoolnix",
+        label="MKVToolNix (mkvmerge)",
+        kind="winget",
+        required=False,
+        description="Optional lossless joining for 2-disc movies (keeps TrueHD/DTS-HD/PGS/chapters).",
+        winget_id="MoritzBunkus.MKVToolNix",
+        apt_command="sudo apt install -y mkvtoolnix",
+        brew_command="brew install mkvtoolnix",
+        official_url="https://mkvtoolnix.download/",
+        config_field="mkvmerge_path",
+    ),
+    ToolInstallSpec(
         tool_id="uv",
         label="uv (Python runtime manager)",
         kind="winget",

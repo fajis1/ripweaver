@@ -31,6 +31,7 @@ from mkv_episode_matcher.backend.routers import (
     acquisition,
     catalogue,
     family,
+    join,
     match,
     rip,
     scan,
@@ -248,6 +249,7 @@ app.include_router(catalogue.router)
 app.include_router(rip.router)
 app.include_router(acquisition.router)
 app.include_router(family.router)
+app.include_router(join.router)
 app.include_router(triage.router)
 
 

@@ -633,7 +633,7 @@ class OrchestrationStore:
     def reconcile_family_scans(self) -> None:
         with self._connect() as db:
             db.execute(
-                "UPDATE family_scan_inputs SET state = 'failed' WHERE state = 'scanning'"
+                "UPDATE family_scan_inputs SET state = 'waiting' WHERE state = 'scanning'"
             )
 
     def pending_family_media_ids(self, *, default: bool) -> frozenset[str]:

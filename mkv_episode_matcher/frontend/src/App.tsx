@@ -6,6 +6,7 @@ import SettingsView from './components/SettingsView';
 import OnboardingModal from './components/OnboardingModal';
 import RipPipelineView from './components/RipPipelineView';
 import FamilyEditorView from './components/FamilyEditorView';
+import MultiPartJoinView from './components/MultiPartJoinView';
 import RecentActivityView from './components/RecentActivityView';
 import LogsView from './components/LogsView';
 import SystemCleanupView from './components/SystemCleanupView';
@@ -383,6 +384,10 @@ function App() {
 
     if (currentView === 'family-editor') {
       return <FamilyEditorView />;
+    }
+
+    if (currentView === 'multipart-join') {
+      return <MultiPartJoinView />;
     }
 
     if (currentView === 'logs') {

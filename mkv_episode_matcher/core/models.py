@@ -111,6 +111,7 @@ class Config(BaseModel):
     ffmpeg_path: Path | None = None
     ffprobe_path: Path | None = None
     tesseract_path: Path | None = None
+    mkvmerge_path: Path | None = None
     default_handbrake_profile: str = "balanced"
     default_handbrake_profile_480p: str | None = None
     default_handbrake_profile_720p: str | None = None
@@ -269,6 +270,7 @@ class Config(BaseModel):
         "ffmpeg_path",
         "ffprobe_path",
         "tesseract_path",
+        "mkvmerge_path",
     )
     @classmethod
     def normalize_optional_path(cls, value):

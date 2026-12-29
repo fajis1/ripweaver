@@ -27,6 +27,7 @@ interface Config {
     ffmpeg_path?: string;
     ffprobe_path?: string;
     tesseract_path?: string;
+    mkvmerge_path?: string;
     default_handbrake_profile: string;
     default_handbrake_profile_480p?: string;
     default_handbrake_profile_720p?: string;
@@ -1048,6 +1049,7 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                             ['ffmpeg_path', 'FFmpeg executable'],
                             ['ffprobe_path', 'FFprobe executable'],
                             ['tesseract_path', 'Tesseract OCR executable'],
+                            ['mkvmerge_path', 'MKVToolNix mkvmerge executable (optional, for lossless multi-part join)'],
                         ].map(([field, label]) => (
                             <label key={field} className="space-y-2">
                                 <span className="text-sm font-medium text-muted">{label}</span>
