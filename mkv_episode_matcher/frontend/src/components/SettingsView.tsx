@@ -1319,20 +1319,20 @@ const SettingsView: React.FC<SettingsViewProps> = ({
                                 </label>
                                 <div className="flex flex-wrap items-center gap-3 text-xs">
                                     <a
-                                        href="https://www.doesthedogdie.com/api/3.0#quick-start"
+                                        href="https://www.doesthedogdie.com/account/api/terms?next=%2Fprofile"
                                         target="_blank"
                                         rel="noopener noreferrer"
                                         className="text-indigo-300 underline hover:text-white"
                                     >
-                                        DoesTheDogDie API 3.0 Quick Start →
+                                        Get free API key (accept terms → profile) →
                                     </a>
                                     <a
-                                        href="https://www.doesthedogdie.com/profile"
+                                        href="https://www.doesthedogdie.com/api/3.0#quick-start"
                                         target="_blank"
                                         rel="noopener noreferrer"
                                         className="text-[var(--text-muted)] underline hover:text-white"
                                     >
-                                        Profile page
+                                        API 3.0 docs
                                     </a>
                                     <a
                                         href="https://www.doesthedogdie.com"

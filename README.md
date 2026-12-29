@@ -47,8 +47,8 @@ installed vs missing and print the exact commands for your OS. See
 > live inside **Settings → Family Planning**):
 > [Google AI Studio](https://aistudio.google.com/app/apikey) (free Gemini key
 > for title-only Parents Guide lookup),
-> [DoesTheDogDie API 3.0 Quick Start](https://www.doesthedogdie.com/api/3.0#quick-start)
-(free trigger API key; Powered by [DoesTheDogDie.com](https://www.doesthedogdie.com)),
+> [DoesTheDogDie](https://www.doesthedogdie.com/account/api/terms?next=%2Fprofile)
+(free trigger API key — accept terms → profile; Powered by [DoesTheDogDie.com](https://www.doesthedogdie.com)),
 > [AngelFin](https://angelfin.media) (community filter JSON import), and
 > [NudeNet](https://github.com/notAI-tech/NudeNet) (1-click local CPU Vision
 > Scout pre-filter).
