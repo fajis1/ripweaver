@@ -410,7 +410,7 @@ function FamilyEditorView() {
   const [openSource, setOpenSource] = useState('');
 
   const [sortMode, setSortMode] = useState<'uncertain' | 'timeline'>('uncertain');
-  const [filterMode, setFilterMode] = useState<'all' | 'video' | 'audio' | 'uncertain' | 'profanity' | 'restored'>('all');
+  const [filterMode, setFilterMode] = useState<'all' | 'video' | 'audio' | 'replaced' | 'uncertain' | 'profanity' | 'restored'>('all');
 
   const [activeFindingId, setActiveFindingId] = useState<string | null>(null);
   const [draftRange, setDraftRange] = useState<{ start_ms: number; end_ms: number } | null>(null);
@@ -2391,10 +2391,11 @@ function FamilyEditorView() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeFindingId, applyRevision, autoCommitActiveRange, busy, detail?.findings, detail?.session.can_undo, draftRange, handleBatchIgnore, playFromPlayhead, playSelectionRange, playheadMs, rememberIndexBeforeDelete, selectedFindingIds]);
 
-  const { videoCount, audioCount, ignoredCount, activeUncertainCount } = useMemo(() => {
-    if (!detail) return { videoCount: 0, audioCount: 0, ignoredCount: 0, activeUncertainCount: 0 };
+  const { videoCount, audioCount, replacedCount, ignoredCount, activeUncertainCount } = useMemo(() => {
+    if (!detail) return { videoCount: 0, audioCount: 0, replacedCount: 0, ignoredCount: 0, activeUncertainCount: 0 };
     let video = 0;
     let audio = 0;
+    let replaced = 0;
     let ignored = 0;
     let uncertain = 0;
     for (const row of detail.findings) {
@@ -2405,9 +2406,10 @@ function FamilyEditorView() {
       }
       if (getModality(row) === 'video') video += 1;
       else audio += 1;
+      if (row.decision === 'mute' && row.replacement_text) replaced += 1;
       if (row.uncertain) uncertain += 1;
     }
-    return { videoCount: video, audioCount: audio, ignoredCount: ignored, activeUncertainCount: uncertain };
+    return { videoCount: video, audioCount: audio, replacedCount: replaced, ignoredCount: ignored, activeUncertainCount: uncertain };
   }, [detail]);
 
   const swallowPreview = useMemo(() => {
@@ -2445,6 +2447,7 @@ function FamilyEditorView() {
       if (row.decision === 'restore' || row.decision === 'disabled') return false;
       if (filterMode === 'video') return getModality(row) === 'video';
       if (filterMode === 'audio') return getModality(row) === 'audio';
+      if (filterMode === 'replaced') return row.decision === 'mute' && Boolean(row.replacement_text);
       if (filterMode === 'uncertain') return row.uncertain;
       if (filterMode === 'profanity') return row.category === 'profanity';
       return true;
@@ -4117,11 +4120,19 @@ function FamilyEditorView() {
               <div className="p-2.5 border-b border-[var(--border-color)] flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="font-semibold text-white">What was filtered? ({filteredFindings.length})</span>
                 <div className="flex flex-wrap gap-1">
-                  {(['all', 'video', 'audio', 'uncertain', 'profanity', 'restored'] as const).map((mode) => (
+                  {(['all', 'video', 'audio', 'replaced', 'uncertain', 'profanity', 'restored'] as const).map((mode) => (
                     <button
                       key={mode}
                       onClick={() => setFilterMode(mode)}
-                      className={`px-2 py-0.5 rounded capitalize ${filterMode === mode ? 'bg-indigo-500/40 text-white' : 'bg-[var(--bg-tertiary)] text-[var(--text-muted)]'}`}
+                      className={`px-2 py-0.5 rounded capitalize ${
+                        filterMode === mode
+                          ? mode === 'replaced'
+                            ? 'bg-violet-500/40 text-violet-100 border border-violet-400/50'
+                            : 'bg-indigo-500/40 text-white'
+                          : mode === 'replaced' && replacedCount > 0
+                            ? 'bg-[var(--bg-tertiary)] text-violet-200 hover:bg-violet-500/20'
+                            : 'bg-[var(--bg-tertiary)] text-[var(--text-muted)]'
+                      }`}
                     >
                       {mode === 'restored'
                         ? `Ignored (${ignoredCount})`
@@ -4129,7 +4140,9 @@ function FamilyEditorView() {
                           ? `Video (${videoCount})`
                           : mode === 'audio'
                             ? `Audio (${audioCount})`
-                            : mode}
+                            : mode === 'replaced'
+                              ? `Replaced (${replacedCount})`
+                              : mode}
                     </button>
                   ))}
                   <button
@@ -4288,7 +4301,18 @@ function FamilyEditorView() {
                   transcribeState={transcribeState}
                   onStartTranscribe={() => void handleStartAudioTranscribe()}
                   onJumpToWord={(s, e) => {
-                    focusRange(s, e, null);
+                    const matched = detail.findings.find(
+                      (row) =>
+                        row.decision !== 'restore' &&
+                        row.decision !== 'disabled' &&
+                        row.effective_end_ms > s &&
+                        row.effective_start_ms < e,
+                    );
+                    focusRange(
+                      matched ? matched.effective_start_ms : s,
+                      matched ? matched.effective_end_ms : e,
+                      matched ? matched.finding_id : null,
+                    );
                   }}
                   onMuteSpan={(s, e, label) => {
                     void applyRevision(
@@ -4325,8 +4349,31 @@ function FamilyEditorView() {
               ) : (
                 <>
               <div className="p-2.5 border-b border-[var(--border-color)] flex flex-wrap items-center gap-2 text-xs">
-                <input className="input text-xs flex-1 min-w-[120px]" placeholder="Search words…" value={wordSearch} onChange={(e) => setWordSearch(e.target.value)} />
-                <input className="input text-xs w-24 font-mono" placeholder="MM:SS" value={jumpInput} onChange={(e) => setJumpInput(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') handleJump(); }} />
+                <div className="relative flex-1 min-w-[140px] flex items-center">
+                  <input
+                    className="w-full rounded bg-slate-950/90 border border-slate-500/70 focus:border-cyan-400 focus:outline-none px-2.5 py-1 pr-7 text-xs text-white placeholder:text-slate-400"
+                    placeholder="Search words…"
+                    value={wordSearch}
+                    onChange={(e) => setWordSearch(e.target.value)}
+                  />
+                  {wordSearch && (
+                    <button
+                      type="button"
+                      aria-label="Clear transcript search"
+                      onClick={() => setWordSearch('')}
+                      className="absolute right-1.5 text-slate-400 hover:text-white px-1 text-sm leading-none"
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+                <input
+                  className="w-24 rounded bg-slate-950/90 border border-slate-500/70 focus:border-cyan-400 focus:outline-none px-2 py-1 text-xs font-mono text-white placeholder:text-slate-400"
+                  placeholder="MM:SS"
+                  value={jumpInput}
+                  onChange={(e) => setJumpInput(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter') handleJump(); }}
+                />
                 <button className="btn btn-secondary text-xs" onClick={handleJump}>Jump</button>
                 <button className="btn btn-secondary text-xs" onClick={() => setWordOffset((o) => Math.max(0, o - WINDOW_WORDS))}>←</button>
                 <button className="btn btn-secondary text-xs" onClick={() => setWordOffset((o) => Math.min(Math.max(0, detail.words.length - WINDOW_WORDS), o + WINDOW_WORDS))}>→</button>

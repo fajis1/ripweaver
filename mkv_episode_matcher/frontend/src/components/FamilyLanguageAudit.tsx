@@ -218,7 +218,7 @@ function FamilyLanguageAudit({
   onReplaceSpan,
   onBatchMute,
 }: FamilyLanguageAuditProps) {
-  const [selectedGroup, setSelectedGroup] = useState<'all' | LanguageGroupId>('all');
+  const [selectedGroup, setSelectedGroup] = useState<'all' | 'replaced' | LanguageGroupId>('all');
   const [customTerms, setCustomTerms] = useState('');
   const [leftInOnly, setLeftInOnly] = useState(true);
 
@@ -226,6 +226,41 @@ function FamilyLanguageAudit({
     () => scanLanguageHits(words, effectiveEdits, customTerms),
     [words, effectiveEdits, customTerms],
   );
+
+  const replacedHits = useMemo<LanguageAuditHit[]>(() => {
+    const out: LanguageAuditHit[] = [];
+    for (const edit of effectiveEdits) {
+      if (edit.action !== 'mute' || !edit.replacement_text) continue;
+      let firstIdx = -1;
+      let lastIdx = -1;
+      for (let i = 0; i < words.length; i += 1) {
+        if (words[i].end_ms > edit.start_ms && words[i].start_ms < edit.end_ms) {
+          if (firstIdx < 0) firstIdx = i;
+          lastIdx = i;
+        }
+      }
+      const matched =
+        firstIdx >= 0
+          ? words.slice(firstIdx, lastIdx + 1)
+          : [];
+      out.push({
+        key: `replaced:${edit.start_ms}:${edit.end_ms}`,
+        group: 'custom',
+        start_ms: edit.start_ms,
+        end_ms: edit.end_ms,
+        matched_text: matched.map((w) => w.text).join(' ') || '(selected span)',
+        first_word: matched[0] ?? words[0],
+        aligned: matched.length > 0 && matched.every((w) => w.aligned),
+        context_before:
+          firstIdx > 0 ? words.slice(Math.max(0, firstIdx - 4), firstIdx).map((w) => w.text).join(' ') : '',
+        context_after:
+          lastIdx >= 0 ? words.slice(lastIdx + 1, Math.min(words.length, lastIdx + 5)).map((w) => w.text).join(' ') : '',
+        status: 'replace',
+        replacement_text: edit.replacement_text,
+      });
+    }
+    return out.sort((a, b) => a.start_ms - b.start_ms);
+  }, [effectiveEdits, words]);
 
   const countsByGroup = useMemo(() => {
     const map: Record<string, { leftIn: number; total: number }> = {
@@ -244,27 +279,33 @@ function FamilyLanguageAudit({
     return map;
   }, [allHits]);
 
-  const visibleHits = useMemo(
-    () =>
-      allHits.filter((hit) => {
-        if (selectedGroup !== 'all' && hit.group !== selectedGroup) return false;
-        if (leftInOnly && hit.status !== 'left_in') return false;
-        return true;
-      }),
-    [allHits, selectedGroup, leftInOnly],
-  );
+  const visibleHits = useMemo(() => {
+    if (selectedGroup === 'replaced') return replacedHits;
+    return allHits.filter((hit) => {
+      if (selectedGroup !== 'all' && hit.group !== selectedGroup) return false;
+      if (leftInOnly && hit.status !== 'left_in') return false;
+      return true;
+    });
+  }, [allHits, replacedHits, selectedGroup, leftInOnly]);
+
+  const hiddenByLeftInCount = useMemo(() => {
+    if (selectedGroup !== 'custom' || !leftInOnly) return 0;
+    return allHits.filter((h) => h.group === 'custom' && h.status !== 'left_in').length;
+  }, [allHits, selectedGroup, leftInOnly]);
 
   const visibleLeftIn = useMemo(
-    () => visibleHits.filter((h) => h.status === 'left_in'),
-    [visibleHits],
+    () => (selectedGroup === 'replaced' ? [] : visibleHits.filter((h) => h.status === 'left_in')),
+    [selectedGroup, visibleHits],
   );
 
   const groupLabel =
     selectedGroup === 'all'
       ? 'Language Audit'
-      : selectedGroup === 'custom'
-        ? 'Custom words'
-        : LANGUAGE_GROUPS.find((g) => g.id === selectedGroup)?.label ?? selectedGroup;
+      : selectedGroup === 'replaced'
+        ? 'Replaced words'
+        : selectedGroup === 'custom'
+          ? 'Custom search'
+          : LANGUAGE_GROUPS.find((g) => g.id === selectedGroup)?.label ?? selectedGroup;
 
   if (words.length === 0) {
     const isRunning = transcribeState?.status === 'running';
@@ -340,30 +381,68 @@ function FamilyLanguageAudit({
               onClick={() => setSelectedGroup('custom')}
               className={`px-2 py-0.5 rounded border transition ${
                 selectedGroup === 'custom'
-                  ? 'border-violet-400/70 bg-violet-500/25 text-white font-semibold'
+                  ? 'border-cyan-400/70 bg-cyan-500/25 text-white font-semibold'
                   : 'border-[var(--border-color)] bg-[var(--bg-tertiary)] text-[var(--text-muted)] hover:text-white'
               }`}
             >
-              Custom ({countsByGroup.custom.leftIn}/{countsByGroup.custom.total})
+              Search ({countsByGroup.custom.leftIn}/{countsByGroup.custom.total})
+            </button>
+          )}
+          {replacedHits.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setSelectedGroup('replaced')}
+              className={`px-2 py-0.5 rounded border transition ${
+                selectedGroup === 'replaced'
+                  ? 'border-violet-300 bg-violet-500/40 text-white font-semibold'
+                  : 'border-violet-400/70 bg-violet-500/25 text-violet-100 hover:bg-violet-500/35'
+              }`}
+            >
+              Replaced ({replacedHits.length})
             </button>
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <input
-            type="text"
-            value={customTerms}
-            onChange={(e) => setCustomTerms(e.target.value)}
-            placeholder="Custom words/phrases (comma-separated, * wildcard ok)…"
-            className="input text-xs flex-1 min-w-[180px] py-1"
-          />
-          <label className="flex items-center gap-1.5 cursor-pointer text-slate-200 whitespace-nowrap">
+          <div className="relative flex-1 min-w-[200px] flex items-center">
             <input
-              type="checkbox"
-              checked={leftInOnly}
-              onChange={(e) => setLeftInOnly(e.target.checked)}
+              type="text"
+              value={customTerms}
+              onChange={(e) => {
+                const next = e.target.value;
+                setCustomTerms(next);
+                if (next.trim()) {
+                  setSelectedGroup('custom');
+                } else if (selectedGroup === 'custom') {
+                  setSelectedGroup('all');
+                }
+              }}
+              placeholder="Search word or phrase (e.g. damn, ass, son of a, fuck*)…"
+              className="w-full rounded bg-slate-950/90 border border-slate-500/70 focus:border-cyan-400 focus:outline-none px-2.5 py-1.5 pr-7 text-xs text-white placeholder:text-slate-400"
             />
-            <span>Left in only</span>
-          </label>
+            {customTerms && (
+              <button
+                type="button"
+                aria-label="Clear word search"
+                onClick={() => {
+                  setCustomTerms('');
+                  if (selectedGroup === 'custom') setSelectedGroup('all');
+                }}
+                className="absolute right-1.5 text-slate-400 hover:text-white px-1 text-sm leading-none"
+              >
+                ×
+              </button>
+            )}
+          </div>
+          {selectedGroup !== 'replaced' && (
+            <label className="flex items-center gap-1.5 cursor-pointer text-slate-200 whitespace-nowrap">
+              <input
+                type="checkbox"
+                checked={leftInOnly}
+                onChange={(e) => setLeftInOnly(e.target.checked)}
+              />
+              <span>Left in only</span>
+            </label>
+          )}
           {visibleLeftIn.length > 0 && (
             <button
               type="button"
@@ -384,10 +463,23 @@ function FamilyLanguageAudit({
 
       <div className="flex-1 overflow-y-auto p-2.5 space-y-1.5">
         {visibleHits.length === 0 ? (
-          <div className="py-6 text-center text-[var(--text-muted)]">
-            {leftInOnly
-              ? 'No unfiltered matches left in this group.'
-              : 'No matches found in the local transcript for this group.'}
+          <div className="py-6 text-center text-[var(--text-muted)] space-y-2">
+            <div>
+              {selectedGroup === 'replaced'
+                ? 'No replaced words in this movie yet.'
+                : leftInOnly
+                  ? 'No unfiltered matches left in this group.'
+                  : 'No matches found in the local transcript for this group.'}
+            </div>
+            {hiddenByLeftInCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setLeftInOnly(false)}
+                className="px-2.5 py-1 rounded border border-cyan-400/50 bg-cyan-500/15 text-cyan-100 hover:bg-cyan-500/25 font-medium"
+              >
+                {hiddenByLeftInCount} already muted/replaced/skipped — Show all matches
+              </button>
+            )}
           </div>
         ) : (
           visibleHits.map((hit) => (
