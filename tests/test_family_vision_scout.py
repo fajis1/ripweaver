@@ -61,36 +61,79 @@ def test_lookup_movie_advisory_dtdd_uses_header_and_classifies_severity():
             "headers": headers,
             "allow_redirects": allow_redirects,
         })
-        if "dddsearch" in url:
+        if url.endswith("/api/v3/items"):
             return _FakeResp(
                 200,
-                {
-                    "items": [
-                        {"id": 11, "name": "Other Film", "releaseYear": 1999},
-                        {"id": 42, "name": "Target Film", "releaseYear": 2009},
-                    ]
-                },
+                [
+                    {
+                        "id": 11,
+                        "name": "Target Film",
+                        "releaseYear": 1999,
+                        "itemTypeName": "TV",
+                    },
+                    {
+                        "id": 42,
+                        "name": "Target Film",
+                        "releaseYear": 2009,
+                        "itemTypeName": "Movie",
+                    },
+                ],
+            )
+        if url.endswith("/api/v3/items/42/ratings"):
+            return _FakeResp(
+                200,
+                [
+                    {
+                        "id": 1001,
+                        "yes": 1,
+                        "no": 0,
+                        "position1": 0,
+                        "position2": 12,
+                        "position3": 10,
+                        "safePosition1": 0,
+                        "safePosition2": 13,
+                        "safePosition3": 0,
+                        "cueDescription": "Stairs scene begins",
+                        "triggerDescription": "Revealing lingerie shot",
+                    },
+                    {
+                        "id": 1002,
+                        "yes": 0,
+                        "no": 1,
+                        "position1": 0,
+                        "position2": 50,
+                        "position3": 0,
+                        "triggerDescription": "Should be ignored",
+                    },
+                ],
             )
         return _FakeResp(
             200,
             {
+                "id": 42,
                 "topicItemStats": [
                     {
+                        "topicId": 77,
                         "yesSum": 8,
                         "noSum": 1,
-                        "topic": {"name": "Are there sexual scenes"},
+                        "numComments": 3,
+                        "topicName": "there are sexual scenes",
                     },
                     {
+                        "topicId": 88,
                         "yesSum": 0,
                         "noSum": 10,
-                        "topic": {"name": "Is there explicit nudity"},
+                        "numComments": 0,
+                        "topicName": "explicit nudity",
                     },
                     {
+                        "topicId": 99,
                         "yesSum": 20,
                         "noSum": 0,
-                        "topic": {"name": "Is a car destroyed"},
+                        "numComments": 5,
+                        "topicName": "a car is destroyed",
                     },
-                ]
+                ],
             },
         )
 
@@ -98,57 +141,79 @@ def test_lookup_movie_advisory_dtdd_uses_header_and_classifies_severity():
         "Target Film (2009) - 1080p",
         None,
         api_key="dtdd-secret",
+        duration_ms=7_200_000,
+        pad_ms=30_000,
         get=fake_get,
     )
     assert adv.source == "doesthedogdie"
     assert adv.sex_nudity_severity == "moderate"
-    assert adv.scene_cues == ("Are there sexual scenes",)
-    assert len(calls) == 2
+    assert "Stairs scene begins" in adv.scene_cues
+    assert "Revealing lingerie shot" in adv.scene_cues
+    assert "there are sexual scenes" in adv.scene_cues
+    assert "Should be ignored" not in adv.scene_cues
+    # 12:10 = 730s (-30s = 700s), 13:00 = 780s (+30s = 810s)
+    assert adv.direct_windows == ((700_000, 810_000),)
+    assert len(calls) == 3
     assert "dtdd-secret" not in calls[0]["url"]
+    assert calls[0]["params"] == {"q": "Target Film 2009"}
     assert calls[0]["headers"]["X-API-KEY"] == "dtdd-secret"
     assert calls[0]["allow_redirects"] is False
-    assert calls[1]["url"].endswith("/media/42")
+    assert calls[1]["url"].endswith("/api/v3/items/42")
+    assert calls[2]["url"].endswith("/api/v3/items/42/ratings")
+    assert calls[2]["params"] == {"topicId": 77}
 
 
-def test_lookup_movie_advisory_dtdd_reports_none_and_severe():
+def test_lookup_movie_advisory_dtdd_reports_none_severe_and_429_degrades():
     def none_get(url, **_kw):
-        if "dddsearch" in url:
-            return _FakeResp(200, {"items": [{"id": 1, "releaseYear": 2020}]})
+        if url.endswith("/api/v3/items"):
+            return _FakeResp(
+                200, [{"id": 1, "releaseYear": 2020, "itemTypeName": "Movie"}]
+            )
         return _FakeResp(
             200,
             {
                 "topicItemStats": [
-                    {"yesSum": 0, "noSum": 6, "topic": {"name": "Is there nudity"}},
-                    {"yesSum": 0, "noSum": 5, "topic": {"name": "Are there sex scenes"}},
+                    {"yesSum": 0, "noSum": 6, "topicName": "nudity"},
+                    {"yesSum": 0, "noSum": 5, "topicName": "sex scenes"},
                 ]
             },
         )
 
     assert (
-        lookup_movie_advisory_dtdd("Safe", 2020, api_key="k", get=none_get).sex_nudity_severity
+        lookup_movie_advisory_dtdd(
+            "Safe", 2020, api_key="k", get=none_get
+        ).sex_nudity_severity
         == "none"
     )
 
-    def severe_get(url, **_kw):
-        if "dddsearch" in url:
-            return _FakeResp(200, {"items": [{"id": 2, "releaseYear": 2020}]})
+    def severe_rate_limited_get(url, **_kw):
+        if url.endswith("/api/v3/items"):
+            return _FakeResp(
+                200, [{"id": 2, "releaseYear": 2020, "itemTypeName": "Movie"}]
+            )
+        if url.endswith("/ratings"):
+            return _FakeResp(429, {"error": "rate_limit_exceeded"})
         return _FakeResp(
             200,
             {
                 "topicItemStats": [
                     {
+                        "topicId": 55,
                         "yesSum": 10,
                         "noSum": 1,
-                        "topic": {"name": "Is there explicit sexual content"},
+                        "numComments": 4,
+                        "topicName": "explicit sexual content",
                     }
                 ]
             },
         )
 
-    assert (
-        lookup_movie_advisory_dtdd("Adult", 2020, api_key="k", get=severe_get).sex_nudity_severity
-        == "severe"
+    adv = lookup_movie_advisory_dtdd(
+        "Adult", 2020, api_key="k", get=severe_rate_limited_get
     )
+    assert adv.sex_nudity_severity == "severe"
+    assert adv.scene_cues == ("explicit sexual content",)
+    assert adv.direct_windows == ()
 
 
 def test_parse_angelfin_json_and_timestamp_ranges():

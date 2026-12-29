@@ -21,7 +21,7 @@ from mkv_episode_matcher.media.gemini_failover import (
 )
 
 GENERATE_CONTENT_URL = "https://generativelanguage.googleapis.com/v1beta/models"
-DTDD_BASE_URL = "https://www.doesthedogdie.com"
+DTDD_BASE_URL = "https://www.doesthedogdie.com/api/v3"
 AdvisorySeverity = Literal["none", "mild", "moderate", "severe", "unknown"]
 AdvisorySource = Literal[
     "gemini_search", "doesthedogdie", "angelfin", "manual_hints", "combined", "none"
@@ -179,6 +179,7 @@ class FamilyAdvisoryError(RuntimeError):
 class MovieAdvisory(FamilyRecord):
     sex_nudity_severity: AdvisorySeverity = "unknown"
     scene_cues: tuple[str, ...] = Field(default=(), max_length=_MAX_CUES)
+    direct_windows: tuple[tuple[int, int], ...] = ()
     source: AdvisorySource = "none"
 
 
@@ -243,6 +244,7 @@ def merge_advisories(*advisories: MovieAdvisory) -> MovieAdvisory:
     """Combine advisories from multiple sources, keeping the strongest severity."""
     cues: list[str] = []
     seen: set[str] = set()
+    windows: list[tuple[int, int]] = []
     severity: AdvisorySeverity = "unknown"
     sources: set[str] = set()
     for adv in advisories:
@@ -252,6 +254,7 @@ def merge_advisories(*advisories: MovieAdvisory) -> MovieAdvisory:
             severity, 0
         ):
             severity = adv.sex_nudity_severity
+        windows.extend(adv.direct_windows)
         for cue in adv.scene_cues:
             key = cue.casefold()
             if key not in seen and len(cues) < _MAX_CUES:
@@ -266,31 +269,46 @@ def merge_advisories(*advisories: MovieAdvisory) -> MovieAdvisory:
     return MovieAdvisory(
         sex_nudity_severity=severity,
         scene_cues=tuple(cues),
+        direct_windows=tuple(merge_intervals(windows)),
         source=source,
     )
 
 
 def _pick_dtdd_item_id(items: object, target_year: int | None) -> int | None:
+    if isinstance(items, dict):
+        items = items.get("items")
     if not isinstance(items, list):
         return None
-    fallback: int | None = None
+    movie_fallback: int | None = None
+    any_fallback: int | None = None
     for entry in items:
-        if not isinstance(entry, dict) or not isinstance(entry.get("id"), int):
+        if not isinstance(entry, dict):
             continue
-        if isinstance(entry["id"], bool):
+        item_id = entry.get("id")
+        if not isinstance(item_id, int) or isinstance(item_id, bool):
             continue
-        if fallback is None:
-            fallback = entry["id"]
-        if target_year is not None and entry.get("releaseYear") == target_year:
-            return entry["id"]
-    return fallback
+        is_movie = str(entry.get("itemTypeName") or "").casefold() == "movie"
+        year_match = target_year is not None and entry.get("releaseYear") == target_year
+        if is_movie and year_match:
+            return item_id
+        if is_movie and movie_fallback is None:
+            movie_fallback = item_id
+        if year_match and any_fallback is None:
+            any_fallback = item_id
+        if any_fallback is None:
+            any_fallback = item_id
+    return movie_fallback if movie_fallback is not None else any_fallback
 
 
-def _dtdd_topic_hit(row: object) -> tuple[str, AdvisorySeverity] | Literal["no"] | None:
+def _dtdd_topic_hit(
+    row: object,
+) -> tuple[int | None, str, AdvisorySeverity, int] | Literal["no"] | None:
     if not isinstance(row, dict):
         return None
-    topic = row.get("topic")
-    name = topic.get("name") if isinstance(topic, dict) else None
+    name = row.get("topicName")
+    if not isinstance(name, str):
+        topic = row.get("topic")
+        name = topic.get("name") if isinstance(topic, dict) else None
     if not isinstance(name, str) or not _DTDD_SEX_TOPIC_RE.search(name):
         return None
     yes_sum, no_sum = row.get("yesSum"), row.get("noSum")
@@ -300,15 +318,28 @@ def _dtdd_topic_hit(row: object) -> tuple[str, AdvisorySeverity] | Literal["no"]
         return "no"
     if not (yes_sum > no_sum and yes_sum >= 2):
         return None
+    raw_tid = row.get("topicId")
+    topic_id = raw_tid if isinstance(raw_tid, int) and not isinstance(raw_tid, bool) else None
+    raw_comments = row.get("numComments")
+    num_comments = (
+        raw_comments
+        if isinstance(raw_comments, int) and not isinstance(raw_comments, bool)
+        else 0
+    )
     if _DTDD_SEVERE_TOPIC_RE.search(name) and yes_sum >= 5 and yes_sum >= 2 * no_sum:
-        return name, "severe"
-    return name, ("moderate" if yes_sum >= 3 else "mild")
+        sev: AdvisorySeverity = "severe"
+    else:
+        sev = "moderate" if yes_sum >= 3 else "mild"
+    return topic_id, name, sev, num_comments
 
 
-def _classify_dtdd_stats(stats: object) -> tuple[AdvisorySeverity, tuple[str, ...]]:
+def _classify_dtdd_stats(
+    stats: object,
+) -> tuple[AdvisorySeverity, tuple[str, ...], list[int]]:
     if not isinstance(stats, list):
-        return "unknown", ()
+        return "unknown", (), []
     cues: list[str] = []
+    rating_topics: list[tuple[int, int]] = []
     severity: AdvisorySeverity = "unknown"
     clear_no_count = 0
     for row in stats:
@@ -316,13 +347,118 @@ def _classify_dtdd_stats(stats: object) -> tuple[AdvisorySeverity, tuple[str, ..
         if hit == "no":
             clear_no_count += 1
         elif hit is not None:
-            name, candidate = hit
+            topic_id, name, candidate, num_comments = hit
             cues.append(name)
+            if topic_id is not None:
+                rating_topics.append((num_comments, topic_id))
             if _SEVERITY_RANK[candidate] > _SEVERITY_RANK[severity]:
                 severity = candidate
     if severity == "unknown" and clear_no_count >= 2:
         severity = "none"
-    return severity, _sanitize_cues(cues)
+    rating_topics.sort(reverse=True)
+    ordered_ids = [tid for _count, tid in rating_topics]
+    return severity, _sanitize_cues(cues), ordered_ids
+
+
+def _dtdd_hms_to_ms(h: object, m: object, s: object) -> int | None:
+    vals = (h, m, s)
+    if all(v is None or v == -1 for v in vals):
+        return None
+    parts: list[int] = []
+    for v in vals:
+        if v is None or v == -1:
+            parts.append(0)
+        elif isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+            parts.append(v)
+        else:
+            return None
+    total_ms = (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000
+    return total_ms if total_ms > 0 else None
+
+
+def _parse_dtdd_rating_window(
+    rating: dict[str, object],
+    *,
+    duration_ms: int | None,
+    pad_ms: int,
+) -> tuple[int, int] | None:
+    start_ms = _dtdd_hms_to_ms(
+        rating.get("position1"), rating.get("position2"), rating.get("position3")
+    )
+    if start_ms is None:
+        return None
+    end_ms = _dtdd_hms_to_ms(
+        rating.get("safePosition1"),
+        rating.get("safePosition2"),
+        rating.get("safePosition3"),
+    )
+    if end_ms is None or end_ms <= start_ms:
+        end_ms = start_ms + 30_000
+    padded_start = max(0, start_ms - max(0, pad_ms))
+    padded_end = end_ms + max(0, pad_ms)
+    if duration_ms is not None and duration_ms > 0:
+        padded_end = min(duration_ms, padded_end)
+    return (padded_start, padded_end) if padded_end > padded_start else None
+
+
+def _fetch_dtdd_topic_ratings(
+    item_id: int,
+    topic_ids: Sequence[int],
+    *,
+    headers: dict[str, str],
+    get: Callable,
+    timeout: tuple[float, float],
+    duration_ms: int | None,
+    pad_ms: int,
+) -> tuple[list[tuple[int, int]], list[str]]:
+    windows: list[tuple[int, int]] = []
+    cues: list[str] = []
+    for topic_id in topic_ids:
+        try:
+            resp = get(
+                f"{DTDD_BASE_URL}/items/{item_id}/ratings",
+                params={"topicId": topic_id},
+                headers=headers,
+                timeout=timeout,
+                allow_redirects=False,
+            )
+            if resp.status_code == 429 or resp.status_code != 200:
+                break
+            rows = resp.json()
+        except (requests.RequestException, ValueError):
+            break
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict) or row.get("no") == 1:
+                continue
+            win = _parse_dtdd_rating_window(
+                row, duration_ms=duration_ms, pad_ms=pad_ms
+            )
+            if win is not None:
+                windows.append(win)
+            for key in ("cueDescription", "triggerDescription"):
+                val = row.get(key)
+                if isinstance(val, str) and val.strip():
+                    cues.append(val.strip())
+    return windows, cues
+
+
+def _dtdd_search_params(
+    *,
+    safe_imdb: str,
+    tmdb_id: int | None,
+    safe_title: str,
+    effective_year: int | None,
+) -> dict[str, str] | None:
+    if _IMDB_ID_RE.fullmatch(safe_imdb):
+        return {"imdb": safe_imdb}
+    if isinstance(tmdb_id, int) and not isinstance(tmdb_id, bool) and tmdb_id > 0:
+        return {"tmdb": str(tmdb_id)}
+    if safe_title:
+        query = f"{safe_title} {effective_year}" if effective_year else safe_title
+        return {"q": query}
+    return None
 
 
 def lookup_movie_advisory_dtdd(
@@ -331,21 +467,29 @@ def lookup_movie_advisory_dtdd(
     *,
     api_key: str,
     imdb_id: str | None = None,
+    tmdb_id: int | None = None,
+    duration_ms: int | None = None,
+    pad_ms: int = 30_000,
+    max_rating_topics: int = 5,
     get: Callable = requests.get,
     timeout: tuple[float, float] = (5.0, 20.0),
 ) -> MovieAdvisory:
-    """Query DoesTheDogDie.com API using ONLY title/year or IMDb ID."""
+    """Query DoesTheDogDie.com API v3.0 using ONLY title/year or IMDb/TMDB ID."""
     safe_imdb = imdb_id.strip() if isinstance(imdb_id, str) else ""
-    has_imdb = bool(_IMDB_ID_RE.fullmatch(safe_imdb))
     safe_title, inferred_year = sanitize_title_for_advisory(title)
-    if not api_key or not api_key.strip() or (not has_imdb and not safe_title):
-        return MovieAdvisory()
     effective_year = year if year is not None else inferred_year
+    params = _dtdd_search_params(
+        safe_imdb=safe_imdb,
+        tmdb_id=tmdb_id,
+        safe_title=safe_title,
+        effective_year=effective_year,
+    )
+    if not api_key or not api_key.strip() or params is None:
+        return MovieAdvisory()
     headers = {"X-API-KEY": api_key.strip(), "Accept": "application/json"}
-    params = {"imdb": safe_imdb} if has_imdb else {"q": safe_title}
     try:
         search_resp = get(
-            f"{DTDD_BASE_URL}/dddsearch",
+            f"{DTDD_BASE_URL}/items",
             params=params,
             headers=headers,
             timeout=timeout,
@@ -358,31 +502,45 @@ def lookup_movie_advisory_dtdd(
         search_data = search_resp.json()
     except (requests.RequestException, ValueError) as exc:
         raise FamilyAdvisoryError("DoesTheDogDie search request failed") from exc
-    if not isinstance(search_data, dict):
-        return MovieAdvisory()
-    item_id = _pick_dtdd_item_id(search_data.get("items"), effective_year)
+    item_id = _pick_dtdd_item_id(search_data, effective_year)
     if item_id is None:
         return MovieAdvisory()
     try:
-        media_resp = get(
-            f"{DTDD_BASE_URL}/media/{item_id}",
+        detail_resp = get(
+            f"{DTDD_BASE_URL}/items/{item_id}",
             headers=headers,
             timeout=timeout,
             allow_redirects=False,
         )
-        if media_resp.status_code != 200:
+        if detail_resp.status_code != 200:
             raise FamilyAdvisoryError(
-                f"DoesTheDogDie media lookup failed (HTTP {media_resp.status_code})"
+                f"DoesTheDogDie item lookup failed (HTTP {detail_resp.status_code})"
             )
-        media_data = media_resp.json()
+        detail_data = detail_resp.json()
     except (requests.RequestException, ValueError) as exc:
-        raise FamilyAdvisoryError("DoesTheDogDie media request failed") from exc
-    if not isinstance(media_data, dict):
+        raise FamilyAdvisoryError("DoesTheDogDie item request failed") from exc
+    if not isinstance(detail_data, dict):
         return MovieAdvisory()
-    severity, cues = _classify_dtdd_stats(media_data.get("topicItemStats"))
+    severity, topic_cues, rating_topic_ids = _classify_dtdd_stats(
+        detail_data.get("topicItemStats")
+    )
+    rating_windows: list[tuple[int, int]] = []
+    rating_cues: list[str] = []
+    if rating_topic_ids and max_rating_topics > 0:
+        rating_windows, rating_cues = _fetch_dtdd_topic_ratings(
+            item_id,
+            rating_topic_ids[:max_rating_topics],
+            headers=headers,
+            get=get,
+            timeout=timeout,
+            duration_ms=duration_ms,
+            pad_ms=pad_ms,
+        )
+    all_cues = _sanitize_cues([*rating_cues, *topic_cues])
     return MovieAdvisory(
         sex_nudity_severity=severity,
-        scene_cues=cues,
+        scene_cues=all_cues,
+        direct_windows=tuple(merge_intervals(rating_windows, max_end=duration_ms)),
         source="doesthedogdie",
     )
 

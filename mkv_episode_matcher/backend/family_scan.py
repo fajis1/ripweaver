@@ -24,6 +24,7 @@ from mkv_episode_matcher.media.family_advisory import (
     lookup_movie_advisory_dtdd,
     lookup_movie_advisory_gemini,
     merge_advisories,
+    merge_intervals,
     parse_angelfin_and_timestamp_hints,
     sanitize_title_for_advisory,
 )
@@ -561,6 +562,7 @@ def _resolve_guided_advisory(
                 clean_title,
                 release_year,
                 api_key=env.doesthedogdie_api_key,
+                duration_ms=duration_ms,
             )
             combined = merge_advisories(combined, dtdd_adv)
         except Exception as exc:
@@ -587,7 +589,11 @@ def _resolve_guided_advisory(
             combined = merge_advisories(combined, remote_adv)
         except Exception as exc:
             logger.warning("Advisory lookup skipped safely: {}", type(exc).__name__)
-    return combined.scene_cues, combined.sex_nudity_severity, tuple(direct_windows)
+    merged_windows = merge_intervals(
+        list(direct_windows) + list(combined.direct_windows),
+        max_end=duration_ms,
+    )
+    return combined.scene_cues, combined.sex_nudity_severity, tuple(merged_windows)
 
 
 def run_builtin_analyzer(
