@@ -1517,7 +1517,9 @@ function FamilyEditorView() {
     if (!draftRange) return;
     if (action === 'restore') {
       if (activeFindingId) {
-        void applyRevision({ op: 'override', finding_id: activeFindingId, decision: 'restore' }, 'Restored finding.');
+        const fid = activeFindingId;
+        setActiveFindingId(null);
+        void applyRevision({ op: 'override', finding_id: fid, decision: 'restore' }, 'Removed from timeline (Ctrl+Z to undo).');
       } else {
         void applyRevision(
           { op: 'restore_range', start_ms: draftRange.start_ms, end_ms: draftRange.end_ms },
@@ -1868,6 +1870,19 @@ function FamilyEditorView() {
         }
         return;
       }
+      if ((event.key === 'Delete' || event.key === 'Backspace') && activeFindingId && !busy) {
+        const found = detail?.findings.find((f) => f.finding_id === activeFindingId);
+        if (found && found.decision !== 'restore' && found.decision !== 'disabled') {
+          event.preventDefault();
+          const fid = activeFindingId;
+          setActiveFindingId(null);
+          void applyRevision(
+            { op: 'override', finding_id: fid, decision: 'restore' },
+            'Removed from timeline (Ctrl+Z to undo).',
+          );
+          return;
+        }
+      }
       if (event.key === '[' && playheadMs !== null && draftRange) {
         event.preventDefault();
         const nextStart = Math.min(draftRange.end_ms - 20, playheadMs);
@@ -1883,7 +1898,7 @@ function FamilyEditorView() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [applyRevision, autoCommitActiveRange, busy, detail?.session.can_undo, draftRange, playFromPlayhead, playSelectionRange, playheadMs]);
+  }, [activeFindingId, applyRevision, autoCommitActiveRange, busy, detail?.findings, detail?.session.can_undo, draftRange, playFromPlayhead, playSelectionRange, playheadMs]);
 
   const { videoCount, audioCount } = useMemo(() => {
     if (!detail) return { videoCount: 0, audioCount: 0 };
@@ -2980,8 +2995,13 @@ function FamilyEditorView() {
               <button className="px-3 py-1 rounded bg-rose-500/90 hover:bg-rose-400 text-white font-semibold" disabled={busy} onClick={() => commitDraftAction('skip')}>
                 Skip / Cut
               </button>
-              <button className="px-3 py-1 rounded bg-emerald-600/90 hover:bg-emerald-500 text-white font-semibold" disabled={busy} onClick={() => commitDraftAction('restore')}>
-                Keep
+              <button
+                className="px-3 py-1 rounded bg-emerald-600/90 hover:bg-emerald-500 text-white font-semibold"
+                disabled={busy}
+                title="Remove from timeline / Keep original (Delete key)"
+                onClick={() => commitDraftAction('restore')}
+              >
+                Delete / Keep
               </button>
               <button
                 className="px-2.5 py-1 rounded bg-sky-600/80 hover:bg-sky-500 text-white font-medium disabled:opacity-40"

@@ -47,9 +47,24 @@ interface FamilyTimelineProps {
 }
 
 type DragState =
-  | { type: 'start'; originX: number; initStart: number; initEnd: number; lastStart: number; lastEnd: number }
-  | { type: 'end'; originX: number; initStart: number; initEnd: number; lastStart: number; lastEnd: number }
-  | { type: 'move'; originX: number; initStart: number; initEnd: number; lastStart: number; lastEnd: number }
+  | {
+      type: 'start' | 'end';
+      originX: number;
+      initStart: number;
+      initEnd: number;
+      lastStart: number;
+      lastEnd: number;
+      ignoredWords: Set<number>;
+      snapped: { wordIndex: number; snappedMs: number; anchorX: number } | null;
+    }
+  | {
+      type: 'move';
+      originX: number;
+      initStart: number;
+      initEnd: number;
+      lastStart: number;
+      lastEnd: number;
+    }
   | { type: 'seek' };
 
 const RULER_H = 20;
@@ -58,6 +73,8 @@ const WAVE_H = 74;
 const TOTAL_H = RULER_H + WORD_H + WAVE_H;
 const TICK_STEPS_MS = [100, 250, 500, 1000, 2000, 5000, 10000, 15000, 30000];
 const MIN_DRAFT_MS = 20;
+const SNAP_THRESHOLD_PX = 8;
+const UNSNAP_THRESHOLD_PX = 12;
 
 function formatTick(ms: number): string {
   const clamped = Math.max(0, Math.round(ms));
@@ -96,8 +113,14 @@ function FamilyTimeline({
   const trackRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const dragRef = useRef<DragState | null>(null);
+  const lastSnappedRef = useRef<{ edge: 'start' | 'end'; wordIndex: number; snappedMs: number } | null>(null);
   const [width, setWidth] = useState(0);
   const [dragMode, setDragMode] = useState<DragState['type'] | null>(null);
+  const [snapGuideMs, setSnapGuideMs] = useState<number | null>(null);
+
+  useEffect(() => {
+    lastSnappedRef.current = null;
+  }, [activeFindingId]);
 
   const spanMs = Math.max(100, viewEndMs - viewStartMs);
   const toX = (ms: number) => ((ms - viewStartMs) / spanMs) * width;
@@ -191,16 +214,88 @@ function FamilyTimeline({
   ) => {
     event.stopPropagation();
     if (event.button !== 0 || !trackRef.current) return;
-    dragRef.current = {
-      type,
-      originX: event.clientX,
-      initStart: draftStartMs,
-      initEnd: draftEndMs,
-      lastStart: draftStartMs,
-      lastEnd: draftEndMs,
-    };
+    if (type === 'start' || type === 'end') {
+      const ignoredWords = new Set<number>();
+      const initPos = type === 'start' ? draftStartMs : draftEndMs;
+      const lastSnap = lastSnappedRef.current;
+      if (lastSnap && lastSnap.edge === type && Math.abs(initPos - lastSnap.snappedMs) <= 5) {
+        ignoredWords.add(lastSnap.wordIndex);
+        lastSnappedRef.current = null;
+      }
+      for (const word of visibleWords) {
+        if (Math.abs(initPos - word.start_ms) <= 3 || Math.abs(initPos - word.end_ms) <= 3) {
+          ignoredWords.add(word.index);
+        }
+      }
+      dragRef.current = {
+        type,
+        originX: event.clientX,
+        initStart: draftStartMs,
+        initEnd: draftEndMs,
+        lastStart: draftStartMs,
+        lastEnd: draftEndMs,
+        ignoredWords,
+        snapped: null,
+      };
+    } else {
+      dragRef.current = {
+        type,
+        originX: event.clientX,
+        initStart: draftStartMs,
+        initEnd: draftEndMs,
+        lastStart: draftStartMs,
+        lastEnd: draftEndMs,
+      };
+    }
     setDragMode(type);
+    setSnapGuideMs(null);
     trackRef.current.setPointerCapture(event.pointerId);
+  };
+
+  const computeSnappedMs = (
+    rawMs: number,
+    minMs: number,
+    maxMs: number,
+    clientX: number,
+    altKey: boolean,
+    drag: Extract<DragState, { type: 'start' | 'end' }>,
+  ): number => {
+    const clamped = Math.max(minMs, Math.min(maxMs, rawMs));
+    if (altKey) {
+      drag.snapped = null;
+      setSnapGuideMs(null);
+      return clamped;
+    }
+    if (drag.snapped) {
+      if (Math.abs(clientX - drag.snapped.anchorX) < UNSNAP_THRESHOLD_PX) {
+        setSnapGuideMs(drag.snapped.snappedMs);
+        return drag.snapped.snappedMs;
+      }
+      // User moved past break-away distance: ignore this word for the rest of the drag.
+      drag.ignoredWords.add(drag.snapped.wordIndex);
+      drag.snapped = null;
+      setSnapGuideMs(null);
+      return clamped;
+    }
+    if (visibleWords.length === 0) return clamped;
+    const snapThresholdMs = Math.max(25, Math.round((SNAP_THRESHOLD_PX / Math.max(1, width)) * spanMs));
+    let best: { wordIndex: number; ms: number; dist: number } | null = null;
+    for (const word of visibleWords) {
+      if (drag.ignoredWords.has(word.index)) continue;
+      for (const edgeMs of [word.start_ms, word.end_ms]) {
+        if (edgeMs < minMs || edgeMs > maxMs) continue;
+        const dist = Math.abs(clamped - edgeMs);
+        if (dist <= snapThresholdMs && (!best || dist < best.dist)) {
+          best = { wordIndex: word.index, ms: edgeMs, dist };
+        }
+      }
+    }
+    if (best) {
+      drag.snapped = { wordIndex: best.wordIndex, snappedMs: best.ms, anchorX: clientX };
+      setSnapGuideMs(best.ms);
+      return best.ms;
+    }
+    return clamped;
   };
 
   const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -213,12 +308,26 @@ function FamilyTimeline({
     }
     const deltaMs = Math.round(((event.clientX - drag.originX) / width) * spanMs);
     if (drag.type === 'start') {
-      const next = Math.max(0, Math.min(drag.initEnd - MIN_DRAFT_MS, drag.initStart + deltaMs));
+      const next = computeSnappedMs(
+        drag.initStart + deltaMs,
+        0,
+        drag.initEnd - MIN_DRAFT_MS,
+        event.clientX,
+        event.altKey,
+        drag,
+      );
       drag.lastStart = next;
       drag.lastEnd = drag.initEnd;
       onChangeDraft(next, drag.initEnd);
     } else if (drag.type === 'end') {
-      const next = Math.min(durationMs, Math.max(drag.initStart + MIN_DRAFT_MS, drag.initEnd + deltaMs));
+      const next = computeSnappedMs(
+        drag.initEnd + deltaMs,
+        drag.initStart + MIN_DRAFT_MS,
+        durationMs,
+        event.clientX,
+        event.altKey,
+        drag,
+      );
       drag.lastStart = drag.initStart;
       drag.lastEnd = next;
       onChangeDraft(drag.initStart, next);
@@ -236,6 +345,12 @@ function FamilyTimeline({
     if (!drag) return;
     dragRef.current = null;
     setDragMode(null);
+    setSnapGuideMs(null);
+    if (drag.type === 'start' || drag.type === 'end') {
+      lastSnappedRef.current = drag.snapped
+        ? { edge: drag.type, wordIndex: drag.snapped.wordIndex, snappedMs: drag.snapped.snappedMs }
+        : null;
+    }
     if (trackRef.current?.hasPointerCapture(event.pointerId)) {
       trackRef.current.releasePointerCapture(event.pointerId);
     }
@@ -249,13 +364,14 @@ function FamilyTimeline({
   const draftW = Math.max(12, draftX1 - draftX0);
   const draftVisible = draftEndMs >= viewStartMs && draftStartMs <= viewEndMs;
   const playheadX = playheadMs !== null ? toX(playheadMs) : null;
+  const snapGuideX = snapGuideMs !== null ? toX(snapGuideMs) : null;
 
   return (
     <div className="flex flex-col gap-1.5 select-none">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
         <div className="flex items-center gap-2">
           <span className="font-medium text-cyan-200">{draftLabel}</span>
-          <span>Click any A/V bar to select · Drag cyan edges (auto-saves) · Space plays selection</span>
+          <span>Click A/V bar (Del removes) · Drag cyan edges (snaps once per word, auto-saves) · Space plays selection</span>
         </div>
         <div className="flex items-center gap-1">
           <button type="button" className="px-2 py-0.5 rounded bg-[var(--bg-tertiary)] hover:bg-slate-600 text-white" onClick={() => onPan(-Math.round(spanMs * 0.4))}>← Pan</button>
@@ -335,6 +451,7 @@ function FamilyTimeline({
             .filter(
               (item) =>
                 item.decision !== 'disabled' &&
+                (item.decision !== 'restore' || item.finding_id === activeFindingId) &&
                 item.end_ms > viewStartMs &&
                 item.start_ms < viewEndMs,
             )
@@ -399,6 +516,14 @@ function FamilyTimeline({
             </div>
           )}
         </div>
+
+        {/* Snap guide line */}
+        {snapGuideX !== null && snapGuideX >= 0 && snapGuideX <= width && (
+          <div
+            style={{ left: `${snapGuideX}px` }}
+            className="pointer-events-none absolute top-[20px] bottom-0 z-40 w-px bg-cyan-200 shadow-[0_0_8px_rgba(34,211,238,1)]"
+          />
+        )}
 
         {/* Playhead needle */}
         {playheadX !== null && playheadX >= 0 && playheadX <= width && (
