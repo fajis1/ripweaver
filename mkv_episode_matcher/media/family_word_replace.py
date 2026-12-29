@@ -723,6 +723,27 @@ class ConfiguredWordReplacer:
         self.ffmpeg = ffmpeg
         self.remote_fn = remote_fn
         self.local_fn = local_fn
+        self.last_outcomes: list[dict[str, object]] = []
+
+    def clear_outcomes(self) -> None:
+        self.last_outcomes.clear()
+
+    def _record_outcome(
+        self,
+        *,
+        label: str,
+        used_replacement: bool,
+        reason: str,
+        stretch_ratio: float | None = None,
+    ) -> None:
+        entry: dict[str, object] = {
+            "label": label,
+            "used_replacement": used_replacement,
+            "reason": reason,
+        }
+        if stretch_ratio is not None:
+            entry["stretch_ratio"] = round(stretch_ratio, 2)
+        self.last_outcomes.append(entry)
 
     def _find_spec(
         self, abs_start_ms: int, abs_end_ms: int
@@ -781,6 +802,8 @@ class ConfiguredWordReplacer:
         target_len: int,
         sample_rate: int,
         channels: int,
+        *,
+        label: str = "",
     ) -> tuple[np.ndarray, float] | None:
         synth_native = resample_and_fit(
             synth,
@@ -791,6 +814,15 @@ class ConfiguredWordReplacer:
         )
         ratio = synth_native.shape[0] / max(1, target_len)
         if not (MIN_STRETCH_RATIO <= ratio <= MAX_STRETCH_RATIO):
+            self._record_outcome(
+                label=label,
+                used_replacement=False,
+                stretch_ratio=ratio,
+                reason=(
+                    f'"{label}" fell back to stem mute '
+                    f"(timing {ratio:.2f}× outside {MIN_STRETCH_RATIO:.2f}–{MAX_STRETCH_RATIO:.2f}×; try Nyra alignment)"
+                ),
+            )
             return None
         if self.ffmpeg is not None and abs(ratio - 1.0) > 0.02:
             try:
@@ -798,6 +830,12 @@ class ConfiguredWordReplacer:
                     self.ffmpeg, synth_native, sample_rate, ratio
                 )
             except Exception:
+                self._record_outcome(
+                    label=label,
+                    used_replacement=False,
+                    stretch_ratio=ratio,
+                    reason=f'"{label}" fell back to stem mute (audio time-stretch failed)',
+                )
                 return None
         fitted = resample_and_fit(
             synth_native,
@@ -812,6 +850,12 @@ class ConfiguredWordReplacer:
             gain = min(3.0, max(0.3, ref_rms / gen_rms))
             fitted = np.clip(fitted * gain, -1.0, 1.0).astype(np.float32)
         if not np.all(np.isfinite(fitted)):
+            self._record_outcome(
+                label=label,
+                used_replacement=False,
+                stretch_ratio=ratio,
+                reason=f'"{label}" fell back to stem mute (audio time-stretch failed)',
+            )
             return None
         return fitted, ratio
 
@@ -827,19 +871,47 @@ class ConfiguredWordReplacer:
             ctx.vocals, ctx.mute_start, ctx.mute_end, ctx.sample_rate
         )
         if ref is None:
+            self._record_outcome(
+                label=spec.replacement_text,
+                used_replacement=False,
+                reason=(
+                    f'"{spec.replacement_text}" fell back to stem mute '
+                    f"(need ≥{MIN_REFERENCE_SPEECH_SEC:.1f}s clean speech nearby)"
+                ),
+            )
             return None
         target_len = ctx.mute_end - ctx.mute_start
         target_ms = max(1, round(target_len * 1000 / ctx.sample_rate))
         synthesized = self._synthesize_candidate(ref, ctx.sample_rate, spec, target_ms)
         if synthesized is None:
+            self._record_outcome(
+                label=spec.replacement_text,
+                used_replacement=False,
+                reason=(
+                    f'"{spec.replacement_text}" fell back to stem mute '
+                    "(F5-TTS synthesis unavailable)"
+                ),
+            )
             return None
         synth, synth_sr = synthesized
         prepared = self._fit_and_normalize_clip(
-            synth, synth_sr, ref, target_len, ctx.sample_rate, ctx.vocals.shape[1]
+            synth,
+            synth_sr,
+            ref,
+            target_len,
+            ctx.sample_rate,
+            ctx.vocals.shape[1],
+            label=spec.replacement_text,
         )
         if prepared is None:
             return None
         fitted, ratio = prepared
+        self._record_outcome(
+            label=spec.replacement_text,
+            used_replacement=True,
+            stretch_ratio=ratio,
+            reason=f'F5-TTS replaced "{spec.replacement_text}" ({ratio:.2f}×)',
+        )
         return ReplacementResult(
             audio=fitted,
             sample_rate=ctx.sample_rate,

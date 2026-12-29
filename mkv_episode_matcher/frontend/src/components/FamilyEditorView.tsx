@@ -340,6 +340,9 @@ function FamilyEditorView() {
   const [viewWindow, setViewWindow] = useState<{ start_ms: number; end_ms: number } | null>(null);
   const [previewMode, setPreviewMode] = useState<'original' | 'edited'>('edited');
   const [previewWindow, setPreviewWindow] = useState<{ start_ms: number; end_ms: number } | null>(null);
+  const [previewLoadState, setPreviewLoadState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  const [previewMeta, setPreviewMeta] = useState<{ audio_mode: string; detail: string } | null>(null);
+  const activePreviewUrlRef = useRef<string | null>(null);
   const [peaks, setPeaks] = useState<number[]>([]);
   const [playheadMs, setPlayheadMs] = useState<number | null>(null);
 
@@ -1601,12 +1604,25 @@ function FamilyEditorView() {
     if (cleanReplacement) {
       payload.replacement_text = cleanReplacement;
     }
+    const targetStart = draftRange.start_ms;
+    const targetEnd = draftRange.end_ms;
     void applyRevision(
       payload,
       cleanReplacement
-        ? `Added REPLACE "${cleanReplacement}" (${formatMs(draftRange.start_ms)}–${formatMs(draftRange.end_ms)}).`
-        : `Added ${action.toUpperCase()} (${formatMs(draftRange.start_ms)}–${formatMs(draftRange.end_ms)}).`,
-    );
+        ? `Added REPLACE "${cleanReplacement}" (${formatMs(targetStart)}–${formatMs(targetEnd)}).`
+        : `Added ${action.toUpperCase()} (${formatMs(targetStart)}–${formatMs(targetEnd)}).`,
+    ).then((updated) => {
+      if (!updated || !cleanReplacement) return;
+      const created = updated.findings.find(
+        (row) =>
+          row.finding_id.startsWith('manual-') &&
+          row.effective_start_ms === targetStart &&
+          row.effective_end_ms === targetEnd,
+      );
+      if (created) {
+        setActiveFindingId(created.finding_id);
+      }
+    });
   };
 
   const fetchSuggestions = useCallback(
@@ -2062,6 +2078,7 @@ function FamilyEditorView() {
         modality: getModality(row),
         decision: row.decision,
         uncertain: row.uncertain,
+        replacement_text: row.replacement_text ?? null,
       })),
     [detail?.findings],
   );
@@ -2139,13 +2156,19 @@ function FamilyEditorView() {
     return detail.words.slice(wordOffset, wordOffset + WINDOW_WORDS);
   }, [detail, wordOffset, wordSearch]);
 
-  const wordStatus = (word: TimelineWord): 'mute' | 'skip' | null => {
+  const wordStatus = (
+    word: TimelineWord,
+  ): { kind: 'skip' | 'mute' | 'replace'; replacementText?: string } | null => {
     if (!detail) return null;
-    let state: 'mute' | 'skip' | null = null;
+    let state: { kind: 'skip' | 'mute' | 'replace'; replacementText?: string } | null = null;
     for (const edit of detail.effective_edits) {
       if (word.end_ms > edit.start_ms && word.start_ms < edit.end_ms) {
-        if (edit.action === 'skip') return 'skip';
-        state = 'mute';
+        if (edit.action === 'skip') return { kind: 'skip' };
+        if (edit.replacement_text) {
+          state = { kind: 'replace', replacementText: edit.replacement_text };
+        } else if (state?.kind !== 'replace') {
+          state = { kind: 'mute' };
+        }
       }
     }
     return state;
@@ -2155,6 +2178,35 @@ function FamilyEditorView() {
     detail && detail.session.has_source_preview && previewWindow
       ? `/family/sessions/${encodeURIComponent(detail.session.session_id)}/preview?start_ms=${previewWindow.start_ms}&end_ms=${previewWindow.end_ms}&mode=${previewMode}&rev=${previewMode === 'edited' ? detail.session.revision_sha256.slice(0, 8) : 'orig'}`
       : null;
+
+  useEffect(() => {
+    activePreviewUrlRef.current = previewUrl;
+    if (!previewUrl) {
+      setPreviewLoadState('idle');
+      setPreviewMeta(null);
+      return;
+    }
+    setPreviewLoadState('loading');
+    setPreviewMeta(null);
+  }, [previewUrl, previewMode]);
+
+  const fetchPreviewMeta = useCallback(() => {
+    if (previewMode !== 'edited' || !detail || !previewWindow || !previewUrl) return;
+    const requestedUrl = previewUrl;
+    const sessionId = detail.session.session_id;
+    const { start_ms, end_ms } = previewWindow;
+    void fetch(
+      `/family/sessions/${encodeURIComponent(sessionId)}/preview-meta?start_ms=${start_ms}&end_ms=${end_ms}&mode=edited`,
+    )
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (activePreviewUrlRef.current !== requestedUrl || !data) return;
+        if (typeof data.audio_mode === 'string' && typeof data.detail === 'string') {
+          setPreviewMeta({ audio_mode: data.audio_mode, detail: data.detail });
+        }
+      })
+      .catch(() => undefined);
+  }, [detail, previewMode, previewUrl, previewWindow]);
 
   const handleJump = () => {
     if (!detail) return;
@@ -2267,14 +2319,39 @@ function FamilyEditorView() {
   const activeIsAudioEdit = activeFinding
     ? getModality(activeFinding) === 'audio'
     : draftCategory !== 'sexual_scene';
+  const activeReplacementText =
+    activeFinding?.replacement_text ??
+    (draftRange
+      ? detail?.effective_edits.find(
+          (edit) =>
+            edit.action === 'mute' &&
+            Boolean(edit.replacement_text) &&
+            edit.start_ms === draftRange.start_ms &&
+            edit.end_ms === draftRange.end_ms,
+        )?.replacement_text ?? null
+      : null);
+  const draftHasUnalignedWords = useMemo(
+    () =>
+      Boolean(
+        detail &&
+          draftRange &&
+          detail.words.some(
+            (w) =>
+              !w.aligned &&
+              w.end_ms > draftRange.start_ms &&
+              w.start_ms < draftRange.end_ms,
+          ),
+      ),
+    [detail, draftRange],
+  );
   const replaceSpanKey = activeId && draftRange && activeIsAudioEdit
     ? `${activeId}:${draftRange.start_ms}:${draftRange.end_ms}`
     : null;
   const activeSuggestions = replaceSpanKey ? replaceCache[replaceSpanKey] ?? null : null;
 
   useEffect(() => {
-    setReplaceDraft(activeFinding?.replacement_text ?? '');
-  }, [activeFinding?.finding_id, activeFinding?.replacement_text]);
+    setReplaceDraft(activeReplacementText ?? '');
+  }, [activeFinding?.finding_id, activeReplacementText]);
 
   return (
     <div className="h-full flex flex-col gap-3 overflow-hidden">
@@ -3038,6 +3115,37 @@ function FamilyEditorView() {
                 >
                   Edited (After)
                 </button>
+                {previewMode === 'edited' && previewLoadState === 'loading' && (
+                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-violet-500/20 border border-violet-400/45 text-violet-100 text-[11px] font-medium">
+                    <span className="h-1.5 w-1.5 rounded-full bg-violet-300 animate-pulse" />
+                    Rendering Edited preview…
+                  </span>
+                )}
+                {previewMode === 'edited' && previewLoadState === 'error' && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-500/20 border border-red-400/45 text-red-200 text-[11px] font-medium">
+                    Preview failed to load
+                  </span>
+                )}
+                {previewMode === 'edited' && previewLoadState === 'ready' && previewMeta && (
+                  <span
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-medium max-w-[360px] truncate ${
+                      previewMeta.audio_mode === 'word_replace'
+                        ? 'bg-violet-500/25 border-violet-400/50 text-violet-100'
+                        : previewMeta.audio_mode === 'stem_mute_fallback'
+                          ? 'bg-amber-500/20 border-amber-400/50 text-amber-100'
+                          : previewMeta.audio_mode === 'stem_mute'
+                            ? 'bg-emerald-500/20 border-emerald-400/45 text-emerald-100'
+                            : 'bg-slate-700/60 border-slate-500/40 text-slate-200'
+                    }`}
+                    title={previewMeta.detail}
+                  >
+                    {previewMeta.audio_mode === 'word_replace' || previewMeta.audio_mode === 'stem_mute'
+                      ? `✓ ${previewMeta.detail}`
+                      : previewMeta.audio_mode === 'stem_mute_fallback'
+                        ? `⚠ ${previewMeta.detail}`
+                        : previewMeta.detail}
+                  </span>
+                )}
               </div>
             </div>
 
@@ -3049,7 +3157,18 @@ function FamilyEditorView() {
                 src={previewUrl}
                 onTimeUpdate={handleVideoTimeUpdate}
                 onLoadedMetadata={consumePendingSelectionPlay}
-                onCanPlay={consumePendingSelectionPlay}
+                onLoadedData={() => {
+                  setPreviewLoadState('ready');
+                  fetchPreviewMeta();
+                }}
+                onCanPlay={() => {
+                  setPreviewLoadState('ready');
+                  fetchPreviewMeta();
+                  consumePendingSelectionPlay();
+                }}
+                onError={() => {
+                  setPreviewLoadState('error');
+                }}
                 onPause={() => {
                   selectionPlayEndRef.current = null;
                 }}
@@ -3232,10 +3351,26 @@ function FamilyEditorView() {
               <div className="rounded-lg border border-violet-500/30 bg-violet-500/5 px-3 py-2 flex flex-col gap-1.5 text-xs">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-semibold text-violet-200">Word Replace (optional):</span>
+                  {activeReplacementText && (
+                    <span className="px-2 py-0.5 rounded-full bg-violet-500/30 border border-violet-400/55 text-violet-100 font-semibold">
+                      Replaced → &ldquo;{activeReplacementText}&rdquo;
+                    </span>
+                  )}
                   {(activeSuggestions?.flagged_text || activeFinding?.flagged_text) && (
                     <span className="font-mono text-rose-200 bg-rose-500/15 px-1.5 py-0.5 rounded">
                       &ldquo;{activeSuggestions?.flagged_text || activeFinding?.flagged_text}&rdquo;
                     </span>
+                  )}
+                  {draftHasUnalignedWords && (
+                    <button
+                      type="button"
+                      disabled={busy || !detail.session.has_source_preview}
+                      title="Selected word(s) use approximate Whisper timing (dashed border). Click to run Nyra alignment ±1 min."
+                      className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/50 text-amber-100 hover:bg-amber-500/30 font-medium disabled:opacity-40"
+                      onClick={() => void handleAlignWindow()}
+                    >
+                      ⚠ Approx timing — Tighten ±1m (Nyra)
+                    </button>
                   )}
                   {activeSuggestions && (
                     <span className="text-[var(--text-muted)]">
@@ -3292,14 +3427,15 @@ function FamilyEditorView() {
                   <button
                     type="button"
                     disabled={busy || !replaceDraft.trim()}
-                    className="px-2.5 py-1 rounded bg-violet-600/90 hover:bg-violet-500 text-white font-semibold disabled:opacity-40"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-violet-600/90 hover:bg-violet-500 text-white font-semibold disabled:opacity-40"
                     onClick={() => commitDraftAction('mute', replaceDraft)}
                   >
-                    Apply Replace
+                    {busy && <span className="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />}
+                    {busy ? 'Applying…' : 'Apply Replace'}
                   </button>
                   <button
                     type="button"
-                    disabled={busy || !activeFinding?.replacement_text}
+                    disabled={busy || !activeReplacementText}
                     className="px-2.5 py-1 rounded bg-[var(--bg-tertiary)] hover:bg-slate-600 text-slate-200 disabled:opacity-40"
                     onClick={() => {
                       setReplaceDraft('');
@@ -3321,10 +3457,20 @@ function FamilyEditorView() {
                   <button
                     key={`${edit.start_ms}-${idx}`}
                     type="button"
-                    title={`${edit.action} ${formatMs(edit.start_ms)}–${formatMs(edit.end_ms)}`}
+                    title={
+                      edit.action === 'mute' && edit.replacement_text
+                        ? `replace → "${edit.replacement_text}" ${formatMs(edit.start_ms)}–${formatMs(edit.end_ms)}`
+                        : `${edit.action} ${formatMs(edit.start_ms)}–${formatMs(edit.end_ms)}`
+                    }
                     onClick={() => focusRange(edit.start_ms, edit.end_ms, null)}
                     style={{ left: `${left}%`, width: `${width}%` }}
-                    className={`absolute top-0 bottom-0 ${edit.action === 'skip' ? 'bg-rose-500/85' : 'bg-amber-400/85'}`}
+                    className={`absolute top-0 bottom-0 ${
+                      edit.action === 'skip'
+                        ? 'bg-rose-500/85'
+                        : edit.replacement_text
+                          ? 'bg-violet-400/90'
+                          : 'bg-amber-400/85'
+                    }`}
                   />
                 );
               })}
@@ -3491,7 +3637,7 @@ function FamilyEditorView() {
                     <button
                       key={word.index}
                       type="button"
-                      title={`${formatMs(word.start_ms)}–${formatMs(word.end_ms)}${word.aligned ? ' (Nyra)' : ' (approx)'} · Click to seek · Ctrl+Click for options`}
+                      title={`${formatMs(word.start_ms)}–${formatMs(word.end_ms)}${word.aligned ? ' (Nyra)' : ' (approx)'}${state?.kind === 'replace' && state.replacementText ? ` · Replaced → "${state.replacementText}"` : ''} · Click to seek · Ctrl+Click for options`}
                       onClick={(e) => {
                         if (e.ctrlKey || e.metaKey) {
                           e.preventDefault();
@@ -3507,14 +3653,21 @@ function FamilyEditorView() {
                       className={`px-1 rounded transition ${
                         inDraft
                           ? 'ring-1 ring-cyan-300 bg-cyan-500/30 text-white'
-                          : state === 'skip'
+                          : state?.kind === 'skip'
                             ? 'bg-rose-500/30 text-rose-100 line-through'
-                            : state === 'mute'
-                              ? 'bg-amber-400/25 text-amber-100'
-                              : 'hover:bg-[var(--bg-tertiary)] text-[var(--text-primary)]'
+                            : state?.kind === 'replace'
+                              ? 'bg-violet-500/30 text-violet-100 border border-violet-400/45'
+                              : state?.kind === 'mute'
+                                ? 'bg-amber-400/25 text-amber-100'
+                                : 'hover:bg-[var(--bg-tertiary)] text-[var(--text-primary)]'
                       } ${!word.aligned ? 'border-b border-dashed border-zinc-500/60' : ''}`}
                     >
                       {word.text}
+                      {state?.kind === 'replace' && state.replacementText && (
+                        <span className="ml-1 text-[11px] text-violet-200 font-semibold">
+                          → {state.replacementText}
+                        </span>
+                      )}
                     </button>
                   );
                 })}

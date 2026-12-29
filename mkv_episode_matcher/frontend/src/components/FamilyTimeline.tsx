@@ -12,6 +12,7 @@ export interface TimelineEdit {
   start_ms: number;
   end_ms: number;
   action: 'mute' | 'skip';
+  replacement_text?: string | null;
 }
 
 export interface TimelineFinding {
@@ -21,6 +22,7 @@ export interface TimelineFinding {
   modality: 'video' | 'audio';
   decision: 'restore' | 'mute' | 'skip' | 'disabled';
   uncertain: boolean;
+  replacement_text?: string | null;
 }
 
 interface FamilyTimelineProps {
@@ -187,12 +189,16 @@ function FamilyTimeline({
       ctx.fillStyle =
         edit.action === 'skip'
           ? 'rgba(244, 63, 94, 0.34)'
-          : 'rgba(251, 191, 36, 0.30)';
+          : edit.replacement_text
+            ? 'rgba(139, 92, 246, 0.36)'
+            : 'rgba(251, 191, 36, 0.30)';
       ctx.fillRect(x0, 0, Math.max(2, x1 - x0), WAVE_H);
       ctx.fillStyle =
         edit.action === 'skip'
           ? 'rgba(244, 63, 94, 0.9)'
-          : 'rgba(251, 191, 36, 0.9)';
+          : edit.replacement_text
+            ? 'rgba(167, 139, 250, 0.95)'
+            : 'rgba(251, 191, 36, 0.9)';
       ctx.fillRect(x0, 0, Math.max(2, x1 - x0), 3);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -527,17 +533,27 @@ function FamilyTimeline({
                 item.finding_id !== activeFindingId &&
                 item.start_ms >= draftStartMs &&
                 item.end_ms <= draftEndMs;
+              const isReplaced =
+                item.modality === 'audio' &&
+                item.decision === 'mute' &&
+                Boolean(item.replacement_text);
               const barClass =
                 item.modality === 'video'
                   ? 'bg-fuchsia-500/85 text-white'
                   : item.decision === 'restore'
                     ? 'bg-sky-400/80 text-slate-950'
-                    : 'bg-amber-400/85 text-slate-950';
+                    : isReplaced
+                      ? 'bg-violet-500/90 text-white'
+                      : 'bg-amber-400/85 text-slate-950';
               return (
                 <button
                   key={item.finding_id}
                   type="button"
-                  title={`${item.modality.toUpperCase()} (${formatTick(item.start_ms)}–${formatTick(item.end_ms)}) — click to select`}
+                  title={
+                    isReplaced
+                      ? `REPLACE → "${item.replacement_text}" (${formatTick(item.start_ms)}–${formatTick(item.end_ms)}) — click to select`
+                      : `${item.modality.toUpperCase()} (${formatTick(item.start_ms)}–${formatTick(item.end_ms)}) — click to select`
+                  }
                   onPointerDown={(e) => e.stopPropagation()}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -545,7 +561,7 @@ function FamilyTimeline({
                     onSelectFinding?.(item.finding_id);
                   }}
                   style={{ left: `${x0}px`, width: `${w}px` }}
-                  className={`absolute top-0 z-20 h-4 rounded-b-sm flex items-center justify-center text-[9px] font-bold leading-none transition hover:brightness-125 ${
+                  className={`absolute top-0 z-20 h-4 rounded-b-sm flex items-center justify-center px-1 truncate text-[9px] font-bold leading-none transition hover:brightness-125 ${
                     onSelectFinding ? 'cursor-pointer' : 'pointer-events-none'
                   } ${barClass} ${
                     inMarquee || isMultiSelected
@@ -555,7 +571,17 @@ function FamilyTimeline({
                         : ''
                   }`}
                 >
-                  {w >= 16 ? (item.modality === 'video' ? 'V' : 'A') : null}
+                  {isReplaced
+                    ? w >= 56
+                      ? `R · ${item.replacement_text}`
+                      : w >= 16
+                        ? 'R'
+                        : null
+                    : w >= 16
+                      ? item.modality === 'video'
+                        ? 'V'
+                        : 'A'
+                      : null}
                 </button>
               );
             })}

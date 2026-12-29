@@ -2131,6 +2131,10 @@ class FamilyReviewStore:
                 )
                 for s_ms, e_ms in mutes_ms
             ]
+            if stem_options.word_replacer is not None and hasattr(
+                stem_options.word_replacer, "clear_outcomes"
+            ):
+                stem_options.word_replacer.clear_outcomes()
             mixed = apply_ramped_vocal_mute(
                 voc,
                 inst,
@@ -2155,24 +2159,17 @@ class FamilyReviewStore:
         ):
             return None
 
-    def render_preview_clip(
+    def _preview_cache_keys(
         self,
         session_id: str,
         *,
+        digest: str,
         start_ms: int,
         end_ms: int,
         mode: Literal["original", "edited"],
-        ffmpeg: Path,
-        ffprobe: Path | None = None,
-        stem_options=None,
-    ) -> Path:
-        entry = self._entry(session_id)
-        source = _require_source_mkv(entry)
-        revision, digest = self._load_revision(entry)
-        duration = revision.evidence.duration_ms
-        if not 0 <= start_ms < end_ms <= duration or end_ms - start_ms > MAX_PREVIEW_MS:
-            raise FamilyFilterError("Preview clip must be between 1ms and 45 seconds")
-        edits = effective_edits(revision)
+        edits: tuple[Edit, ...],
+        stem_options,
+    ) -> tuple[str, str, bool, bool]:
         has_mute = bool(_clip_relative_mutes_ms(edits, start_ms, end_ms))
         want_stem = (
             mode == "edited"
@@ -2198,6 +2195,141 @@ class FamilyReviewStore:
             ).hexdigest()[:24]
             if want_stem
             else full_key
+        )
+        return full_key, stem_key, has_mute, want_stem
+
+    @staticmethod
+    def _build_preview_meta(
+        *,
+        mode: Literal["original", "edited"],
+        has_mute: bool,
+        used_stem: bool,
+        stem_options,
+    ) -> dict[str, object]:
+        if mode == "original":
+            return {"audio_mode": "original", "detail": "Original source audio"}
+        if used_stem:
+            outcomes = (
+                tuple(getattr(stem_options.word_replacer, "last_outcomes", ()))
+                if stem_options is not None and stem_options.word_replacer is not None
+                else ()
+            )
+            if any(o.get("used_replacement") is True for o in outcomes):
+                detail = "; ".join(str(o.get("reason") or "") for o in outcomes if o.get("reason"))
+                return {
+                    "audio_mode": "word_replace",
+                    "detail": detail[:240] or "F5-TTS word replacement applied",
+                    "outcomes": list(outcomes),
+                }
+            if outcomes:
+                detail = "; ".join(str(o.get("reason") or "") for o in outcomes if o.get("reason"))
+                return {
+                    "audio_mode": "stem_mute_fallback",
+                    "detail": detail[:240] or "Fell back to vocal-stem mute",
+                    "outcomes": list(outcomes),
+                }
+            return {
+                "audio_mode": "stem_mute",
+                "detail": "Vocal-stem mute (music & SFX kept)",
+                "outcomes": [],
+            }
+        if has_mute:
+            return {
+                "audio_mode": "full_mute",
+                "detail": "Full-track mute (stem separator unavailable or off)",
+                "outcomes": [],
+            }
+        return {
+            "audio_mode": "edited",
+            "detail": "Edited clip (no mute in window)",
+            "outcomes": [],
+        }
+
+    @staticmethod
+    def _write_preview_meta(cached_mp4: Path, meta: dict[str, object]) -> None:
+        meta_path = cached_mp4.with_suffix(".meta.json")
+        partial = meta_path.with_name(f"{meta_path.stem}-{uuid4().hex[:6]}.partial")
+        try:
+            partial.write_text(json.dumps(meta), encoding="utf-8")
+            partial.replace(meta_path)
+        except OSError:
+            partial.unlink(missing_ok=True)
+
+    @staticmethod
+    def _read_preview_meta(cached_mp4: Path) -> dict[str, object] | None:
+        meta_path = cached_mp4.with_suffix(".meta.json")
+        if not meta_path.is_file():
+            return None
+        try:
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def get_preview_meta(
+        self,
+        session_id: str,
+        *,
+        start_ms: int,
+        end_ms: int,
+        mode: Literal["original", "edited"],
+        stem_options=None,
+    ) -> dict[str, object]:
+        entry = self._entry(session_id)
+        revision, digest = self._load_revision(entry)
+        duration = revision.evidence.duration_ms
+        if not 0 <= start_ms < end_ms <= duration or end_ms - start_ms > MAX_PREVIEW_MS:
+            raise FamilyFilterError("Preview clip must be between 1ms and 45 seconds")
+        if mode == "original":
+            return {"audio_mode": "original", "detail": "Original source audio"}
+        edits = effective_edits(revision)
+        full_key, stem_key, _has_mute, want_stem = self._preview_cache_keys(
+            session_id,
+            digest=digest,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            mode=mode,
+            edits=edits,
+            stem_options=stem_options,
+        )
+        candidates = (stem_key, full_key) if want_stem and stem_key != full_key else (full_key,)
+        for key in candidates:
+            mp4 = self.preview_cache / f"{key}.mp4"
+            meta = self._read_preview_meta(mp4)
+            if meta is not None:
+                return meta
+        for key in candidates:
+            mp4 = self.preview_cache / f"{key}.mp4"
+            if mp4.is_file() and mp4.stat().st_size > 0:
+                return {"audio_mode": "cached", "detail": "Cached edited preview"}
+        return {"audio_mode": "pending", "detail": "Preview not rendered yet"}
+
+    def render_preview_clip(
+        self,
+        session_id: str,
+        *,
+        start_ms: int,
+        end_ms: int,
+        mode: Literal["original", "edited"],
+        ffmpeg: Path,
+        ffprobe: Path | None = None,
+        stem_options=None,
+    ) -> Path:
+        entry = self._entry(session_id)
+        source = _require_source_mkv(entry)
+        revision, digest = self._load_revision(entry)
+        duration = revision.evidence.duration_ms
+        if not 0 <= start_ms < end_ms <= duration or end_ms - start_ms > MAX_PREVIEW_MS:
+            raise FamilyFilterError("Preview clip must be between 1ms and 45 seconds")
+        edits = effective_edits(revision)
+        full_key, stem_key, has_mute, want_stem = self._preview_cache_keys(
+            session_id,
+            digest=digest,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            mode=mode,
+            edits=edits,
+            stem_options=stem_options,
         )
         self.preview_cache.mkdir(parents=True, exist_ok=True)
         early = self.preview_cache / f"{stem_key if want_stem else full_key}.mp4"
@@ -2234,6 +2366,15 @@ class FamilyReviewStore:
             mode=mode,
             ffmpeg=ffmpeg,
             audio_wav=audio_wav,
+        )
+        self._write_preview_meta(
+            cached,
+            self._build_preview_meta(
+                mode=mode,
+                has_mute=has_mute,
+                used_stem=audio_wav is not None,
+                stem_options=stem_options,
+            ),
         )
         return cached
 

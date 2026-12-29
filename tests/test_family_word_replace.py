@@ -340,9 +340,10 @@ def test_review_store_revise_and_suggest_replacements_route(tmp_path: Path):
             external_ai_enabled=True,
             external_speech_replace_url="http://127.0.0.1:11444",
             external_speech_replace_model="f5-tts-v1",
-            external_audio_sep_url=None,
+            external_audio_sep_url="http://127.0.0.1:11440",
+            external_audio_sep_model="bs-roformer-v1",
             family_audio_sep_python=None,
-            family_audio_sep_backend="auto",
+            family_audio_sep_backend="remote",
         )
         rev, words = store.load_session_revision_and_words(sid)
         opts = family_router._build_stem_options(
@@ -529,3 +530,202 @@ def test_review_store_batch_override_and_group_findings(tmp_path: Path):
 
     undone_group = store.revise_session(sid, {"op": "undo"})
     assert len(undone_group["findings"]) == 3
+
+
+def test_configured_word_replacer_records_outcomes():
+    sr = 16_000
+    n = sr * 6
+    t = np.arange(n, dtype=np.float32) / sr
+    voc = (0.3 * np.sin(2 * np.pi * 220 * t))[:, None]
+    inst = (0.1 * np.sin(2 * np.pi * 880 * t))[:, None]
+    orig = voc + inst
+    spec = SpanReplacementSpec(
+        start_ms=2500, end_ms=3000, replacement_text="self", ref_text="hello world"
+    )
+    mutes = [(int(2.5 * sr), int(3.0 * sr))]
+
+    # 1. Successful replacement
+    good_clip = (0.3 * np.sin(2 * np.pi * 440 * np.arange(int(0.5 * sr)) / sr))[:, None]
+    ok_replacer = ConfiguredWordReplacer(
+        [spec],
+        remote_url="http://127.0.0.1:11444",
+        remote_fn=lambda *_a, **_kw: _wav_bytes(good_clip, sr),
+    )
+    apply_ramped_vocal_mute(voc, inst, orig, mutes, sr, word_replacer=ok_replacer)
+    assert len(ok_replacer.last_outcomes) == 1
+    assert ok_replacer.last_outcomes[0]["used_replacement"] is True
+    assert ok_replacer.last_outcomes[0]["label"] == "self"
+    assert "F5-TTS replaced" in str(ok_replacer.last_outcomes[0]["reason"])
+    ok_replacer.clear_outcomes()
+    assert ok_replacer.last_outcomes == []
+
+    # 2. Out-of-range stretch fallback
+    too_long = (0.3 * np.sin(2 * np.pi * 440 * np.arange(int(0.9 * sr)) / sr))[:, None]
+    stretch_replacer = ConfiguredWordReplacer(
+        [spec],
+        remote_url="http://127.0.0.1:11444",
+        remote_fn=lambda *_a, **_kw: _wav_bytes(too_long, sr),
+    )
+    apply_ramped_vocal_mute(voc, inst, orig, mutes, sr, word_replacer=stretch_replacer)
+    assert len(stretch_replacer.last_outcomes) == 1
+    assert stretch_replacer.last_outcomes[0]["used_replacement"] is False
+    assert "1.80×" in str(stretch_replacer.last_outcomes[0]["reason"])
+
+    # 3. Short/silent reference speech fallback
+    silent_voc = np.zeros_like(voc)
+    short_replacer = ConfiguredWordReplacer(
+        [spec],
+        remote_url="http://127.0.0.1:11444",
+        remote_fn=lambda *_a, **_kw: _wav_bytes(good_clip, sr),
+    )
+    apply_ramped_vocal_mute(
+        silent_voc, inst, inst.copy(), mutes, sr, word_replacer=short_replacer
+    )
+    assert len(short_replacer.last_outcomes) == 1
+    assert short_replacer.last_outcomes[0]["used_replacement"] is False
+    assert "1.5s" in str(short_replacer.last_outcomes[0]["reason"])
+
+
+def test_preview_meta_persisted_and_served_without_rerender(tmp_path: Path):
+    source_mkv = tmp_path / "movie.mkv"
+    source_mkv.write_bytes(b"fake-mkv")
+    words_path = tmp_path / "words.json"
+    words_path.write_text(
+        json.dumps({
+            "mode": "family-filter-words",
+            "schema_version": 1,
+            "source_sha256": "a" * 64,
+            "duration_ms": 12_000,
+            "audio_stream_index": 1,
+            "words": [
+                {"text": "ass", "start": 2.5, "end": 3.0, "nyraTiming": {"start": 2.5, "end": 3.0}},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    ev_path = tmp_path / "evidence.json"
+    ev_path.write_text(
+        _evidence(
+            Finding(
+                finding_id="f1",
+                category="profanity",
+                start_ms=2500,
+                end_ms=3000,
+                uncertain=False,
+            ),
+            duration_ms=12_000,
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+    store = FamilyReviewStore(tmp_path / "reviews")
+    opened = store.open_local_session(
+        label="Meta Test",
+        words_path=words_path,
+        evidence_path=ev_path,
+        source_path=source_mkv,
+    )
+    sid = opened["session_id"]
+    store.revise_session(sid, {"op": "set_profanity", "include_profanity": True})
+    store.revise_session(
+        sid,
+        {
+            "op": "override",
+            "finding_id": "f1",
+            "decision": "mute",
+            "start_ms": 2500,
+            "end_ms": 3000,
+            "replacement_text": "self",
+        },
+    )
+
+    spec = SpanReplacementSpec(
+        start_ms=2500, end_ms=3000, replacement_text="self", ref_text=""
+    )
+    fake_replacer = SimpleNamespace(
+        specs=(spec,),
+        last_outcomes=[
+            {
+                "label": "self",
+                "used_replacement": True,
+                "stretch_ratio": 1.04,
+                "reason": 'F5-TTS replaced "self" (1.04×)',
+            }
+        ],
+        clear_outcomes=lambda: None,
+    )
+    stem_opts = SimpleNamespace(
+        separator=object(),
+        surround_mode="center_only",
+        fade_ms=20,
+        word_replacer=fake_replacer,
+    )
+    fake_wav = tmp_path / "fake.wav"
+    fake_wav.write_bytes(b"wav")
+
+    def _fake_encode(*, cached: Path, **_kw):
+        cached.write_bytes(b"mp4")
+
+    with (
+        patch.object(store, "_build_stem_preview_audio", return_value=fake_wav),
+        patch.object(store, "_encode_preview_mp4", side_effect=_fake_encode),
+    ):
+        clip = store.render_preview_clip(
+            sid,
+            start_ms=0,
+            end_ms=6000,
+            mode="edited",
+            ffmpeg=Path("ffmpeg"),
+            stem_options=stem_opts,
+        )
+    assert clip.with_suffix(".meta.json").is_file()
+
+    # Subsequent get_preview_meta must read the sidecar without rendering.
+    meta = store.get_preview_meta(
+        sid, start_ms=0, end_ms=6000, mode="edited", stem_options=stem_opts
+    )
+    assert meta["audio_mode"] == "word_replace"
+    assert "self" in str(meta["detail"])
+
+    # Original mode returns instantly.
+    assert (
+        store.get_preview_meta(sid, start_ms=0, end_ms=6000, mode="original")["audio_mode"]
+        == "original"
+    )
+
+    # Router endpoint returns the same metadata.
+    with patch.object(family_router, "get_config_manager") as cfg_mock:
+        cfg_mock.return_value.load.return_value = SimpleNamespace(
+            family_preview_stem_mute=True,
+            family_audio_mute_mode="stem",
+            family_surround_mute_mode="center_only",
+            family_audio_fade_ms=20,
+            family_word_replace_enabled=True,
+            family_word_replace_mode="inpaint",
+            external_ai_enabled=True,
+            external_ai_fallback_local=False,
+            external_speech_replace_url="http://127.0.0.1:11444",
+            external_speech_replace_model="f5-tts-v1",
+            external_audio_sep_url="http://127.0.0.1:11440",
+            external_audio_sep_model="bs-roformer-v1",
+            family_audio_sep_python=None,
+            family_audio_sep_backend="remote",
+        )
+        route_meta = family_router.preview_clip_meta(
+            sid, store, start_ms=0, end_ms=6000, mode="edited"
+        )
+    assert route_meta["audio_mode"] == "word_replace"
+
+    # Fallback outcome persists as stem_mute_fallback.
+    fake_replacer.last_outcomes = [
+        {
+            "label": "self",
+            "used_replacement": False,
+            "stretch_ratio": 1.62,
+            "reason": '"self" fell back to stem mute (timing 1.62× outside 0.87–1.15×; try Nyra alignment)',
+        }
+    ]
+    fb_meta = FamilyReviewStore._build_preview_meta(
+        mode="edited", has_mute=True, used_stem=True, stem_options=stem_opts
+    )
+    assert fb_meta["audio_mode"] == "stem_mute_fallback"
+    assert "1.62×" in str(fb_meta["detail"])

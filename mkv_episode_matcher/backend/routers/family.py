@@ -518,6 +518,36 @@ def preview_clip(
     return FileResponse(clip, media_type="video/mp4")
 
 
+@router.get("/sessions/{session_id}/preview-meta")
+def preview_clip_meta(
+    session_id: str,
+    store: StoreDep,
+    start_ms: Annotated[int, Query(ge=0, le=43_200_000)],
+    end_ms: Annotated[int, Query(ge=1, le=43_200_000)],
+    mode: Annotated[Literal["original", "edited"], Query()] = "original",
+) -> dict[str, object]:
+    try:
+        stem_options = None
+        if mode == "edited":
+            cfg = get_config_manager().load()
+            if getattr(cfg, "family_preview_stem_mute", True):
+                revision, words = store.load_session_revision_and_words(session_id)
+                stem_options = _build_stem_options(
+                    cfg, revision=revision, words=words, ffmpeg=None
+                )
+        return store.get_preview_meta(
+            session_id,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            mode=mode,
+            stem_options=stem_options,
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Session not found") from None
+    except FamilyFilterError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
 class AlignWindowRequest(BaseModel):
     start_ms: int = Field(ge=0, le=43_200_000)
     end_ms: int = Field(ge=1, le=43_200_000)
