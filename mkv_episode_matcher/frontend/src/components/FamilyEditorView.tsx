@@ -282,7 +282,8 @@ function FamilyEditorView() {
   const [replaceCache, setReplaceCache] = useState<Record<string, ReplacementSuggestionPayload>>({});
   const [replaceBusy, setReplaceBusy] = useState(false);
   const selectionPlayEndRef = useRef<number | null>(null);
-  const pendingSelectionPlayRef = useRef<{ startMs: number; endMs: number } | null>(null);
+  const pendingSelectionPlayRef = useRef<{ startMs: number; endMs: number | null } | null>(null);
+  const spacePlayModeRef = useRef<'selection' | 'playhead'>('selection');
   const [showMerge, setShowMerge] = useState(false);
   const [mergePath, setMergePath] = useState('');
   const [showRender, setShowRender] = useState(false);
@@ -1471,6 +1472,8 @@ function FamilyEditorView() {
 
   const focusRange = (startMs: number, endMs: number, fid: string | null) => {
     if (!detail) return;
+    spacePlayModeRef.current = 'selection';
+    selectionPlayEndRef.current = null;
     setActiveFindingId(fid);
     setDraftRange({ start_ms: startMs, end_ms: Math.max(startMs + 20, endMs) });
     const win = windowAround(startMs, endMs, detail.session.duration_ms);
@@ -1682,6 +1685,7 @@ function FamilyEditorView() {
 
   const handleSeek = useCallback(
     (movieMs: number) => {
+      spacePlayModeRef.current = 'playhead';
       selectionPlayEndRef.current = null;
       seekVideoToMovieMs(movieMs);
     },
@@ -1753,11 +1757,41 @@ function FamilyEditorView() {
     [activeFindingId, detail, previewMode, previewWindow, seekVideoToMovieMs],
   );
 
+  const playFromPlayhead = useCallback(
+    (movieMs: number) => {
+      if (!detail) return;
+      selectionPlayEndRef.current = null;
+      const needsNewWindow =
+        !previewWindow || movieMs < previewWindow.start_ms || movieMs >= previewWindow.end_ms;
+      if (needsNewWindow) {
+        pendingSelectionPlayRef.current = { startMs: movieMs, endMs: null };
+        setPreviewWindow(
+          windowAround(
+            movieMs,
+            Math.min(detail.session.duration_ms, movieMs + 2000),
+            detail.session.duration_ms,
+          ),
+        );
+        return;
+      }
+      const video = videoRef.current;
+      if (!video) return;
+      seekVideoToMovieMs(movieMs);
+      void video.play().catch(() => undefined);
+    },
+    [detail, previewWindow, seekVideoToMovieMs],
+  );
+
   const consumePendingSelectionPlay = useCallback(() => {
     const pending = pendingSelectionPlayRef.current;
     const video = videoRef.current;
     if (!pending || !video || !previewWindow || !detail) return;
-    if (pending.startMs < previewWindow.start_ms || pending.endMs > previewWindow.end_ms) return;
+    if (
+      pending.startMs < previewWindow.start_ms ||
+      (pending.endMs !== null && pending.endMs > previewWindow.end_ms)
+    ) {
+      return;
+    }
     pendingSelectionPlayRef.current = null;
     seekVideoToMovieMs(pending.startMs);
     selectionPlayEndRef.current = pending.endMs;
@@ -1825,6 +1859,10 @@ function FamilyEditorView() {
           void video.play();
           return;
         }
+        if (spacePlayModeRef.current === 'playhead' && playheadMs !== null) {
+          playFromPlayhead(playheadMs);
+          return;
+        }
         if (draftRange) {
           playSelectionRange(draftRange.start_ms, draftRange.end_ms);
         }
@@ -1845,7 +1883,7 @@ function FamilyEditorView() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [applyRevision, autoCommitActiveRange, busy, detail?.session.can_undo, draftRange, playSelectionRange, playheadMs]);
+  }, [applyRevision, autoCommitActiveRange, busy, detail?.session.can_undo, draftRange, playFromPlayhead, playSelectionRange, playheadMs]);
 
   const { videoCount, audioCount } = useMemo(() => {
     if (!detail) return { videoCount: 0, audioCount: 0 };
@@ -2807,6 +2845,7 @@ function FamilyEditorView() {
                   className="px-2.5 py-1 rounded text-xs font-medium bg-cyan-500/20 text-cyan-100 border border-cyan-400/40 hover:bg-cyan-500/30 disabled:opacity-40"
                   onClick={(e) => {
                     e.currentTarget.blur();
+                    spacePlayModeRef.current = 'selection';
                     playSelectionRange(draftRange.start_ms, draftRange.end_ms);
                   }}
                 >
@@ -2867,8 +2906,14 @@ function FamilyEditorView() {
               }
               playheadMs={playheadMs}
               peaks={peaks}
-              onChangeDraft={(s, e) => setDraftRange({ start_ms: s, end_ms: e })}
-              onCommitDraft={(s, e) => autoCommitActiveRange(s, e)}
+              onChangeDraft={(s, e) => {
+                spacePlayModeRef.current = 'selection';
+                setDraftRange({ start_ms: s, end_ms: e });
+              }}
+              onCommitDraft={(s, e) => {
+                spacePlayModeRef.current = 'selection';
+                autoCommitActiveRange(s, e);
+              }}
               onSeek={handleSeek}
               onZoom={handleZoom}
               onPan={handlePan}
