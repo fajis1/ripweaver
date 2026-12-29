@@ -57,6 +57,8 @@ interface Config {
     family_audio_mute_mode?: 'full' | 'stem';
     family_surround_mute_mode?: 'center_only' | 'full_mix';
     family_audio_fade_ms?: number;
+    family_skip_transition?: 'cut' | 'dip_to_black' | 'dissolve';
+    family_skip_transition_ms?: number;
     family_audio_sep_python?: string;
     family_audio_sep_backend?: 'auto' | 'remote' | 'local_onnx_cpu' | 'local_directml' | 'local_cuda' | 'local_demucs';
     family_audio_sep_model?: string;
@@ -1789,6 +1791,64 @@ const SettingsView: React.FC<SettingsViewProps> = ({
                                         >
                                             Install Local (NVIDIA CUDA fp32)
                                         </button>
+                                    </div>
+                                </div>
+                                <div className="space-y-2 border-t border-[var(--border-color)] pt-3">
+                                    <h4 className="font-medium">Scene Cut / Skip Transition (Default)</h4>
+                                    <p className="text-xs text-[var(--text-muted)]">
+                                        Choose the default video and audio transition used for scene skips. Dip to Black fades both video and audio smoothly out and back in; Dissolve crossfades video and audio together. You can override any individual skip in Family Review, and short clips automatically clamp or fall back to a hard cut.
+                                    </p>
+                                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                                        <label className="block">
+                                            <span className="text-xs text-[var(--text-muted)]">Default Skip Transition</span>
+                                            <select
+                                                value={config.family_skip_transition || 'cut'}
+                                                onChange={(event) => handleChange('family_skip_transition', event.target.value)}
+                                                className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                            >
+                                                <option value="cut">Hard Cut (instant splice)</option>
+                                                <option value="dip_to_black">Dip to Black (fade video &amp; audio out/in)</option>
+                                                <option value="dissolve">Dissolve (crossfade video &amp; audio)</option>
+                                            </select>
+                                        </label>
+                                        <label className="block">
+                                            <span className="text-xs text-[var(--text-muted)]">Default Transition Duration (ms)</span>
+                                            <div className="mt-1 flex items-center gap-2">
+                                                <select
+                                                    value={String(config.family_skip_transition_ms ?? 500)}
+                                                    onChange={(event) => handleChange('family_skip_transition_ms', Number(event.target.value))}
+                                                    disabled={(config.family_skip_transition || 'cut') === 'cut'}
+                                                    className="flex-1 rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white disabled:opacity-40"
+                                                >
+                                                    <option value="200">200 ms (0.2s — quick)</option>
+                                                    <option value="300">300 ms (0.3s)</option>
+                                                    <option value="500">500 ms (0.5s — balanced)</option>
+                                                    <option value="800">800 ms (0.8s — smooth)</option>
+                                                    <option value="1000">1000 ms (1.0s — gentle)</option>
+                                                    <option value="1500">1500 ms (1.5s — slow)</option>
+                                                    {![200, 300, 500, 800, 1000, 1500].includes(config.family_skip_transition_ms ?? 500) && (
+                                                        <option value={String(config.family_skip_transition_ms)}>
+                                                            {config.family_skip_transition_ms} ms (custom)
+                                                        </option>
+                                                    )}
+                                                </select>
+                                                <input
+                                                    type="number"
+                                                    min={100}
+                                                    max={2000}
+                                                    step={50}
+                                                    disabled={(config.family_skip_transition || 'cut') === 'cut'}
+                                                    value={config.family_skip_transition_ms ?? 500}
+                                                    onChange={(event) => {
+                                                        const num = Number(event.target.value);
+                                                        if (Number.isFinite(num)) {
+                                                            handleChange('family_skip_transition_ms', Math.max(100, Math.min(2000, Math.round(num))));
+                                                        }
+                                                    }}
+                                                    className="w-24 rounded bg-[var(--bg-tertiary)] px-2.5 py-2 text-white font-mono text-xs disabled:opacity-40"
+                                                />
+                                            </div>
+                                        </label>
                                     </div>
                                 </div>
                                 <button type="button" className="btn btn-secondary" disabled={checkingFamilySetup} onClick={() => void checkFamilySetup()}>

@@ -28,6 +28,8 @@ interface FamilySessionSummary {
   completed_at?: string | null;
   completed_destination?: string | null;
   archived?: boolean;
+  default_skip_transition?: 'cut' | 'dip_to_black' | 'dissolve';
+  default_skip_transition_ms?: number;
 }
 
 interface FamilyQueueItem {
@@ -94,6 +96,8 @@ interface FindingItem {
   effective_end_ms: number;
   effective_action: 'mute' | 'skip' | null;
   replacement_text?: string | null;
+  transition?: 'cut' | 'dip_to_black' | 'dissolve' | null;
+  transition_ms?: number | null;
   flagged_text?: string | null;
   overridden: boolean;
   manual: boolean;
@@ -233,19 +237,58 @@ function parseTimeInput(value: string): number | null {
   return null;
 }
 
-function keptSegments(startMs: number, endMs: number, edits: TimelineEdit[]): Array<[number, number]> {
-  const cuts = edits
+type SkipTransition = 'cut' | 'dip_to_black' | 'dissolve';
+
+const TRANSITION_LABELS: Record<SkipTransition, string> = {
+  cut: 'Hard Cut',
+  dip_to_black: 'Dip to Black',
+  dissolve: 'Dissolve',
+};
+
+function formatTransitionBadge(mode: SkipTransition, ms: number | null | undefined): string {
+  if (mode === 'cut') return 'Hard Cut';
+  const sec = ((ms ?? 500) / 1000).toFixed(1);
+  return `${mode === 'dip_to_black' ? 'Dip' : 'Dissolve'} ${sec}s`;
+}
+
+function keptSegmentsWithOverlap(
+  startMs: number,
+  endMs: number,
+  edits: TimelineEdit[],
+  defaultTransition: SkipTransition = 'cut',
+  defaultTransitionMs = 500,
+): { segs: Array<[number, number]>; overlaps: number[] } {
+  const skipEdits = edits
     .filter((e) => e.action === 'skip' && e.end_ms > startMs && e.start_ms < endMs)
-    .map((e): [number, number] => [Math.max(startMs, e.start_ms), Math.min(endMs, e.end_ms)])
-    .sort((a, b) => a[0] - b[0]);
-  const kept: Array<[number, number]> = [];
+    .sort((a, b) => a.start_ms - b.start_ms);
+  const segs: Array<[number, number]> = [];
   let cursor = startMs;
-  for (const [cs, ce] of cuts) {
-    if (cs > cursor) kept.push([cursor, cs]);
+  for (const skip of skipEdits) {
+    const cs = Math.max(startMs, skip.start_ms);
+    const ce = Math.min(endMs, skip.end_ms);
+    if (cs > cursor) segs.push([cursor, cs]);
     cursor = Math.max(cursor, ce);
   }
-  if (cursor < endMs) kept.push([cursor, endMs]);
-  return kept;
+  if (cursor < endMs) segs.push([cursor, endMs]);
+  const overlaps: number[] = [];
+  for (let i = 0; i < segs.length - 1; i += 1) {
+    const gapStart = segs[i][1];
+    const gapEnd = segs[i + 1][0];
+    const matched = skipEdits.find((s) => s.start_ms <= gapStart && s.end_ms >= gapEnd);
+    const mode = matched?.transition ?? defaultTransition;
+    const reqMs = matched?.transition_ms ?? defaultTransitionMs;
+    if (mode !== 'dissolve') {
+      overlaps.push(0);
+      continue;
+    }
+    const budget = Math.min(
+      Math.floor((segs[i][1] - segs[i][0]) * 0.4),
+      Math.floor((segs[i + 1][1] - segs[i + 1][0]) * 0.4),
+    );
+    const eff = Math.min(reqMs, budget);
+    overlaps.push(eff >= 80 ? eff : 0);
+  }
+  return { segs, overlaps };
 }
 
 function clampWindow(start: number, end: number, duration: number): { start_ms: number; end_ms: number } {
@@ -281,6 +324,7 @@ function FamilyEditorView() {
   const [replaceDraft, setReplaceDraft] = useState('');
   const [replaceCache, setReplaceCache] = useState<Record<string, ReplacementSuggestionPayload>>({});
   const [replaceBusy, setReplaceBusy] = useState(false);
+  const [transitionMsDraft, setTransitionMsDraft] = useState('500');
   const selectionPlayEndRef = useRef<number | null>(null);
   const pendingSelectionPlayRef = useRef<{ startMs: number; endMs: number | null } | null>(null);
   const spacePlayModeRef = useRef<'selection' | 'playhead'>('selection');
@@ -1552,7 +1596,11 @@ function FamilyEditorView() {
     handleSeek(word.start_ms);
   };
 
-  const commitDraftAction = (action: 'mute' | 'skip' | 'restore', replacementText?: string | null) => {
+  const commitDraftAction = (
+    action: 'mute' | 'skip' | 'restore',
+    replacementText?: string | null,
+    transitionOverride?: { mode?: SkipTransition | null; ms?: number | null },
+  ) => {
     if (!draftRange) return;
     if (action === 'restore') {
       if (activeFindingId) {
@@ -1574,6 +1622,9 @@ function FamilyEditorView() {
         : action === 'mute' && replacementText === null
           ? null
           : undefined;
+    const hasTr = action === 'skip' && transitionOverride !== undefined;
+    const trMode = hasTr ? (transitionOverride?.mode ?? null) : undefined;
+    const trMs = hasTr && trMode !== 'cut' ? (transitionOverride?.ms ?? null) : null;
     if (activeFindingId) {
       const payload: Record<string, unknown> = {
         op: 'override',
@@ -1585,11 +1636,21 @@ function FamilyEditorView() {
       if (cleanReplacement !== undefined) {
         payload.replacement_text = cleanReplacement;
       }
+      if (hasTr) {
+        payload.transition = trMode;
+        payload.transition_ms = trMs;
+      }
+      const trNote = hasTr
+        ? trMode
+          ? `Set skip transition to ${formatTransitionBadge(trMode, trMs)}.`
+          : 'Reset skip transition to default.'
+        : null;
       void applyRevision(
         payload,
-        cleanReplacement
-          ? `Set replacement "${cleanReplacement}" (${formatMs(draftRange.start_ms)}–${formatMs(draftRange.end_ms)}).`
-          : `Updated to ${action.toUpperCase()} (${formatMs(draftRange.start_ms)}–${formatMs(draftRange.end_ms)}).`,
+        trNote ??
+          (cleanReplacement
+            ? `Set replacement "${cleanReplacement}" (${formatMs(draftRange.start_ms)}–${formatMs(draftRange.end_ms)}).`
+            : `Updated to ${action.toUpperCase()} (${formatMs(draftRange.start_ms)}–${formatMs(draftRange.end_ms)}).`),
       );
       return;
     }
@@ -1604,6 +1665,10 @@ function FamilyEditorView() {
     if (cleanReplacement) {
       payload.replacement_text = cleanReplacement;
     }
+    if (hasTr && trMode) {
+      payload.transition = trMode;
+      payload.transition_ms = trMs;
+    }
     const targetStart = draftRange.start_ms;
     const targetEnd = draftRange.end_ms;
     void applyRevision(
@@ -1612,7 +1677,7 @@ function FamilyEditorView() {
         ? `Added REPLACE "${cleanReplacement}" (${formatMs(targetStart)}–${formatMs(targetEnd)}).`
         : `Added ${action.toUpperCase()} (${formatMs(targetStart)}–${formatMs(targetEnd)}).`,
     ).then((updated) => {
-      if (!updated || !cleanReplacement) return;
+      if (!updated || (!cleanReplacement && !hasTr)) return;
       const created = updated.findings.find(
         (row) =>
           row.finding_id.startsWith('manual-') &&
@@ -1702,6 +1767,10 @@ function FamilyEditorView() {
       if (found.decision === 'mute' && found.replacement_text) {
         payload.replacement_text = found.replacement_text;
       }
+      if (found.decision === 'skip' && found.transition) {
+        payload.transition = found.transition;
+        payload.transition_ms = found.transition === 'cut' ? null : (found.transition_ms ?? null);
+      }
       void applyRevision(
         payload,
         `Trimmed ${found.decision.toUpperCase()} (${formatMs(startMs)}–${formatMs(endMs)}).`,
@@ -1720,9 +1789,16 @@ function FamilyEditorView() {
         video.currentTime = (movieMs - previewWindow.start_ms) / 1000;
         return;
       }
-      const segs = keptSegments(previewWindow.start_ms, previewWindow.end_ms, detail.effective_edits);
+      const { segs, overlaps } = keptSegmentsWithOverlap(
+        previewWindow.start_ms,
+        previewWindow.end_ms,
+        detail.effective_edits,
+        detail.session.default_skip_transition ?? 'cut',
+        detail.session.default_skip_transition_ms ?? 500,
+      );
       let elapsed = 0;
-      for (const [s, e] of segs) {
+      for (let i = 0; i < segs.length; i += 1) {
+        const [s, e] = segs[i];
         if (movieMs <= s) {
           video.currentTime = elapsed / 1000;
           return;
@@ -1731,9 +1807,9 @@ function FamilyEditorView() {
           video.currentTime = (elapsed + (movieMs - s)) / 1000;
           return;
         }
-        elapsed += e - s;
+        elapsed += e - s - (overlaps[i] ?? 0);
       }
-      video.currentTime = elapsed / 1000;
+      video.currentTime = Math.max(0, elapsed) / 1000;
     },
     [detail, previewMode, previewWindow],
   );
@@ -1753,10 +1829,17 @@ function FamilyEditorView() {
       if (previewMode === 'original') {
         return Math.round(previewWindow.start_ms + clipMs);
       }
-      const segs = keptSegments(previewWindow.start_ms, previewWindow.end_ms, detail.effective_edits);
+      const { segs, overlaps } = keptSegmentsWithOverlap(
+        previewWindow.start_ms,
+        previewWindow.end_ms,
+        detail.effective_edits,
+        detail.session.default_skip_transition ?? 'cut',
+        detail.session.default_skip_transition_ms ?? 500,
+      );
       let remaining = clipMs;
-      for (const [s, e] of segs) {
-        const len = e - s;
+      for (let i = 0; i < segs.length; i += 1) {
+        const [s, e] = segs[i];
+        const len = e - s - (overlaps[i] ?? 0);
         if (remaining <= len) {
           return Math.round(s + remaining);
         }
@@ -2176,7 +2259,7 @@ function FamilyEditorView() {
 
   const previewUrl =
     detail && detail.session.has_source_preview && previewWindow
-      ? `/family/sessions/${encodeURIComponent(detail.session.session_id)}/preview?start_ms=${previewWindow.start_ms}&end_ms=${previewWindow.end_ms}&mode=${previewMode}&rev=${previewMode === 'edited' ? detail.session.revision_sha256.slice(0, 8) : 'orig'}`
+      ? `/family/sessions/${encodeURIComponent(detail.session.session_id)}/preview?start_ms=${previewWindow.start_ms}&end_ms=${previewWindow.end_ms}&mode=${previewMode}&rev=${previewMode === 'edited' ? `${detail.session.revision_sha256.slice(0, 8)}-${detail.session.default_skip_transition ?? 'cut'}-${detail.session.default_skip_transition_ms ?? 500}` : 'orig'}`
       : null;
 
   useEffect(() => {
@@ -2352,6 +2435,41 @@ function FamilyEditorView() {
   useEffect(() => {
     setReplaceDraft(activeReplacementText ?? '');
   }, [activeFinding?.finding_id, activeReplacementText]);
+
+  const defaultSkipTransition: SkipTransition = detail?.session.default_skip_transition ?? 'cut';
+  const defaultSkipTransitionMs = detail?.session.default_skip_transition_ms ?? 500;
+  const activeIsSkipEdit = activeFinding
+    ? activeFinding.decision === 'skip'
+    : draftCategory === 'sexual_scene';
+  const activeSkipTransition = activeFinding?.transition ?? null;
+  const activeSkipTransitionMs = activeFinding?.transition_ms ?? null;
+  const effectiveSkipMode: SkipTransition = activeSkipTransition ?? defaultSkipTransition;
+  const effectiveSkipMs =
+    effectiveSkipMode === 'cut'
+      ? 0
+      : (activeSkipTransitionMs ?? defaultSkipTransitionMs);
+
+  useEffect(() => {
+    setTransitionMsDraft(String(activeSkipTransitionMs ?? defaultSkipTransitionMs));
+  }, [activeFinding?.finding_id, activeSkipTransitionMs, defaultSkipTransitionMs]);
+
+  const adjacentShortClipMs = useMemo(() => {
+    if (!detail || !draftRange || !activeIsSkipEdit || effectiveSkipMode === 'cut') return null;
+    const skips = detail.effective_edits
+      .filter((e) => e.action === 'skip')
+      .sort((a, b) => a.start_ms - b.start_ms);
+    let prevEnd = 0;
+    let nextStart = detail.session.duration_ms;
+    for (const s of skips) {
+      if (s.end_ms <= draftRange.start_ms) prevEnd = Math.max(prevEnd, s.end_ms);
+      else if (s.start_ms >= draftRange.end_ms) {
+        nextStart = Math.min(nextStart, s.start_ms);
+        break;
+      }
+    }
+    const minSide = Math.min(draftRange.start_ms - prevEnd, nextStart - draftRange.end_ms);
+    return minSide < Math.max(400, Math.round(effectiveSkipMs * 2.5)) ? Math.max(0, minSide) : null;
+  }, [activeIsSkipEdit, detail, draftRange, effectiveSkipMode, effectiveSkipMs]);
 
   return (
     <div className="h-full flex flex-col gap-3 overflow-hidden">
@@ -3448,6 +3566,109 @@ function FamilyEditorView() {
               </div>
             )}
 
+            {activeIsSkipEdit && draftRange && (
+              <div className="rounded-lg border border-rose-500/30 bg-rose-500/5 px-3 py-2 flex flex-col gap-1.5 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-rose-200">Cut Transition:</span>
+                  <span className="px-2 py-0.5 rounded-full bg-rose-500/20 border border-rose-400/40 text-rose-100 font-medium">
+                    {activeSkipTransition
+                      ? formatTransitionBadge(activeSkipTransition, activeSkipTransitionMs ?? defaultSkipTransitionMs)
+                      : `Default (${formatTransitionBadge(defaultSkipTransition, defaultSkipTransitionMs)})`}
+                  </span>
+                  {adjacentShortClipMs !== null && (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/45 text-amber-100 text-[11px]">
+                      ⚠ Short clip nearby ({(adjacentShortClipMs / 1000).toFixed(2)}s) — auto-clamps or stays hard cut
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className={`px-2 py-0.5 rounded border transition disabled:opacity-40 ${
+                      activeSkipTransition === null
+                        ? 'border-cyan-400/70 bg-cyan-500/25 text-cyan-100 font-semibold'
+                        : 'border-[var(--border-color)] bg-[var(--bg-tertiary)] text-slate-200 hover:bg-slate-600'
+                    }`}
+                    onClick={() => commitDraftAction('skip', undefined, { mode: null, ms: null })}
+                  >
+                    Default ({TRANSITION_LABELS[defaultSkipTransition]})
+                  </button>
+                  {(['cut', 'dip_to_black', 'dissolve'] as const).map((mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      disabled={busy}
+                      className={`px-2 py-0.5 rounded border transition disabled:opacity-40 ${
+                        activeSkipTransition === mode
+                          ? 'border-rose-400/70 bg-rose-500/30 text-white font-semibold'
+                          : 'border-[var(--border-color)] bg-[var(--bg-tertiary)] text-slate-200 hover:bg-slate-600'
+                      }`}
+                      onClick={() =>
+                        commitDraftAction('skip', undefined, {
+                          mode,
+                          ms: mode === 'cut' ? null : (activeSkipTransitionMs ?? defaultSkipTransitionMs),
+                        })
+                      }
+                    >
+                      {TRANSITION_LABELS[mode]}
+                    </button>
+                  ))}
+                </div>
+                {effectiveSkipMode !== 'cut' && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[var(--text-muted)]">Length:</span>
+                    {[200, 400, 500, 800, 1000, 1500].map((ms) => (
+                      <button
+                        key={ms}
+                        type="button"
+                        disabled={busy}
+                        className={`px-2 py-0.5 rounded border font-mono text-[11px] transition disabled:opacity-40 ${
+                          effectiveSkipMs === ms
+                            ? 'border-rose-400/70 bg-rose-500/30 text-white font-semibold'
+                            : 'border-[var(--border-color)] bg-[var(--bg-primary)] text-slate-200 hover:bg-slate-700'
+                        }`}
+                        onClick={() => {
+                          setTransitionMsDraft(String(ms));
+                          commitDraftAction('skip', undefined, { mode: effectiveSkipMode, ms });
+                        }}
+                      >
+                        {(ms / 1000).toFixed(1)}s
+                      </button>
+                    ))}
+                    <input
+                      type="number"
+                      min={100}
+                      max={2000}
+                      step={50}
+                      value={transitionMsDraft}
+                      onChange={(e) => setTransitionMsDraft(e.target.value)}
+                      aria-label="Custom transition milliseconds"
+                      className="w-20 rounded bg-[var(--bg-primary)] border border-[var(--border-color)] px-2 py-0.5 text-[11px] font-mono text-white"
+                    />
+                    <span className="text-[var(--text-muted)] text-[11px]">ms</span>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      className="px-2 py-0.5 rounded bg-rose-600/90 hover:bg-rose-500 text-white font-semibold disabled:opacity-40"
+                      onClick={() => {
+                        const parsed = Math.max(100, Math.min(2000, Math.round(Number(transitionMsDraft) || defaultSkipTransitionMs)));
+                        setTransitionMsDraft(String(parsed));
+                        commitDraftAction('skip', undefined, { mode: effectiveSkipMode, ms: parsed });
+                      }}
+                    >
+                      Apply
+                    </button>
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      {effectiveSkipMode === 'dip_to_black'
+                        ? 'Audio fades smoothly to silence and back in.'
+                        : 'Audio crossfades with video (shortens output slightly).'}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Full-movie overview bar */}
             <div className="relative h-2.5 rounded bg-[var(--bg-tertiary)] overflow-hidden">
               {detail.effective_edits.map((edit, idx) => {
@@ -3562,6 +3783,11 @@ function FamilyEditorView() {
                         {row.replacement_text && (
                           <span className="px-1.5 py-0.5 rounded bg-violet-500/25 border border-violet-400/40 text-violet-100">
                             → &ldquo;{row.replacement_text}&rdquo;
+                          </span>
+                        )}
+                        {row.decision === 'skip' && row.transition && (
+                          <span className="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/35 text-rose-100">
+                            {formatTransitionBadge(row.transition, row.transition_ms ?? defaultSkipTransitionMs)}
                           </span>
                         )}
                         {row.uncertain && <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300">uncertain</span>}

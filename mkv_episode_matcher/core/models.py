@@ -196,6 +196,8 @@ class Config(BaseModel):
     family_audio_mute_mode: Literal["full", "stem"] = "stem"
     family_surround_mute_mode: Literal["center_only", "full_mix"] = "center_only"
     family_audio_fade_ms: int = Field(default=20, ge=10, le=50)
+    family_skip_transition: Literal["cut", "dip_to_black", "dissolve"] = "cut"
+    family_skip_transition_ms: int = Field(default=500, ge=100, le=2000)
     family_audio_sep_python: Path | None = None
     family_audio_sep_backend: Literal[
         "auto",

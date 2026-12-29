@@ -32,6 +32,7 @@ from mkv_episode_matcher.media.family_filter import (
     FamilyRevision,
     Finding,
     Override,
+    SkipTransition,
     Span,
     effective_edits,
     finding_edits,
@@ -45,8 +46,10 @@ from mkv_episode_matcher.media.family_local_analysis import (
 from mkv_episode_matcher.media.family_render import (
     RenderPipelineMode,
     _probe,
+    build_transition_skip_graph,
     render_family_mkv,
     render_family_with_profile,
+    resolve_skip_junctions,
 )
 from mkv_episode_matcher.media.family_setup import tool_environment
 from mkv_episode_matcher.media.family_words import WordTimeline
@@ -401,6 +404,36 @@ def _preview_no_skip_args(
     return [*common, "-map", "0:V:0", "-map", f"0:{audio_index}", "-af", af, *encode]
 
 
+def _preview_hard_cut_graph(kept: list[tuple[int, int]]) -> list[str]:
+    graph: list[str] = []
+    v_parts: list[str] = []
+    a_parts: list[str] = []
+    count = len(kept)
+    if count > 1:
+        v_labels = "".join(f"[vs{i}]" for i in range(count))
+        a_labels = "".join(f"[as{i}]" for i in range(count))
+        graph.append(f"[vbase]split={count}{v_labels}")
+        graph.append(f"[abase]asplit={count}{a_labels}")
+    for index, (seg_s, seg_e) in enumerate(kept):
+        vin = f"[vs{index}]" if count > 1 else "[vbase]"
+        ain = f"[as{index}]" if count > 1 else "[abase]"
+        vout = f"[vo{index}]"
+        aout = f"[ao{index}]"
+        graph.append(
+            f"{vin}trim=start={seg_s / 1000:.3f}:end={seg_e / 1000:.3f},"
+            f"setpts=PTS-STARTPTS{vout}"
+        )
+        graph.append(
+            f"{ain}atrim=start={seg_s / 1000:.3f}:end={seg_e / 1000:.3f},"
+            f"asetpts=PTS-STARTPTS{aout}"
+        )
+        v_parts.append(vout)
+        a_parts.append(aout)
+    concat_in = "".join(f"{v}{a}" for v, a in zip(v_parts, a_parts, strict=True))
+    graph.append(f"{concat_in}concat=n={count}:v=1:a=1[vout][aout]")
+    return graph
+
+
 def _preview_ffmpeg_args(
     source: Path,
     destination: Path,
@@ -411,6 +444,8 @@ def _preview_ffmpeg_args(
     edits: tuple[Edit, ...],
     mode: Literal["original", "edited"],
     replacement_audio_wav: Path | None = None,
+    default_transition: SkipTransition = "cut",
+    default_transition_ms: int = 500,
 ) -> list[str]:
     duration_ms = end_ms - start_ms
     common = [
@@ -433,6 +468,7 @@ def _preview_ffmpeg_args(
 
     mutes: list[tuple[int, int]] = []
     skips: list[tuple[int, int]] = []
+    rel_skip_edits: list[Edit] = []
     for edit in edits:
         if edit.end_ms <= start_ms or edit.start_ms >= end_ms:
             continue
@@ -440,7 +476,19 @@ def _preview_ffmpeg_args(
         rel_e = min(duration_ms, edit.end_ms - start_ms)
         if rel_e <= rel_s:
             continue
-        (skips if edit.action == "skip" else mutes).append((rel_s, rel_e))
+        if edit.action == "skip":
+            skips.append((rel_s, rel_e))
+            rel_skip_edits.append(
+                Edit(
+                    start_ms=rel_s,
+                    end_ms=rel_e,
+                    action="skip",
+                    transition=edit.transition,
+                    transition_ms=edit.transition_ms,
+                )
+            )
+        else:
+            mutes.append((rel_s, rel_e))
 
     audio_filters = [
         f"volume=0:enable='between(t,{s / 1000:.3f},{e / 1000:.3f})'" for s, e in mutes
@@ -491,31 +539,27 @@ def _preview_ffmpeg_args(
         "[0:V:0]scale='min(960,iw)':-2[vbase]",
         audio_in_chain,
     ]
-    v_parts: list[str] = []
-    a_parts: list[str] = []
-    count = len(kept)
-    if count > 1:
-        v_labels = "".join(f"[vs{i}]" for i in range(count))
-        a_labels = "".join(f"[as{i}]" for i in range(count))
-        graph.append(f"[vbase]split={count}{v_labels}")
-        graph.append(f"[abase]asplit={count}{a_labels}")
-    for index, (seg_s, seg_e) in enumerate(kept):
-        vin = f"[vs{index}]" if count > 1 else "[vbase]"
-        ain = f"[as{index}]" if count > 1 else "[abase]"
-        vout = f"[vo{index}]"
-        aout = f"[ao{index}]"
-        graph.append(
-            f"{vin}trim=start={seg_s / 1000:.3f}:end={seg_e / 1000:.3f},"
-            f"setpts=PTS-STARTPTS{vout}"
+    kept_spans = [Span(start_ms=s, end_ms=e) for s, e in kept]
+    junctions = resolve_skip_junctions(
+        kept_spans,
+        rel_skip_edits,
+        default_transition=default_transition,
+        default_transition_ms=default_transition_ms,
+    )
+    if any(j.mode != "cut" for j in junctions):
+        graph.extend(
+            build_transition_skip_graph(
+                video_in="[vbase]",
+                audio_in="[abase]",
+                video_out="[vout]",
+                audio_out="[aout]",
+                kept=kept_spans,
+                junctions=junctions,
+                sample_rate=None,
+            )
         )
-        graph.append(
-            f"{ain}atrim=start={seg_s / 1000:.3f}:end={seg_e / 1000:.3f},"
-            f"asetpts=PTS-STARTPTS{aout}"
-        )
-        v_parts.append(vout)
-        a_parts.append(aout)
-    concat_in = "".join(f"{v}{a}" for v, a in zip(v_parts, a_parts, strict=True))
-    graph.append(f"{concat_in}concat=n={count}:v=1:a=1[vout][aout]")
+    else:
+        graph.extend(_preview_hard_cut_graph(kept))
     return [
         *common,
         "-filter_complex",
@@ -1566,12 +1610,33 @@ class FamilyReviewStore:
                     if (resolved is not None and eff_action == "mute")
                     else None
                 ),
+                "transition": (
+                    resolved.transition
+                    if (resolved is not None and eff_action == "skip")
+                    else None
+                ),
+                "transition_ms": (
+                    resolved.transition_ms
+                    if (resolved is not None and eff_action == "skip")
+                    else None
+                ),
                 "flagged_text": " ".join(flagged_words)[:120] or None,
                 "overridden": override is not None,
                 "manual": row.finding_id.startswith("manual-"),
             })
         summary = self._summary(entry)
         summary["available_tiers"] = sorted(available_tiers)
+        try:
+            cfg = get_config_manager().load()
+            summary["default_skip_transition"] = str(
+                getattr(cfg, "family_skip_transition", "cut")
+            )
+            summary["default_skip_transition_ms"] = int(
+                getattr(cfg, "family_skip_transition_ms", 500)
+            )
+        except Exception:
+            summary["default_skip_transition"] = "cut"
+            summary["default_skip_transition_ms"] = 500
         return {
             "session": summary,
             "words": words_out,
@@ -1582,6 +1647,8 @@ class FamilyReviewStore:
                     "end_ms": e.end_ms,
                     "action": e.action,
                     "replacement_text": e.replacement_text,
+                    "transition": e.transition,
+                    "transition_ms": e.transition_ms,
                 }
                 for e in effective_edits(revision)
             ],
@@ -1682,12 +1749,22 @@ class FamilyReviewStore:
             )
             rep_raw = action.get("replacement_text")
             rep_text = str(rep_raw) if (decision == "mute" and rep_raw) else None
+            tr_raw = action.get("transition") if decision == "skip" else None
+            tr_val = tr_raw if tr_raw in ("cut", "dip_to_black", "dissolve") else None
+            tr_ms_raw = action.get("transition_ms") if decision == "skip" else None
+            tr_ms_val = (
+                int(tr_ms_raw)
+                if (tr_ms_raw is not None and tr_val != "cut")
+                else None
+            )
             updated = revision.revise(
                 Override(
                     decision=decision,
                     finding_id=finding_id,
                     span=span,
                     replacement_text=rep_text,
+                    transition=tr_val,
+                    transition_ms=tr_ms_val,
                 )
             )
             if (
@@ -1877,14 +1954,29 @@ class FamilyReviewStore:
         overrides = list(revision.overrides)
         rep_raw = action.get("replacement_text")
         rep_text = str(rep_raw) if (edit_action == "mute" and rep_raw) else None
+        tr_raw = action.get("transition") if edit_action == "skip" else None
+        tr_val = tr_raw if tr_raw in ("cut", "dip_to_black", "dissolve") else None
+        tr_ms_raw = action.get("transition_ms") if edit_action == "skip" else None
+        tr_ms_val = (
+            int(tr_ms_raw)
+            if (tr_ms_raw is not None and tr_val != "cut")
+            else None
+        )
         default_action = "skip" if uncertain or category == "sexual_scene" else "mute"
-        if edit_action != default_action or rep_text is not None:
+        if (
+            edit_action != default_action
+            or rep_text is not None
+            or tr_val is not None
+            or tr_ms_val is not None
+        ):
             overrides.append(
                 Override(
                     decision=edit_action,
                     finding_id=finding_id,
                     span=None,
                     replacement_text=rep_text,
+                    transition=tr_val,
+                    transition_ms=tr_ms_val,
                 )
             )
         return (
@@ -2169,6 +2261,8 @@ class FamilyReviewStore:
         mode: Literal["original", "edited"],
         edits: tuple[Edit, ...],
         stem_options,
+        default_transition: SkipTransition = "cut",
+        default_transition_ms: int = 500,
     ) -> tuple[str, str, bool, bool]:
         has_mute = bool(_clip_relative_mutes_ms(edits, start_ms, end_ms))
         want_stem = (
@@ -2177,8 +2271,18 @@ class FamilyReviewStore:
             and stem_options is not None
             and stem_options.separator is not None
         )
+        tr_sig = (
+            f"{default_transition}:{default_transition_ms}|"
+            + "|".join(
+                f"{e.start_ms}-{e.end_ms}:{e.transition or ''}:{e.transition_ms or ''}"
+                for e in edits
+                if e.action == "skip" and e.end_ms > start_ms and e.start_ms < end_ms
+            )
+            if mode == "edited"
+            else ""
+        )
         full_key = hashlib.sha256(
-            f"{session_id}:{digest}:{start_ms}:{end_ms}:{mode}:full".encode()
+            f"{session_id}:{digest}:{start_ms}:{end_ms}:{mode}:full:{tr_sig}".encode()
         ).hexdigest()[:24]
         replacer_specs = (
             getattr(stem_options.word_replacer, "specs", ())
@@ -2191,7 +2295,7 @@ class FamilyReviewStore:
         stem_key = (
             hashlib.sha256(
                 f"{session_id}:{digest}:{start_ms}:{end_ms}:{mode}:stem:"
-                f"{stem_options.surround_mode}:{stem_options.fade_ms}:{rep_sig}".encode()
+                f"{stem_options.surround_mode}:{stem_options.fade_ms}:{rep_sig}:{tr_sig}".encode()
             ).hexdigest()[:24]
             if want_stem
             else full_key
@@ -2274,6 +2378,8 @@ class FamilyReviewStore:
         end_ms: int,
         mode: Literal["original", "edited"],
         stem_options=None,
+        default_transition: SkipTransition = "cut",
+        default_transition_ms: int = 500,
     ) -> dict[str, object]:
         entry = self._entry(session_id)
         revision, digest = self._load_revision(entry)
@@ -2291,6 +2397,8 @@ class FamilyReviewStore:
             mode=mode,
             edits=edits,
             stem_options=stem_options,
+            default_transition=default_transition,
+            default_transition_ms=default_transition_ms,
         )
         candidates = (stem_key, full_key) if want_stem and stem_key != full_key else (full_key,)
         for key in candidates:
@@ -2314,6 +2422,8 @@ class FamilyReviewStore:
         ffmpeg: Path,
         ffprobe: Path | None = None,
         stem_options=None,
+        default_transition: SkipTransition = "cut",
+        default_transition_ms: int = 500,
     ) -> Path:
         entry = self._entry(session_id)
         source = _require_source_mkv(entry)
@@ -2330,6 +2440,8 @@ class FamilyReviewStore:
             mode=mode,
             edits=edits,
             stem_options=stem_options,
+            default_transition=default_transition,
+            default_transition_ms=default_transition_ms,
         )
         self.preview_cache.mkdir(parents=True, exist_ok=True)
         early = self.preview_cache / f"{stem_key if want_stem else full_key}.mp4"
@@ -2366,6 +2478,8 @@ class FamilyReviewStore:
             mode=mode,
             ffmpeg=ffmpeg,
             audio_wav=audio_wav,
+            default_transition=default_transition,
+            default_transition_ms=default_transition_ms,
         )
         self._write_preview_meta(
             cached,
@@ -2390,6 +2504,8 @@ class FamilyReviewStore:
         mode: Literal["original", "edited"],
         ffmpeg: Path,
         audio_wav: Path | None,
+        default_transition: SkipTransition = "cut",
+        default_transition_ms: int = 500,
     ) -> None:
         partial = cached.with_name(f"{cached.stem}-{uuid4().hex[:6]}.partial.mp4")
         command = [
@@ -2403,6 +2519,8 @@ class FamilyReviewStore:
                 edits=edits,
                 mode=mode,
                 replacement_audio_wav=audio_wav,
+                default_transition=default_transition,
+                default_transition_ms=default_transition_ms,
             ),
         ]
         try:
@@ -2991,16 +3109,31 @@ class FamilyReviewStore:
         runner,
         profile_runner,
         stem_options=None,
+        default_skip_transition: SkipTransition = "cut",
+        default_skip_transition_ms: int = 500,
     ) -> None:
         if staging_dir is not None:
             staging_dir.mkdir(parents=True, exist_ok=False)
         if use_profile:
             profile_kwargs: dict[str, object] = {}
+            profile_params = inspect.signature(profile_runner).parameters
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in profile_params.values()
+            )
             if stem_options is not None and (
                 profile_runner is render_family_with_profile
-                or "stem_options" in inspect.signature(profile_runner).parameters
+                or "stem_options" in profile_params
+                or has_var_kw
             ):
                 profile_kwargs["stem_options"] = stem_options
+            if (
+                profile_runner is render_family_with_profile
+                or "default_skip_transition" in profile_params
+                or has_var_kw
+            ):
+                profile_kwargs["default_skip_transition"] = default_skip_transition
+                profile_kwargs["default_skip_transition_ms"] = default_skip_transition_ms
             profile_runner(
                 source,
                 target,
@@ -3021,24 +3154,29 @@ class FamilyReviewStore:
                 runner_params = inspect.signature(runner).parameters
             except (TypeError, ValueError):
                 runner_params = {}
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in runner_params.values()
+            )
             if (
                 runner is render_family_mkv
                 or "progress_callback" in runner_params
-                or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD
-                    for p in runner_params.values()
-                )
+                or has_var_kw
             ):
                 runner_kwargs["progress_callback"] = progress
             if stem_options is not None and (
                 runner is render_family_mkv
                 or "stem_options" in runner_params
-                or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD
-                    for p in runner_params.values()
-                )
+                or has_var_kw
             ):
                 runner_kwargs["stem_options"] = stem_options
+            if (
+                runner is render_family_mkv
+                or "default_skip_transition" in runner_params
+                or has_var_kw
+            ):
+                runner_kwargs["default_skip_transition"] = default_skip_transition
+                runner_kwargs["default_skip_transition_ms"] = default_skip_transition_ms
             runner(
                 source,
                 target,
@@ -3123,6 +3261,8 @@ class FamilyReviewStore:
         jellyfin_root: Path | None = None,
         destination_relative: str | None = None,
         stem_options=None,
+        default_skip_transition: SkipTransition = "cut",
+        default_skip_transition_ms: int = 500,
     ) -> dict:
         use_profile, profile = self._validate_render_mode(
             confirm_render, profile, render_mode, handbrake_profile
@@ -3194,6 +3334,8 @@ class FamilyReviewStore:
                     runner=runner,
                     profile_runner=profile_runner,
                     stem_options=stem_options,
+                    default_skip_transition=default_skip_transition,
+                    default_skip_transition_ms=default_skip_transition_ms,
                 )
             except Exception as exc:
                 final_status = "failed"

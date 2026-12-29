@@ -97,6 +97,8 @@ class ReviseSessionRequest(BaseModel):
     enabled: bool | None = None
     absorb_encompassed: bool = True
     replacement_text: str | None = Field(default=None, max_length=60)
+    transition: Literal["cut", "dip_to_black", "dissolve"] | None = None
+    transition_ms: int | None = Field(default=None, ge=100, le=2000)
 
 
 class SuggestReplacementsRequest(BaseModel):
@@ -488,8 +490,12 @@ def preview_clip(
         ffmpeg = resolve_ffmpeg_path(None)
         ffprobe: Path | None = None
         stem_options = None
+        default_transition = "cut"
+        default_transition_ms = 500
         if mode == "edited":
             cfg = get_config_manager().load()
+            default_transition = str(getattr(cfg, "family_skip_transition", "cut"))
+            default_transition_ms = int(getattr(cfg, "family_skip_transition_ms", 500))
             if getattr(cfg, "family_preview_stem_mute", True):
                 revision, words = store.load_session_revision_and_words(session_id)
                 stem_options = _build_stem_options(
@@ -507,6 +513,8 @@ def preview_clip(
             ffmpeg=ffmpeg,
             ffprobe=ffprobe,
             stem_options=stem_options,
+            default_transition=default_transition,  # type: ignore[arg-type]
+            default_transition_ms=default_transition_ms,
         )
     except KeyError:
         raise HTTPException(status_code=404, detail="Session not found") from None
@@ -528,8 +536,12 @@ def preview_clip_meta(
 ) -> dict[str, object]:
     try:
         stem_options = None
+        default_transition = "cut"
+        default_transition_ms = 500
         if mode == "edited":
             cfg = get_config_manager().load()
+            default_transition = str(getattr(cfg, "family_skip_transition", "cut"))
+            default_transition_ms = int(getattr(cfg, "family_skip_transition_ms", 500))
             if getattr(cfg, "family_preview_stem_mute", True):
                 revision, words = store.load_session_revision_and_words(session_id)
                 stem_options = _build_stem_options(
@@ -541,6 +553,8 @@ def preview_clip_meta(
             end_ms=end_ms,
             mode=mode,
             stem_options=stem_options,
+            default_transition=default_transition,  # type: ignore[arg-type]
+            default_transition_ms=default_transition_ms,
         )
     except KeyError:
         raise HTTPException(status_code=404, detail="Session not found") from None
@@ -932,6 +946,10 @@ def start_render(session_id: str, body: RenderRequest, store: StoreDep) -> dict:
             jellyfin_root=jf_root,
             destination_relative=dest_rel,
             stem_options=stem_options,
+            default_skip_transition=getattr(cfg, "family_skip_transition", "cut"),
+            default_skip_transition_ms=int(
+                getattr(cfg, "family_skip_transition_ms", 500)
+            ),
         )
         _record_plan_after_render(store, session_id, body, cfg)
         return result

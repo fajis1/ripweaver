@@ -13,6 +13,8 @@ export interface TimelineEdit {
   end_ms: number;
   action: 'mute' | 'skip';
   replacement_text?: string | null;
+  transition?: 'cut' | 'dip_to_black' | 'dissolve' | null;
+  transition_ms?: number | null;
 }
 
 export interface TimelineFinding {
