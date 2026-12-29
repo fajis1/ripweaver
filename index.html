@@ -454,6 +454,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#ai-setup-assistant-mcp" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        AI Setup Assistant (MCP)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#gemini-model-fallback" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1040,6 +1051,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#ai-setup-assistant-mcp" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        AI Setup Assistant (MCP)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#gemini-model-fallback" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1300,9 +1322,39 @@ organization.</p>
 <li><a href="https://handbrake.fr/downloads2.php">HandBrakeCLI</a>; and</li>
 <li><a href="https://ffmpeg.org/download.html">FFmpeg</a>, including FFprobe.</li>
 </ul>
-<p>Episode matching through OpenSubtitles requires an OpenSubtitles.com API key
-unless the local-only subtitle provider is selected. TMDb improves canonical
-metadata. Gemini and Tesseract OCR are optional.</p>
+<p>Episode matching (<code>faster-whisper</code>) is <strong>already bundled</strong> inside RipWeaver —
+its model downloads automatically on the first match. OpenSubtitles requires an
+OpenSubtitles.com API key unless the local-only subtitle provider is selected.
+TMDb improves canonical metadata. Gemini and Tesseract OCR are optional.</p>
+<blockquote>
+<p><strong>One-click install (Windows):</strong> Inside <strong>Settings → External Tools and
+Defaults</strong>, click <strong>Install All Missing Core Tools (1 Click)</strong> (or click
+<strong>Install with winget</strong> next to any individual tool — you are prompted to
+confirm publisher licenses before each install). Or paste this single line in
+PowerShell:</p>
+</blockquote>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="c"># Windows 1-liner (PowerShell + winget) — installs FFmpeg, HandBrakeCLI, and MakeMKV</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="n">winget</span> <span class="n">install</span> <span class="p">-</span><span class="o">-exact</span> <span class="p">-</span><span class="n">-id</span> <span class="n">Gyan</span><span class="p">.</span><span class="n">FFmpeg</span> <span class="p">-</span><span class="n">-source</span> <span class="n">winget</span><span class="p">;</span> <span class="n">winget</span> <span class="n">install</span> <span class="p">-</span><span class="o">-exact</span> <span class="p">-</span><span class="n">-id</span> <span class="n">HandBrake</span><span class="p">.</span><span class="n">HandBrake</span><span class="p">.</span><span class="nb">CLI </span><span class="p">-</span><span class="n">-source</span> <span class="n">winget</span><span class="p">;</span> <span class="n">winget</span> <span class="n">install</span> <span class="p">-</span><span class="o">-exact</span> <span class="p">-</span><span class="n">-id</span> <span class="n">GuinpinSoft</span><span class="p">.</span><span class="n">MakeMKV</span> <span class="p">-</span><span class="n">-source</span> <span class="n">winget</span>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="c"># Optional (bonus OCR + local Family Planning AI tools)</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="n">winget</span> <span class="n">install</span> <span class="p">-</span><span class="o">-exact</span> <span class="p">-</span><span class="n">-id</span> <span class="n">UB-Mannheim</span><span class="p">.</span><span class="n">TesseractOCR</span> <span class="p">-</span><span class="n">-source</span> <span class="n">winget</span><span class="p">;</span> <span class="n">winget</span> <span class="n">install</span> <span class="p">-</span><span class="o">-exact</span> <span class="p">-</span><span class="n">-id</span> <span class="n">astral-sh</span><span class="p">.</span><span class="n">uv</span> <span class="p">-</span><span class="n">-source</span> <span class="n">winget</span><span class="p">;</span> <span class="n">winget</span> <span class="n">install</span> <span class="p">-</span><span class="o">-exact</span> <span class="p">-</span><span class="n">-id</span> <span class="n">Ollama</span><span class="p">.</span><span class="n">Ollama</span> <span class="p">-</span><span class="n">-source</span> <span class="n">winget</span>
+</code></pre></div>
+<p>Run <code>mkv-match doctor</code> (or <code>RipWeaver.exe doctor</code>) anytime to see what is
+installed vs missing and print the exact commands for your OS. See
+<a href="docs/installation.md">docs/installation.md</a> for Linux (<code>apt</code>) and macOS
+(<code>brew</code>) commands as well as optional Family Planning runtime installs.</p>
+<blockquote>
+<p><strong>Optional Guided Family Planning add-ons</strong> (all links and 1-click installs
+live inside <strong>Settings → Family Planning</strong>):
+<a href="https://aistudio.google.com/app/apikey">Google AI Studio</a> (free Gemini key
+for title-only Parents Guide lookup),
+<a href="https://www.doesthedogdie.com/account/api/terms?next=%2Fprofile">DoesTheDogDie</a>
+(free trigger API key — accept terms → profile; Powered by <a href="https://www.doesthedogdie.com">DoesTheDogDie.com</a>),
+<a href="https://angelfin.media">AngelFin</a> (automatic lookup, <code>flt_…</code> ID / URL fetch,
+or JSON import — CC-BY-4.0, no API key needed), and
+<a href="https://github.com/notAI-tech/NudeNet">NudeNet</a> (1-click local CPU Vision
+Scout pre-filter).</p>
+</blockquote>
 <h3 id="2-install-launch">2. Install &amp; Launch</h3>
 <p>The easiest Windows installation is the portable release:</p>
 <ol>
@@ -1335,12 +1387,12 @@ On the very first run, the system needs to download the speech recognition model
 <p>Credential values are written to the local ignored <code>.env</code> and are never
 returned to the browser.</p>
 <p>For CLI setup, use hidden prompts:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">credentials</span> <span class="n">tmdb</span>
-<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">credentials</span> <span class="n">opensubtitles-api</span>
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">credentials</span> <span class="n">opensubtitles-username</span>
-<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">credentials</span> <span class="n">opensubtitles-password</span>
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">credentials</span> <span class="n">gemini-primary</span>
-<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">credentials</span> <span class="n">gemini-paid</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">credentials</span> <span class="n">tmdb</span>
+<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">credentials</span> <span class="n">opensubtitles-api</span>
+<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">credentials</span> <span class="n">opensubtitles-username</span>
+<a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">credentials</span> <span class="n">opensubtitles-password</span>
+<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">credentials</span> <span class="n">gemini-primary</span>
+<a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">credentials</span> <span class="n">gemini-paid</span>
 </code></pre></div>
 <p>Run <code>uv run mkv-match credentials</code> without a name to see configured status and
 official provider links. Credential values are never displayed. If TMDb or
@@ -1348,9 +1400,23 @@ OpenSubtitles rejects a key during an interactive CLI match, the command offers
 to replace it and retries once. The Web UI stops safely and links to Settings
 and the provider's key-management page.</p>
 <p>One-time migration from an older user JSON config is also available:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">credentials</span> <span class="p">-</span><span class="n">-migrate-legacy</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">credentials</span> <span class="p">-</span><span class="n">-migrate-legacy</span>
 </code></pre></div>
 <p>It reports only the names moved, never their values.</p>
+<h3 id="ai-setup-assistant-mcp">AI Setup Assistant (MCP)</h3>
+<p>RipWeaver includes a built-in, loopback-only <strong>MCP stdio server</strong> so you can
+connect <strong>Antigravity</strong>, <strong>Codex</strong>, <strong>Cursor</strong>, or <strong>Claude Desktop</strong> to walk
+you through first-time setup, check missing tools/folders, configure Family
+Planning scan modes, and monitor queues — without ever exposing <code>.env</code> or API
+keys.</p>
+<ul>
+<li>Portable Windows build: <code>RipWeaver\RipWeaver.exe mcp --base-url http://127.0.0.1:8001</code></li>
+<li>Source install: <code>uv run mkv-match mcp --base-url http://127.0.0.1:8001</code></li>
+<li>Add <code>--read-only</code> to hide all write and physical control tools.</li>
+</ul>
+<p>See <a href="docs/MCP_SERVER.md">docs/MCP_SERVER.md</a> for copy-paste config snippets and
+<a href="docs/AI_SETUP_GUIDE.md">docs/AI_SETUP_GUIDE.md</a> for the AI-readable onboarding
+guide (also served directly over MCP as <code>ripweaver://onboarding-guide</code>).</p>
 <h3 id="gemini-model-fallback">Gemini model fallback</h3>
 <p>Under <strong>Settings → Core Settings</strong>, use the dropdowns to choose a primary
 Gemini model and up to two ordered backup models. RipWeaver tries the primary and backup API keys for the
@@ -1390,7 +1456,7 @@ draft.</p>
 <h3 id="the-issue">The Issue</h3>
 <p>When you run MKV Episode Matcher, it automatically downloads reference subtitles for the entire season from OpenSubtitles.com. <strong>Free OpenSubtitles accounts have very low daily download limits (typically 5-20 downloads per day).</strong></p>
 <p>If you're trying to match a TV season with more episodes than your daily limit, you'll immediately see this error:
-<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>&quot;Download limit reached. Please upgrade your account or wait for your quota to reset (~24hrs)&quot;
+<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>&quot;Download limit reached. Please upgrade your account or wait for your quota to reset (~24hrs)&quot;
 </code></pre></div></p>
 <h3 id="solutions">Solutions</h3>
 <p><strong>Option 1: Upgrade to OpenSubtitles VIP ($3/month)</strong>
@@ -1418,42 +1484,42 @@ distribution channel for the current RipWeaver application. Install current
 RipWeaver from a portable release or this repository.</p>
 <h3 id="run-from-source">Run from Source</h3>
 <p>We recommend using <a href="https://docs.astral.sh/uv/">uv</a> for dependency management.</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>git<span class="w"> </span>clone<span class="w"> </span>https://github.com/fajis1/ripweaver.git
-<a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="nb">cd</span><span class="w"> </span>ripweaver
-<a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>
-<a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="c1"># Install dependencies</span>
-<a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a>uv<span class="w"> </span>sync<span class="w"> </span>--extra<span class="w"> </span>cpu<span class="w"> </span>--group<span class="w"> </span>dev
-<a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a>
-<a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a><span class="c1"># Launch Server</span>
-<a id="__codelineno-3-8" name="__codelineno-3-8" href="#__codelineno-3-8"></a>uv<span class="w"> </span>run<span class="w"> </span>mkv-match<span class="w"> </span>serve
+<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>git<span class="w"> </span>clone<span class="w"> </span>https://github.com/fajis1/ripweaver.git
+<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="nb">cd</span><span class="w"> </span>ripweaver
+<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>
+<a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="c1"># Install dependencies</span>
+<a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>uv<span class="w"> </span>sync<span class="w"> </span>--extra<span class="w"> </span>cpu<span class="w"> </span>--group<span class="w"> </span>dev
+<a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a>
+<a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a><span class="c1"># Launch Server</span>
+<a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a>uv<span class="w"> </span>run<span class="w"> </span>mkv-match<span class="w"> </span>serve
 </code></pre></div>
 <h3 id="cli-mode">CLI Mode</h3>
 <p>You can also use the Command Line Interface (CLI) for automation. Make sure to run the command from the root directory of the repository or your home directory, not the show directory.</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="c1"># Match a folder</span>
-<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>mkv-match<span class="w"> </span>match<span class="w"> </span><span class="s2">&quot;C:\Path\To\Show&quot;</span>
-<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>
-<a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="c1"># Match with subtitle download</span>
-<a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>mkv-match<span class="w"> </span>match<span class="w"> </span><span class="s2">&quot;C:\Path\To\Show&quot;</span><span class="w"> </span>--get-subs
+<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="c1"># Match a folder</span>
+<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>mkv-match<span class="w"> </span>match<span class="w"> </span><span class="s2">&quot;C:\Path\To\Show&quot;</span>
+<a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>
+<a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a><span class="c1"># Match with subtitle download</span>
+<a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a>mkv-match<span class="w"> </span>match<span class="w"> </span><span class="s2">&quot;C:\Path\To\Show&quot;</span><span class="w"> </span>--get-subs
 </code></pre></div>
 <h3 id="plan-titles-from-saved-makemkv-metadata">Plan Titles from Saved MakeMKV Metadata</h3>
 <p>This command reads preflight JSON only. It does not access a disc or create a
 rip command:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">plan-titles</span> <span class="p">.</span><span class="n">mkv-preflight</span><span class="p">\</span><span class="n">saved-report</span><span class="p">.</span><span class="n">json</span>
-<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">plan-titles</span> <span class="p">.</span><span class="n">mkv-preflight</span><span class="p">\</span><span class="n">saved-report</span><span class="p">.</span><span class="n">json</span> <span class="p">-</span><span class="n">-json</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">plan-titles</span> <span class="p">.</span><span class="n">mkv-preflight</span><span class="p">\</span><span class="n">saved-report</span><span class="p">.</span><span class="n">json</span>
+<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">plan-titles</span> <span class="p">.</span><span class="n">mkv-preflight</span><span class="p">\</span><span class="n">saved-report</span><span class="p">.</span><span class="n">json</span> <span class="p">-</span><span class="n">-json</span>
 </code></pre></div>
 <p>The plan identifies likely individual episodes, combined-title duplicates,
 short extras, review items, and the preferred diagnostic audio stream.</p>
 <p>For ambiguous discs, optional constraints make the selection evidence explicit:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">plan-titles</span> <span class="n">saved-report</span><span class="p">.</span><span class="n">json</span> <span class="p">`</span>
-<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>  <span class="p">-</span><span class="n">-expected-episodes</span> <span class="n">4</span> <span class="p">`</span>
-<a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>  <span class="p">-</span><span class="n">-expected-runtime</span> <span class="n">50</span> <span class="p">`</span>
-<a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a>  <span class="p">-</span><span class="n">-runtime-tolerance</span> <span class="n">3</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">plan-titles</span> <span class="n">saved-report</span><span class="p">.</span><span class="n">json</span> <span class="p">`</span>
+<a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>  <span class="p">-</span><span class="n">-expected-episodes</span> <span class="n">4</span> <span class="p">`</span>
+<a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>  <span class="p">-</span><span class="n">-expected-runtime</span> <span class="n">50</span> <span class="p">`</span>
+<a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a>  <span class="p">-</span><span class="n">-runtime-tolerance</span> <span class="n">3</span>
 </code></pre></div>
 <h3 id="plan-audio-diagnostics-from-saved-ffprobe-json">Plan Audio Diagnostics from Saved FFprobe JSON</h3>
 <p>This fixture-only Phase 2 command does not invoke FFprobe or FFmpeg and does not
 open an MKV:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">plan-audio</span> <span class="n">saved</span><span class="p">.</span><span class="n">ffprobe</span><span class="p">.</span><span class="n">json</span>
-<a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">plan-audio</span> <span class="n">saved</span><span class="p">.</span><span class="n">ffprobe</span><span class="p">.</span><span class="n">json</span> <span class="p">-</span><span class="n">-json</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">plan-audio</span> <span class="n">saved</span><span class="p">.</span><span class="n">ffprobe</span><span class="p">.</span><span class="n">json</span>
+<a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">plan-audio</span> <span class="n">saved</span><span class="p">.</span><span class="n">ffprobe</span><span class="p">.</span><span class="n">json</span> <span class="p">-</span><span class="n">-json</span>
 </code></pre></div>
 <p>It ranks main, multichannel, and commentary streams; plans three sample
 windows; and records the loudness, silence, and transcript-information
@@ -1461,7 +1527,7 @@ measurements required before matching.</p>
 <h3 id="create-a-sanitized-ffprobe-report">Create a Sanitized FFprobe Report</h3>
 <p>This command reads metadata from explicit MKV files sequentially. It does not
 extract, transcribe, rename, move, delete, or transcode media:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">probe-mkv</span> <span class="n">C</span><span class="p">:\</span><span class="n">path</span><span class="p">\</span><span class="n">to</span><span class="p">\</span><span class="n">explicit-test</span><span class="o">-file</span><span class="p">.</span><span class="n">mkv</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="n">uv</span> <span class="n">run</span> <span class="n">mkv</span><span class="o">-match</span> <span class="n">probe-mkv</span> <span class="n">C</span><span class="p">:\</span><span class="n">path</span><span class="p">\</span><span class="n">to</span><span class="p">\</span><span class="n">explicit-test</span><span class="o">-file</span><span class="p">.</span><span class="n">mkv</span>
 </code></pre></div>
 <p>Configure <code>FFPROBE_PATH</code> in the local <code>.env</code>, pass <code>--ffprobe-path</code>, or place
 <code>ffprobe.exe</code> on <code>PATH</code>. Reports use ordinal names under
@@ -1469,8 +1535,8 @@ extract, transcribe, rename, move, delete, or transcode media:</p>
 <code>mkv-match plan-audio</code>.</p>
 <h3 id="building-the-executable">Building the Executable</h3>
 <p>To build the portable application directory yourself:
-<div class="highlight"><pre><span></span><code><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a>uv<span class="w"> </span>sync<span class="w"> </span>--extra<span class="w"> </span>cpu<span class="w"> </span>--group<span class="w"> </span>dev
-<a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a>uv<span class="w"> </span>run<span class="w"> </span>pyinstaller<span class="w"> </span>mkv_match.spec
+<div class="highlight"><pre><span></span><code><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a>uv<span class="w"> </span>sync<span class="w"> </span>--extra<span class="w"> </span>cpu<span class="w"> </span>--group<span class="w"> </span>dev
+<a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a>uv<span class="w"> </span>run<span class="w"> </span>pyinstaller<span class="w"> </span>mkv_match.spec
 </code></pre></div></p>
 <p>PyInstaller writes <code>dist/RipWeaver/RipWeaver.exe</code> on Windows. Release CI adds
 the portable README and license files, archives the complete directory, extracts
@@ -1488,9 +1554,9 @@ been restored and reviewed.</p>
 <p><strong>Naming Format:</strong>
 <code>{show_name} - S{season:02d}E{episode:02d}.srt</code></p>
 <p>Example:
-<div class="highlight"><pre><span></span><code><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a>Show Name/
-<a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a>├── Show Name - S01E01.srt
-<a id="__codelineno-10-3" name="__codelineno-10-3" href="#__codelineno-10-3"></a>├── Show Name - S01E02.srt
+<div class="highlight"><pre><span></span><code><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a>Show Name/
+<a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a>├── Show Name - S01E01.srt
+<a id="__codelineno-11-3" name="__codelineno-11-3" href="#__codelineno-11-3"></a>├── Show Name - S01E02.srt
 </code></pre></div></p>
 <h2 id="contributing">Contributing</h2>
 <ol>

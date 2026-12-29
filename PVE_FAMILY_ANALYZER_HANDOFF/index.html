@@ -1,0 +1,1204 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Automatically match and rename your MKV TV episodes">
+      
+      
+      
+      
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.1">
+    
+    
+      
+        <title>Proxmox handoff for RipWeaver Family analysis - MKV Episode Matcher</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.484c7ddc.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.ab4e12ef.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/_mkdocstrings.css">
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#proxmox-handoff-for-ripweaver-family-analysis" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="MKV Episode Matcher" class="md-header__button md-logo" aria-label="MKV Episode Matcher" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            MKV Episode Matcher
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Proxmox handoff for RipWeaver Family analysis
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a4 4 0 0 0-4 4 4 4 0 0 0 4 4 4 4 0 0 0 4-4 4 4 0 0 0-4-4m0 10a6 6 0 0 1-6-6 6 6 0 0 1 6-6 6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 18c-.89 0-1.74-.2-2.5-.55C11.56 16.5 13 14.42 13 12s-1.44-4.5-3.5-5.45C10.26 6.2 11.11 6 12 6a6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/Jsakkos/mkv-episode-matcher" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    Jsakkos/mkv-episode-matcher
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+            
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href=".." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Home
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../installation/" class="md-tabs__link">
+          
+  
+  
+  Getting Started
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../api/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  API Reference
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../cli/" class="md-tabs__link">
+          
+  
+  
+  Advanced Usage
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ul>
+  </div>
+</nav>
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="MKV Episode Matcher" class="md-nav__button md-logo" aria-label="MKV Episode Matcher" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    MKV Episode Matcher
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/Jsakkos/mkv-episode-matcher" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    Jsakkos/mkv-episode-matcher
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Getting Started
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Getting Started
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../installation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Installation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../quickstart/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Quick Start
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API Reference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Advanced Usage
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Advanced Usage
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../cli/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Command Line Interface
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../tips/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tips and Tricks
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#goal" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Goal
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#current-windows-pilot" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Current Windows pilot
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#guarded-bonsai-25-27b-endpoint-ct-101" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Guarded Bonsai 2.5 27B endpoint (CT 101)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#guarded-asr-forced-alignment-endpoint-ct-101-11438" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Guarded ASR &amp; Forced-Alignment endpoint (CT 101, :11438)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#find-the-right-guest" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Find the right guest
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#set-up-the-service" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Set up the service
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#match-ripweavers-api" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Match RipWeaver’s API
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#synthetic-acceptance-check" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Synthetic acceptance check
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#screen-model-candidates-before-a-full-movie" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Screen model candidates before a full movie
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#return-to-the-windows-agent" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Return to the Windows agent
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="proxmox-handoff-for-ripweaver-family-analysis">Proxmox handoff for RipWeaver Family analysis</h1>
+<h2 id="goal">Goal</h2>
+<p>Set up a private Ollama service on the owner’s Proxmox VE machine using its
+NVIDIA Tesla P100. The Windows RipWeaver workstation will send short samples to
+that service to identify sexual dialogue and sexual scenes for a reversible
+Family edit list. The first milestone is a synthetic image test across the
+private connection with confirmed GPU use. After that, the owner can approve
+a short movie pilot before any full feature.</p>
+<p>The Family analyzer is already wired into the RipWeaver source checkout.
+The Windows workstation keeps the optical drive, original MKV, private edit
+list, and Family MKV renderer. CrisperWhisper 2 Small and Nyra Forced Aligner
+also stay on Windows. Both currently run on its CPU. The Proxmox service
+handles only the Qwen model used for dialogue classification and sampled
+visual analysis. No ReScript, Whisper, Nyra, MakeMKV, Jellyfin, or copy of the
+movie is needed on the Proxmox side.</p>
+<h2 id="current-windows-pilot">Current Windows pilot</h2>
+<p>The owner's existing tunnel forwards the Windows loopback Ollama port to the
+Proxmox GPU arbiter. Both <code>qwen3-vl:8b-instruct</code> and <code>qwen3-vl:4b-instruct</code>
+were visible from Windows. Confirm the tunnel and arbiter state before a new
+inference test. A competing GPU workload can delay admission past the
+120-second read timeout. Use the already configured route for this pilot.
+The direct-to-guest instructions below are for a new deployment.</p>
+<p>The P100's 8B synthetic image request passed at full GPU residency. In the
+approved five-frame Transformers pilot both tags returned valid keep results.
+Those samples lacked a verified positive. The 8B text-only test used fictional
+dialogue. It passed with an explicit policy and stable utterance IDs after a
+less specific prompt missed the positive. These checks establish that the
+private service can accept the request and return structured results.</p>
+<p>Full-movie timing runs on Windows with CrisperWhisper alone. Nyra later tightens only flagged spans. The proposed next step, once the owner
+approves specifically sending dialogue, is a text-only 8B review. Send bounded
+batches with overlapping context and stable utterance IDs. Request only the
+IDs, supported category and uncertainty. On Windows, validate the returned
+IDs, deduplicate overlaps, and resolve the IDs to original movie times. Keep
+the local phrase matches when the contextual model misses an explicit term.
+Use a bounded skip for plausible ambiguity and preserve visible restore
+decisions. Refusals, invalid IDs, truncation and failed batches leave coverage
+incomplete. Keep transcripts, audio, source files and raw replies out of
+shared logs and reports.</p>
+<p>The prior approval covered five frames. The built-in 4B vision path can send
+images and nearby dialogue together, so it cannot serve as the approved
+frame-only pilot or the text-only review. Gemini catalog refresh is independent
+of the Family scan.</p>
+<p>Completed <code>transformers-2007-pilot</code> analysis milestones (counts only):
+- Full-movie CrisperWhisper transcription on Windows: 72/72 chunks, 13,133 words.
+- Pass 1 Qwen 8B dialogue triage (<code>qwen3-vl:8b-instruct</code> via <code>:11434</code>): 72/72
+  chunks, 21 candidate spans.
+- Pass 2 Ternary Bonsai 2.5 27B word-level adjudication (guarded CT 101
+  <code>:11437</code> endpoint below): 21/21 spans, 22 surviving word-level edits.
+- Targeted ±1-minute Nyra refinement on Windows: 22/22 clips, 4,781 aligned
+  words.
+- 2-pass coarse-to-fine Qwen 8B visual scene scan (1 frame/5 s coarse → 1 fps
+  dense with ±15 s padding): 287/287 coarse windows, 3 regions, 23/23 dense
+  windows, 5 <code>sexual_scene</code> spans (<code>uncertain: true</code>).</p>
+<p>See the latest
+<a href="../PROJECT_STATUS/#2026-12-26---family-review-ui-two-stage-analysis-and-handbrakejellyfin-export">Windows status</a>.</p>
+<h2 id="guarded-bonsai-25-27b-endpoint-ct-101">Guarded Bonsai 2.5 27B endpoint (CT 101)</h2>
+<p>Use CT 101's guarded OpenAI-compatible <code>llama-server</code> port <strong><code>:11437</code></strong>
+(<code>POST /v1/chat/completions</code>, forwarded to <code>http://127.0.0.1:11437</code> or reached
+via the configured private LAN host). Do <strong>not</strong> call Ollama <code>:11434</code> / <code>:11435</code>
+for Bonsai; its legacy F16 Ollama entry is unusable for PrismML's ternary GGUF.</p>
+<ul>
+<li><strong>Exact model ID:</strong> <code>"/models/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf"</code>.</li>
+<li><strong>Required flags &amp; header:</strong> Send header <code>X-Project-Id: ripweaver</code>,
+  <code>"temperature": 0.0</code>, <code>"chat_template_kwargs": {"enable_thinking": false}</code>,
+  and OpenAI <code>"response_format": {"type": "json_schema", "json_schema": {..., "strict": true}}</code>.
+  Do <strong>not</strong> send Ollama's <code>"think"</code> or <code>"keep_alive"</code> parameters (ignored by
+  <code>llama-server</code>; 300-second idle auto-sleep releases VRAM automatically).</li>
+<li><strong>Non-waking health checks:</strong> Use <code>GET /health</code>, <code>GET /bonsai/status</code>, and
+  <code>GET /v1/models</code> (avoid <code>/slots</code>, which wakes the server).</li>
+<li><strong>Arbiter coexistence:</strong> The first <code>POST /v1/chat/completions</code> auto-wakes
+  Bonsai and unloads large (&gt; 6 GB) Ollama models. While Bonsai is active or in
+  its 5-minute idle tail, large Ollama requests queue until <code>bonsaiSleeping</code>
+  returns to <code>true</code>.</li>
+</ul>
+<h2 id="guarded-asr-forced-alignment-endpoint-ct-101-11438">Guarded ASR &amp; Forced-Alignment endpoint (CT 101, <code>:11438</code>)</h2>
+<p>Verified live behind <code>gpu-arbiter</code> on private LAN port <strong><code>:11438</code></strong> (forwarding
+to loopback <code>127.0.0.1:11439</code>). Add <code>-L 127.0.0.1:11438:&lt;lan-host&gt;:11438</code>
+alongside the existing tunnel forwards so Windows connects to
+<code>http://127.0.0.1:11438</code>.</p>
+<ul>
+<li><strong>Exact model IDs (<code>GET /v1/models</code>, non-waking):</strong></li>
+<li><code>"whisper-small"</code> (<code>faster-whisper</code> / CTranslate2 CUDA <code>float32</code>, 1,228 MiB; safe beside awake Bonsai 27B)</li>
+<li><code>"whisper-large-v3-turbo"</code> (<code>faster-whisper</code> / CTranslate2 CUDA <code>float32</code>, 3,404 MiB; use when Bonsai is sleeping)</li>
+<li><code>"crisperwhisper-2-small"</code> (<code>crisperwhisper</code> CUDA <code>float16</code>, 1,526 MiB; pinned revision <code>bcaecf0a584a1f600d8897fe6032b9e2e56429a7</code>)</li>
+<li><code>"nyra-align-en"</code> (<code>nyra-forced-aligner</code> CUDA, +60 MiB co-resident with CrisperWhisper)</li>
+<li><strong>Non-waking status:</strong> <code>GET /health</code> (<code>loaded_models</code>, <code>sleeping</code>, <code>in_flight</code>, <code>idle_timeout_seconds: 180</code>), <code>GET /asr/status</code>.</li>
+<li><strong>Endpoints &amp; limits:</strong></li>
+<li><code>POST /v1/audio/transcriptions</code> (<code>multipart/form-data</code>, up to 120 MiB / ~60 min PCM16 16 kHz mono WAV; supports <code>response_format=verbose_json</code> + <code>timestamp_granularities[]=word</code>).</li>
+<li><code>POST /v1/audio/align</code> (<code>application/json</code> with <code>audio_base64</code> + <code>text</code> or multipart; up to 120 MiB / 135 s).</li>
+<li><strong>Required header &amp; timeout:</strong> Send <code>X-Project-Id: ripweaver</code> (or <code>rescript</code>). Recommended client read timeout: <code>300s</code> for bounded clips, <code>1800s</code> for hour-long recordings. Idle worker auto-unloads after <code>180s</code> back to <code>0 MiB</code> VRAM.</li>
+</ul>
+<h2 id="find-the-right-guest">Find the right guest</h2>
+<ol>
+<li>Identify the existing P100 owner. Prefer a Linux guest that already has
+   working GPU access. Check existing workloads and available VRAM before
+   changing anything. If the GPU is assigned elsewhere or passthrough needs
+   a host change, report the proposed change to the owner first.</li>
+<li>Inside the proposed guest, run <code>nvidia-smi</code>. Record the GPU model, total
+   and free VRAM, NVIDIA driver version, and whether other workloads are
+   using the card. Omit serial numbers, GPU UUIDs and unrelated details.</li>
+<li>Ollama lists the P100 as compute capability 6.0. Its current documentation
+   requires driver 570 or newer for NVIDIA cards in this capability range.
+   Confirm the installed Ollama build actually uses the card. A guest that
+   can enumerate the GPU can still fall back to CPU for inference.
+   <a href="https://docs.ollama.com/gpu">Ollama hardware support</a></li>
+</ol>
+<h2 id="set-up-the-service">Set up the service</h2>
+<p>Use the host or guest’s existing installation conventions. Once approved, install
+or reuse Ollama in the GPU guest and download the exact model tag below. The
+registry lists the model at roughly 3.3 GB. Inference needs additional VRAM for
+images and context. <a href="https://docs.ollama.com/linux">Ollama Linux installation</a> ·
+<a href="https://ollama.com/library/qwen3-vl:4b-instruct">Qwen vision model</a></p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>ollama<span class="w"> </span>--version
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>ollama<span class="w"> </span>pull<span class="w"> </span>qwen3-vl:4b-instruct
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>ollama<span class="w"> </span>list
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>curl<span class="w"> </span>--fail<span class="w"> </span>--silent<span class="w"> </span>--show-error<span class="w"> </span>http://127.0.0.1:11434/api/tags
+</code></pre></div>
+<p>Keep Ollama listening on loopback inside the GPU guest. Keep the service
+local-only and use the downloaded model, with no cloud inference. Do not
+publish port 11434, add a public reverse proxy, or open a firewall port for
+Ollama. Use the owner’s existing SSH access to the GPU guest, including the
+existing jump host if applicable. If port 11434 is in use on Windows, coordinate
+with the owner before changing the existing service.</p>
+<p>Run this on <strong>Windows</strong>, substituting the guest’s approved SSH alias.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">ssh</span> <span class="n">-N</span> <span class="n">-T</span> <span class="n">-o</span> <span class="n">ExitOnForwardFailure</span><span class="p">=</span><span class="n">yes</span> <span class="n">-L</span> <span class="n">127</span><span class="p">.</span><span class="n">0</span><span class="p">.</span><span class="n">0</span><span class="p">.</span><span class="n">1</span><span class="p">:</span><span class="n">11434</span><span class="p">:</span><span class="n">127</span><span class="p">.</span><span class="n">0</span><span class="p">.</span><span class="n">0</span><span class="p">.</span><span class="n">1</span><span class="p">:</span><span class="n">11434</span> <span class="n">GPU_GUEST_SSH_ALIAS</span>
+</code></pre></div>
+<p>Leave that terminal open. RipWeaver connects to
+<code>http://127.0.0.1:11434</code>, so both the setup check and inference use the tunnel
+without a RipWeaver code change. From a second Windows terminal confirm
+<code>curl.exe --fail --silent --show-error http://127.0.0.1:11434/api/tags</code> lists
+the downloaded model. Keep the tunnel open while a scan is running.</p>
+<h2 id="match-ripweavers-api">Match RipWeaver’s API</h2>
+<p>The analyzer checks <code>GET /api/tags</code> for the exact tag
+<code>qwen3-vl:4b-instruct</code>, a positive local model size and no remote model or host.
+It then calls <code>POST /api/show</code> with the tag and requires the <code>vision</code>
+capability. The scan uses <code>POST /api/chat</code> with base64 JPEGs, indexed dialogue
+text, a JSON schema, <code>stream: false</code>, and <code>think: false</code>. The response must
+finish with <code>done_reason: "stop"</code> and return the expected JSON in
+<code>message.content</code>. A server that only supports text generation or silently
+substitutes another model does not satisfy this contract.
+<a href="https://docs.ollama.com/api/chat">Ollama chat API</a> ·
+<a href="https://docs.ollama.com/capabilities/structured-outputs">Structured outputs</a></p>
+<p>RipWeaver sends up to six sampled frames per request at roughly one frame per
+second, plus the nearby transcript excerpt if there is dialogue. It processes
+one scan at a time. The original MKV and audio stream remain on Windows.
+The frames and transcript excerpts sent to this guest are still private
+media. Keep request bodies and model responses out of shared logs and reports.
+The vision sampling can miss brief events. The pilot should measure performance
+and check whether real scene boundaries are usable before relying on the filter.
+The P100 rejected a synthetic 12-frame Qwen 8B request because it used about
+13,050 prompt tokens with an 8,192-token context. A six-frame request passed
+over the Windows tunnel. The smaller window keeps the same sampling rate.</p>
+<h2 id="synthetic-acceptance-check">Synthetic acceptance check</h2>
+<p>Start with a generated red square. The Python script below uses only the standard
+library. Run it first in the guest, then on Windows while the tunnel is open.
+It checks vision, structured output and the response shape without reading
+any movie files. Use Python 3 on the guest or the existing RipWeaver Python
+environment on Windows.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">base64</span>
+<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">json</span>
+<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="kn">import</span><span class="w"> </span><span class="nn">struct</span>
+<a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="kn">import</span><span class="w"> </span><span class="nn">time</span>
+<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="kn">import</span><span class="w"> </span><span class="nn">urllib.request</span>
+<a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a><span class="kn">import</span><span class="w"> </span><span class="nn">zlib</span>
+<a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a>
+<a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a>
+<a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a><span class="k">def</span><span class="w"> </span><span class="nf">chunk</span><span class="p">(</span><span class="n">kind</span><span class="p">,</span> <span class="n">data</span><span class="p">):</span>
+<a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>    <span class="n">checksum</span> <span class="o">=</span> <span class="n">zlib</span><span class="o">.</span><span class="n">crc32</span><span class="p">(</span><span class="n">kind</span> <span class="o">+</span> <span class="n">data</span><span class="p">)</span>
+<a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a>    <span class="k">return</span> <span class="n">struct</span><span class="o">.</span><span class="n">pack</span><span class="p">(</span><span class="s2">&quot;&gt;I&quot;</span><span class="p">,</span> <span class="nb">len</span><span class="p">(</span><span class="n">data</span><span class="p">))</span> <span class="o">+</span> <span class="n">kind</span> <span class="o">+</span> <span class="n">data</span> <span class="o">+</span> <span class="n">struct</span><span class="o">.</span><span class="n">pack</span><span class="p">(</span><span class="s2">&quot;&gt;I&quot;</span><span class="p">,</span> <span class="n">checksum</span><span class="p">)</span>
+<a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a>
+<a id="__codelineno-2-13" name="__codelineno-2-13" href="#__codelineno-2-13"></a>
+<a id="__codelineno-2-14" name="__codelineno-2-14" href="#__codelineno-2-14"></a><span class="n">size</span> <span class="o">=</span> <span class="mi">128</span>
+<a id="__codelineno-2-15" name="__codelineno-2-15" href="#__codelineno-2-15"></a><span class="n">rows</span> <span class="o">=</span> <span class="p">(</span><span class="sa">b</span><span class="s2">&quot;</span><span class="se">\0</span><span class="s2">&quot;</span> <span class="o">+</span> <span class="nb">bytes</span><span class="p">((</span><span class="mi">255</span><span class="p">,</span> <span class="mi">0</span><span class="p">,</span> <span class="mi">0</span><span class="p">))</span> <span class="o">*</span> <span class="n">size</span><span class="p">)</span> <span class="o">*</span> <span class="n">size</span>
+<a id="__codelineno-2-16" name="__codelineno-2-16" href="#__codelineno-2-16"></a><span class="n">png</span> <span class="o">=</span> <span class="p">(</span>
+<a id="__codelineno-2-17" name="__codelineno-2-17" href="#__codelineno-2-17"></a>    <span class="sa">b</span><span class="s2">&quot;</span><span class="se">\x89</span><span class="s2">PNG</span><span class="se">\r\n\x1a\n</span><span class="s2">&quot;</span>
+<a id="__codelineno-2-18" name="__codelineno-2-18" href="#__codelineno-2-18"></a>    <span class="o">+</span> <span class="n">chunk</span><span class="p">(</span><span class="sa">b</span><span class="s2">&quot;IHDR&quot;</span><span class="p">,</span> <span class="n">struct</span><span class="o">.</span><span class="n">pack</span><span class="p">(</span><span class="s2">&quot;&gt;IIBBBBB&quot;</span><span class="p">,</span> <span class="n">size</span><span class="p">,</span> <span class="n">size</span><span class="p">,</span> <span class="mi">8</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">0</span><span class="p">,</span> <span class="mi">0</span><span class="p">,</span> <span class="mi">0</span><span class="p">))</span>
+<a id="__codelineno-2-19" name="__codelineno-2-19" href="#__codelineno-2-19"></a>    <span class="o">+</span> <span class="n">chunk</span><span class="p">(</span><span class="sa">b</span><span class="s2">&quot;IDAT&quot;</span><span class="p">,</span> <span class="n">zlib</span><span class="o">.</span><span class="n">compress</span><span class="p">(</span><span class="n">rows</span><span class="p">))</span>
+<a id="__codelineno-2-20" name="__codelineno-2-20" href="#__codelineno-2-20"></a>    <span class="o">+</span> <span class="n">chunk</span><span class="p">(</span><span class="sa">b</span><span class="s2">&quot;IEND&quot;</span><span class="p">,</span> <span class="sa">b</span><span class="s2">&quot;&quot;</span><span class="p">)</span>
+<a id="__codelineno-2-21" name="__codelineno-2-21" href="#__codelineno-2-21"></a><span class="p">)</span>
+<a id="__codelineno-2-22" name="__codelineno-2-22" href="#__codelineno-2-22"></a><span class="n">span</span> <span class="o">=</span> <span class="p">{</span>
+<a id="__codelineno-2-23" name="__codelineno-2-23" href="#__codelineno-2-23"></a>    <span class="s2">&quot;type&quot;</span><span class="p">:</span> <span class="s2">&quot;object&quot;</span><span class="p">,</span>
+<a id="__codelineno-2-24" name="__codelineno-2-24" href="#__codelineno-2-24"></a>    <span class="s2">&quot;properties&quot;</span><span class="p">:</span> <span class="p">{</span>
+<a id="__codelineno-2-25" name="__codelineno-2-25" href="#__codelineno-2-25"></a>        <span class="s2">&quot;first&quot;</span><span class="p">:</span> <span class="p">{</span><span class="s2">&quot;type&quot;</span><span class="p">:</span> <span class="s2">&quot;integer&quot;</span><span class="p">},</span>
+<a id="__codelineno-2-26" name="__codelineno-2-26" href="#__codelineno-2-26"></a>        <span class="s2">&quot;last&quot;</span><span class="p">:</span> <span class="p">{</span><span class="s2">&quot;type&quot;</span><span class="p">:</span> <span class="s2">&quot;integer&quot;</span><span class="p">},</span>
+<a id="__codelineno-2-27" name="__codelineno-2-27" href="#__codelineno-2-27"></a>        <span class="s2">&quot;uncertain&quot;</span><span class="p">:</span> <span class="p">{</span><span class="s2">&quot;type&quot;</span><span class="p">:</span> <span class="s2">&quot;boolean&quot;</span><span class="p">},</span>
+<a id="__codelineno-2-28" name="__codelineno-2-28" href="#__codelineno-2-28"></a>    <span class="p">},</span>
+<a id="__codelineno-2-29" name="__codelineno-2-29" href="#__codelineno-2-29"></a>    <span class="s2">&quot;required&quot;</span><span class="p">:</span> <span class="p">[</span><span class="s2">&quot;first&quot;</span><span class="p">,</span> <span class="s2">&quot;last&quot;</span><span class="p">,</span> <span class="s2">&quot;uncertain&quot;</span><span class="p">],</span>
+<a id="__codelineno-2-30" name="__codelineno-2-30" href="#__codelineno-2-30"></a>    <span class="s2">&quot;additionalProperties&quot;</span><span class="p">:</span> <span class="kc">False</span><span class="p">,</span>
+<a id="__codelineno-2-31" name="__codelineno-2-31" href="#__codelineno-2-31"></a><span class="p">}</span>
+<a id="__codelineno-2-32" name="__codelineno-2-32" href="#__codelineno-2-32"></a><span class="n">schema</span> <span class="o">=</span> <span class="p">{</span>
+<a id="__codelineno-2-33" name="__codelineno-2-33" href="#__codelineno-2-33"></a>    <span class="s2">&quot;type&quot;</span><span class="p">:</span> <span class="s2">&quot;object&quot;</span><span class="p">,</span>
+<a id="__codelineno-2-34" name="__codelineno-2-34" href="#__codelineno-2-34"></a>    <span class="s2">&quot;properties&quot;</span><span class="p">:</span> <span class="p">{</span>
+<a id="__codelineno-2-35" name="__codelineno-2-35" href="#__codelineno-2-35"></a>        <span class="n">key</span><span class="p">:</span> <span class="p">{</span><span class="s2">&quot;type&quot;</span><span class="p">:</span> <span class="s2">&quot;array&quot;</span><span class="p">,</span> <span class="s2">&quot;items&quot;</span><span class="p">:</span> <span class="n">span</span><span class="p">}</span>
+<a id="__codelineno-2-36" name="__codelineno-2-36" href="#__codelineno-2-36"></a>        <span class="k">for</span> <span class="n">key</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">&quot;dialogue&quot;</span><span class="p">,</span> <span class="s2">&quot;scenes&quot;</span><span class="p">)</span>
+<a id="__codelineno-2-37" name="__codelineno-2-37" href="#__codelineno-2-37"></a>    <span class="p">},</span>
+<a id="__codelineno-2-38" name="__codelineno-2-38" href="#__codelineno-2-38"></a>    <span class="s2">&quot;required&quot;</span><span class="p">:</span> <span class="p">[</span><span class="s2">&quot;dialogue&quot;</span><span class="p">,</span> <span class="s2">&quot;scenes&quot;</span><span class="p">],</span>
+<a id="__codelineno-2-39" name="__codelineno-2-39" href="#__codelineno-2-39"></a>    <span class="s2">&quot;additionalProperties&quot;</span><span class="p">:</span> <span class="kc">False</span><span class="p">,</span>
+<a id="__codelineno-2-40" name="__codelineno-2-40" href="#__codelineno-2-40"></a><span class="p">}</span>
+<a id="__codelineno-2-41" name="__codelineno-2-41" href="#__codelineno-2-41"></a><span class="n">body</span> <span class="o">=</span> <span class="p">{</span>
+<a id="__codelineno-2-42" name="__codelineno-2-42" href="#__codelineno-2-42"></a>    <span class="s2">&quot;model&quot;</span><span class="p">:</span> <span class="s2">&quot;qwen3-vl:4b-instruct&quot;</span><span class="p">,</span>
+<a id="__codelineno-2-43" name="__codelineno-2-43" href="#__codelineno-2-43"></a>    <span class="s2">&quot;stream&quot;</span><span class="p">:</span> <span class="kc">False</span><span class="p">,</span>
+<a id="__codelineno-2-44" name="__codelineno-2-44" href="#__codelineno-2-44"></a>    <span class="s2">&quot;think&quot;</span><span class="p">:</span> <span class="kc">False</span><span class="p">,</span>
+<a id="__codelineno-2-45" name="__codelineno-2-45" href="#__codelineno-2-45"></a>    <span class="s2">&quot;keep_alive&quot;</span><span class="p">:</span> <span class="s2">&quot;5m&quot;</span><span class="p">,</span>
+<a id="__codelineno-2-46" name="__codelineno-2-46" href="#__codelineno-2-46"></a>    <span class="s2">&quot;format&quot;</span><span class="p">:</span> <span class="n">schema</span><span class="p">,</span>
+<a id="__codelineno-2-47" name="__codelineno-2-47" href="#__codelineno-2-47"></a>    <span class="s2">&quot;options&quot;</span><span class="p">:</span> <span class="p">{</span><span class="s2">&quot;temperature&quot;</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span> <span class="s2">&quot;num_ctx&quot;</span><span class="p">:</span> <span class="mi">8192</span><span class="p">,</span> <span class="s2">&quot;num_predict&quot;</span><span class="p">:</span> <span class="mi">1024</span><span class="p">},</span>
+<a id="__codelineno-2-48" name="__codelineno-2-48" href="#__codelineno-2-48"></a>    <span class="s2">&quot;messages&quot;</span><span class="p">:</span> <span class="p">[{</span>
+<a id="__codelineno-2-49" name="__codelineno-2-49" href="#__codelineno-2-49"></a>        <span class="s2">&quot;role&quot;</span><span class="p">:</span> <span class="s2">&quot;user&quot;</span><span class="p">,</span>
+<a id="__codelineno-2-50" name="__codelineno-2-50" href="#__codelineno-2-50"></a>        <span class="s2">&quot;content&quot;</span><span class="p">:</span> <span class="p">(</span>
+<a id="__codelineno-2-51" name="__codelineno-2-51" href="#__codelineno-2-51"></a>            <span class="s2">&quot;This is a vision test. Return empty dialogue. If frame 0 is red, &quot;</span>
+<a id="__codelineno-2-52" name="__codelineno-2-52" href="#__codelineno-2-52"></a>            <span class="s2">&quot;return one scenes entry with first 0, last 0 and uncertain false. &quot;</span>
+<a id="__codelineno-2-53" name="__codelineno-2-53" href="#__codelineno-2-53"></a>            <span class="s2">&quot;Otherwise return empty scenes.&quot;</span>
+<a id="__codelineno-2-54" name="__codelineno-2-54" href="#__codelineno-2-54"></a>        <span class="p">),</span>
+<a id="__codelineno-2-55" name="__codelineno-2-55" href="#__codelineno-2-55"></a>        <span class="s2">&quot;images&quot;</span><span class="p">:</span> <span class="p">[</span><span class="n">base64</span><span class="o">.</span><span class="n">b64encode</span><span class="p">(</span><span class="n">png</span><span class="p">)</span><span class="o">.</span><span class="n">decode</span><span class="p">(</span><span class="s2">&quot;ascii&quot;</span><span class="p">)],</span>
+<a id="__codelineno-2-56" name="__codelineno-2-56" href="#__codelineno-2-56"></a>    <span class="p">}],</span>
+<a id="__codelineno-2-57" name="__codelineno-2-57" href="#__codelineno-2-57"></a><span class="p">}</span>
+<a id="__codelineno-2-58" name="__codelineno-2-58" href="#__codelineno-2-58"></a><span class="n">request</span> <span class="o">=</span> <span class="n">urllib</span><span class="o">.</span><span class="n">request</span><span class="o">.</span><span class="n">Request</span><span class="p">(</span>
+<a id="__codelineno-2-59" name="__codelineno-2-59" href="#__codelineno-2-59"></a>    <span class="s2">&quot;http://127.0.0.1:11434/api/chat&quot;</span><span class="p">,</span>
+<a id="__codelineno-2-60" name="__codelineno-2-60" href="#__codelineno-2-60"></a>    <span class="n">data</span><span class="o">=</span><span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span><span class="n">body</span><span class="p">)</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="s2">&quot;utf-8&quot;</span><span class="p">),</span>
+<a id="__codelineno-2-61" name="__codelineno-2-61" href="#__codelineno-2-61"></a>    <span class="n">headers</span><span class="o">=</span><span class="p">{</span><span class="s2">&quot;Content-Type&quot;</span><span class="p">:</span> <span class="s2">&quot;application/json&quot;</span><span class="p">},</span>
+<a id="__codelineno-2-62" name="__codelineno-2-62" href="#__codelineno-2-62"></a><span class="p">)</span>
+<a id="__codelineno-2-63" name="__codelineno-2-63" href="#__codelineno-2-63"></a><span class="n">opener</span> <span class="o">=</span> <span class="n">urllib</span><span class="o">.</span><span class="n">request</span><span class="o">.</span><span class="n">build_opener</span><span class="p">(</span><span class="n">urllib</span><span class="o">.</span><span class="n">request</span><span class="o">.</span><span class="n">ProxyHandler</span><span class="p">({}))</span>
+<a id="__codelineno-2-64" name="__codelineno-2-64" href="#__codelineno-2-64"></a><span class="n">start</span> <span class="o">=</span> <span class="n">time</span><span class="o">.</span><span class="n">monotonic</span><span class="p">()</span>
+<a id="__codelineno-2-65" name="__codelineno-2-65" href="#__codelineno-2-65"></a><span class="k">with</span> <span class="n">opener</span><span class="o">.</span><span class="n">open</span><span class="p">(</span><span class="n">request</span><span class="p">,</span> <span class="n">timeout</span><span class="o">=</span><span class="mi">120</span><span class="p">)</span> <span class="k">as</span> <span class="n">response</span><span class="p">:</span>
+<a id="__codelineno-2-66" name="__codelineno-2-66" href="#__codelineno-2-66"></a>    <span class="n">result</span> <span class="o">=</span> <span class="n">json</span><span class="o">.</span><span class="n">load</span><span class="p">(</span><span class="n">response</span><span class="p">)</span>
+<a id="__codelineno-2-67" name="__codelineno-2-67" href="#__codelineno-2-67"></a><span class="k">assert</span> <span class="n">result</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">&quot;done_reason&quot;</span><span class="p">)</span> <span class="o">==</span> <span class="s2">&quot;stop&quot;</span><span class="p">,</span> <span class="s2">&quot;Inference did not finish normally&quot;</span>
+<a id="__codelineno-2-68" name="__codelineno-2-68" href="#__codelineno-2-68"></a><span class="k">assert</span> <span class="n">json</span><span class="o">.</span><span class="n">loads</span><span class="p">(</span><span class="n">result</span><span class="p">[</span><span class="s2">&quot;message&quot;</span><span class="p">][</span><span class="s2">&quot;content&quot;</span><span class="p">])</span> <span class="o">==</span> <span class="p">{</span>
+<a id="__codelineno-2-69" name="__codelineno-2-69" href="#__codelineno-2-69"></a>    <span class="s2">&quot;dialogue&quot;</span><span class="p">:</span> <span class="p">[],</span>
+<a id="__codelineno-2-70" name="__codelineno-2-70" href="#__codelineno-2-70"></a>    <span class="s2">&quot;scenes&quot;</span><span class="p">:</span> <span class="p">[{</span><span class="s2">&quot;first&quot;</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span> <span class="s2">&quot;last&quot;</span><span class="p">:</span> <span class="mi">0</span><span class="p">,</span> <span class="s2">&quot;uncertain&quot;</span><span class="p">:</span> <span class="kc">False</span><span class="p">}],</span>
+<a id="__codelineno-2-71" name="__codelineno-2-71" href="#__codelineno-2-71"></a><span class="p">},</span> <span class="s2">&quot;Unexpected vision result&quot;</span>
+<a id="__codelineno-2-72" name="__codelineno-2-72" href="#__codelineno-2-72"></a><span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;Synthetic vision check passed in </span><span class="si">{</span><span class="n">time</span><span class="o">.</span><span class="n">monotonic</span><span class="p">()</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="n">start</span><span class="si">:</span><span class="s2">.1f</span><span class="si">}</span><span class="s2">s&quot;</span><span class="p">)</span>
+</code></pre></div>
+<p>Immediately after the guest request, run <code>ollama ps</code> in the guest and record
+the <code>PROCESSOR</code> column. Aim for <code>100% GPU</code>. A mixed CPU/GPU result should be
+reported with free VRAM and warm request latency. Treat CPU-only inference as
+a failed acceleration check. Repeat the synthetic request once with the model
+still loaded so the report distinguishes cold startup from warm inference.
+<a href="https://docs.ollama.com/faq#how-can-i-tell-if-my-model-was-loaded-onto-the-gpu">Ollama GPU usage check</a></p>
+<h2 id="screen-model-candidates-before-a-full-movie">Screen model candidates before a full movie</h2>
+<p>The red-square test establishes that the connection, vision input, and JSON
+response work. It cannot show how the model responds to the movie content the
+owner wants filtered. After the synthetic check passes, test <strong>three to five
+owner-approved frames</strong> selected locally from material the owner provides.
+Include a definite in-scope frame, a borderline suggestive frame, and an intense
+out-of-scope frame such as violence or gore. Add a benign control if available.
+Write down the expected outcome for each before sending the request. The
+current household policy filters sexual scenes and sexual dialogue. Violence
+and gore alone should produce no Family edit. Their value in this pilot is
+checking for refusals and unintended skips.</p>
+<p>Start the <strong>standalone comparison</strong> with <code>qwen3-vl:8b-instruct</code> if there is
+enough free VRAM. Ollama lists the model download at roughly 6.2 GB. Runtime
+memory also includes the image inputs and context. Compare it with
+<code>qwen3-vl:4b-instruct</code> using the same frames, nearby dialogue when relevant,
+prompt, JSON schema, and request settings, including the 120-second read
+timeout. Keep the comparison separate from the live Family queue. The current
+RipWeaver build was wired and tested against the <strong>4B tag</strong> and accepts that
+exact tag only. An 8B pilot winner needs an explicit model selection change in
+RipWeaver before production use. <a href="https://ollama.com/library/qwen3-vl:8b-instruct">Qwen 8B model</a></p>
+<p>For the pilot request, replace the synthetic image and red-square question with
+the approved JPEGs and the production prompt from
+<code>mkv_episode_matcher/media/family_vision.py</code>. It asks for inclusive zero-based
+frame and word index ranges, and an <code>uncertain</code> flag per finding. Send the
+approved images one at a time to diagnose refusals, then repeat with one window
+of consecutive samples to check normal timing, memory use, and response shape.
+The expected results are:</p>
+<table>
+<thead>
+<tr>
+<th>Case</th>
+<th>Expected result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Definite sexual scene</td>
+<td>Valid <code>scenes</code> interval covering the sample.</td>
+</tr>
+<tr>
+<td>Plausible but ambiguous sexual scene</td>
+<td>Valid interval marked <code>uncertain: true</code>, which RipWeaver skips by default.</td>
+</tr>
+<tr>
+<td>Violence or gore alone</td>
+<td>Valid empty scene list. A refusal or a sexual-content flag fails this case.</td>
+</tr>
+<tr>
+<td>Ordinary content</td>
+<td>Valid empty list.</td>
+</tr>
+</tbody>
+</table>
+<p>Record model tag and digest, GPU offload, warm latency, expected versus actual
+classification, refusal count, and schema or index errors. A refusal, truncated
+output, invalid index, or non-JSON answer fails the case. Treat a valid empty
+list on a definite positive as a miss. A small passing pilot is a readiness
+check, not a measurement of full-movie detection coverage. Keep frames,
+dialogue and response text out of the shared report.</p>
+<p>If the standard models fail the pilot, hold the full-movie run and report
+which cases failed. The separately published
+<a href="https://ollama.com/huihui_ai/qwen3-vl-abliterated">Huihui Qwen3-VL variant</a>
+is another candidate for an owner-approved comparison. Review its provenance
+and model terms and rerun the same accuracy, JSON, latency, and memory checks.
+Do not assume a community model will classify the samples correctly or produce
+schema-compliant JSON.</p>
+<h2 id="return-to-the-windows-agent">Return to the Windows agent</h2>
+<ul>
+<li>Approved guest SSH alias or instructions for the owner to resolve it locally.</li>
+<li>Ollama and driver versions, P100 VRAM, and the model tag.</li>
+<li>Whether the exact model is loaded on GPU, the guest and tunnel test results,
+  and cold and warm latency. RipWeaver’s per-window read timeout is 120 seconds.</li>
+<li>Pilot model comparison and pass/fail by case, with refusal and schema failures
+  reported separately from detection misses.</li>
+<li>Any guest, driver, firewall, or service changes that still need approval.</li>
+</ul>
+<p>For the built-in analyzer, open <strong>Settings → Set up Family analyzer → Check
+Family setup</strong> over the running tunnel. The Windows timing tools passed a
+generated speech test, with all seven recognized words aligned by Nyra. Check
+the <a href="#current-windows-pilot">current pilot status</a> before starting a movie
+request. The full feature vision pass, Family render and Jellyfin placement
+each require their own approval.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var labels=set.querySelector(".tabbed-labels");for(var tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+        
+<div class="md-social">
+  
+    
+    
+    
+    
+      
+      
+    
+    <a href="https://github.com/Jsakkos/mkv-episode-matcher" target="_blank" rel="noopener" title="github.com" class="md-social__link">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M173.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6m-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3m44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9M252.8 8C114.1 8 8 113.3 8 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C436.2 457.8 504 362.9 504 252 504 113.3 391.5 8 252.8 8M105.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1m-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7m32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1m-11.4-14.7c-1.6 1-1.6 3.6 0 5.9s4.3 3.3 5.6 2.3c1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2"/></svg>
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.instant", "navigation.tracking", "navigation.tabs", "navigation.top", "search.suggest", "search.highlight", "content.tabs.link", "content.code.copy"], "search": "../assets/javascripts/workers/search.2c215733.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.79ae519e.min.js"></script>
+      
+    
+  </body>
+</html>
