@@ -41,8 +41,15 @@ FitLabel = Literal["great", "tight", "stretch_risk"]
 MIN_REFERENCE_SPEECH_SEC = 1.5
 MIN_EXPLICIT_REFERENCE_SPEECH_SEC = 0.6
 MAX_REFERENCE_SPEECH_SEC = 10.0
+MAX_AUTO_REF_SEC = 8.0
+REF_SILENCE_TAIL_MS = 150
 REMOTE_REF_SAMPLE_RATE = 24_000
 MIN_FIT_RATIO = 0.40
+MAX_REPLACE_COMPRESS_RATIO = 1.40
+_DANGLING_TAIL_WORDS = frozenset({
+    "a", "an", "the", "my", "your", "his", "her", "our", "their", "this", "that",
+    "to", "of", "in", "on", "at", "for", "with", "and", "or", "but", "it's", "its",
+})
 _TOKEN_RE = re.compile(r"[A-Za-z']+")
 _VOWEL_GROUP_RE = re.compile(r"[aeiouy]+", re.IGNORECASE)
 _BAD_SUGGESTION_RE = re.compile(r'[\\/:*?"<>|\r\n\x00-\x1f\x7f]')
@@ -529,6 +536,7 @@ class SpanReplacementSpec:
     replacement_text: str
     ref_text: str = ""
     voice_ref_spans: tuple[tuple[int, int], ...] = ()
+    nearby_words: tuple[tuple[int, int, str], ...] = ()
 
 
 def _word_ms_bounds(word: dict) -> tuple[int, int, str]:
@@ -553,22 +561,31 @@ def build_span_replacement_specs(
         explicit_spans = tuple(
             (s.start_ms, s.end_ms) for s in getattr(edit, "voice_ref_spans", ())
         )
+        nearby = tuple(
+            sorted(
+                (
+                    (s_ms, e_ms, text)
+                    for s_ms, e_ms, text in word_rows
+                    if text
+                    and e_ms >= edit.start_ms - 35_000
+                    and s_ms <= edit.end_ms + 35_000
+                    and (e_ms <= edit.start_ms or s_ms >= edit.end_ms)
+                ),
+                key=lambda row: (row[0], row[1]),
+            )
+        )
         if explicit_spans:
             ref_parts = [
                 text
-                for s_ms, e_ms, text in word_rows
-                if text
-                and (e_ms <= edit.start_ms or s_ms >= edit.end_ms)
-                and any(e_ms > r_s and s_ms < r_e for r_s, r_e in explicit_spans)
+                for s_ms, e_ms, text in nearby
+                if any(e_ms > r_s and s_ms < r_e for r_s, r_e in explicit_spans)
             ]
         else:
             ref_parts = [
                 text
-                for s_ms, e_ms, text in word_rows
-                if text
-                and s_ms >= edit.start_ms - context_pad_ms
+                for s_ms, e_ms, text in nearby
+                if s_ms >= edit.start_ms - context_pad_ms
                 and e_ms <= edit.end_ms + context_pad_ms
-                and (e_ms <= edit.start_ms or s_ms >= edit.end_ms)
             ]
         specs.append(
             SpanReplacementSpec(
@@ -577,6 +594,7 @@ def build_span_replacement_specs(
                 replacement_text=edit.replacement_text,
                 ref_text=" ".join(ref_parts)[:240],
                 voice_ref_spans=explicit_spans,
+                nearby_words=nearby,
             )
         )
     return tuple(specs)
@@ -767,6 +785,249 @@ def _select_clean_reference(
     return None, f"need ≥{MIN_REFERENCE_SPEECH_SEC:.1f}s clean speech nearby"
 
 
+def _ensure_terminal_punctuation(text: str) -> str:
+    cleaned = " ".join(str(text).strip().split())
+    if not cleaned:
+        return ""
+    if cleaned[-1] in ".!?":
+        return cleaned
+    return f"{cleaned}."
+
+
+def _append_reference_silence_tail(
+    ref: np.ndarray, sample_rate: int, tail_ms: int = REF_SILENCE_TAIL_MS
+) -> np.ndarray:
+    arr = np.asarray(ref, dtype=np.float32).copy()
+    if arr.ndim == 1:
+        arr = arr[:, None]
+    if arr.shape[0] == 0 or tail_ms <= 0:
+        return arr
+    fade = min(max(1, round(0.025 * sample_rate)), arr.shape[0] // 4)
+    if fade > 0:
+        arr[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)[:, None]
+    tail = np.zeros((max(1, round(tail_ms * sample_rate / 1000)), arr.shape[1]), dtype=np.float32)
+    return np.concatenate([arr, tail], axis=0)
+
+
+def _synthesis_budget_ms(replacement_text: str, target_ms: int) -> int:
+    syl = max(1, estimate_syllables(replacement_text))
+    natural = min(1800, syl * 380 + 140)
+    return max(int(target_ms), natural)
+
+
+def _trim_synth_silence(audio: np.ndarray, sample_rate: int) -> np.ndarray:
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr[:, None]
+    n_samples = arr.shape[0]
+    if n_samples == 0 or sample_rate <= 0:
+        return arr
+    frame = max(1, round(0.01 * sample_rate))
+    rms_env = np.array(
+        [_rms(arr[off : off + frame]) for off in range(0, n_samples, frame)],
+        dtype=np.float64,
+    )
+    if rms_env.size == 0:
+        return arr
+    thresh = max(0.012, 0.14 * float(np.max(rms_env)))
+    idx = np.where(rms_env >= thresh)[0]
+    if idx.size == 0:
+        return arr
+    s = max(0, int(idx[0]) * frame - round(0.01 * sample_rate))
+    e = min(n_samples, (int(idx[-1]) + 1) * frame + round(0.02 * sample_rate))
+    if e - s < round(0.04 * sample_rate):
+        return arr
+    return arr[s:e, :]
+
+
+def _select_snapped_words(
+    in_bounds: list[tuple[int, int, str]], *, prefer_tail: bool
+) -> list[tuple[int, int, str]]:
+    max_ms = round(MAX_AUTO_REF_SEC * 1000)
+    if prefer_tail:
+        selected: list[tuple[int, int, str]] = []
+        end_anchor = in_bounds[-1][1]
+        for row in reversed(in_bounds):
+            if end_anchor - row[0] > max_ms and selected:
+                break
+            selected.append(row)
+        selected.reverse()
+        return selected
+    selected = []
+    start_anchor = in_bounds[0][0]
+    for row in in_bounds:
+        if row[1] - start_anchor > max_ms and selected:
+            break
+        selected.append(row)
+    return selected
+
+
+def _word_slice_bounds(
+    selected: Sequence[tuple[int, int, str]],
+    sample_rate: int,
+    window_start_sample: int,
+    mono_len: int,
+    *,
+    mute_start: int,
+    mute_end: int,
+    prefer_tail: bool,
+) -> tuple[int, int]:
+    pad_samples = round(0.04 * sample_rate)
+    s_idx = max(0, round(selected[0][0] * sample_rate / 1000) - window_start_sample - pad_samples)
+    e_idx = min(mono_len, round(selected[-1][1] * sample_rate / 1000) - window_start_sample + pad_samples)
+    if prefer_tail:
+        return s_idx, min(e_idx, mute_start)
+    return max(s_idx, mute_end), e_idx
+
+
+def _trim_dangling_tail_words(
+    selected: list[tuple[int, int, str]],
+    mono: np.ndarray,
+    sample_rate: int,
+    *,
+    window_start_sample: int,
+    mute_start: int,
+    mute_end: int,
+) -> list[tuple[int, int, str]]:
+    while len(selected) > 1:
+        tail_word = selected[-1][2].strip().rstrip(".,!?;:").lower()
+        if tail_word not in _DANGLING_TAIL_WORDS:
+            break
+        trimmed = selected[:-1]
+        s_idx, e_idx = _word_slice_bounds(
+            trimmed, sample_rate, window_start_sample, mono.shape[0],
+            mute_start=mute_start, mute_end=mute_end, prefer_tail=True,
+        )
+        if e_idx <= s_idx or _active_speech_seconds(mono[s_idx:e_idx], sample_rate) < MIN_REFERENCE_SPEECH_SEC:
+            break
+        selected = trimmed
+    return selected
+
+
+def _snap_auto_reference_to_words(
+    mono: np.ndarray,
+    start_sample: int,
+    end_sample: int,
+    sample_rate: int,
+    *,
+    window_start_sample: int,
+    nearby_words: Sequence[tuple[int, int, str]],
+    mute_start: int,
+    mute_end: int,
+    prefer_tail: bool,
+) -> tuple[np.ndarray, str] | None:
+    if not nearby_words or end_sample <= start_sample:
+        return None
+    start_ms = (window_start_sample + start_sample) * 1000 / sample_rate
+    end_ms = (window_start_sample + end_sample) * 1000 / sample_rate
+    in_bounds = [
+        row
+        for row in nearby_words
+        if row[2] and start_ms <= (row[0] + row[1]) * 0.5 <= end_ms
+    ]
+    if not in_bounds:
+        return None
+    selected = _select_snapped_words(in_bounds, prefer_tail=prefer_tail)
+    if prefer_tail:
+        selected = _trim_dangling_tail_words(
+            selected, mono, sample_rate,
+            window_start_sample=window_start_sample,
+            mute_start=mute_start, mute_end=mute_end,
+        )
+    s_idx, e_idx = _word_slice_bounds(
+        selected, sample_rate, window_start_sample, mono.shape[0],
+        mute_start=mute_start, mute_end=mute_end, prefer_tail=prefer_tail,
+    )
+    if e_idx <= s_idx:
+        return None
+    snapped = mono[s_idx:e_idx]
+    if _active_speech_seconds(snapped, sample_rate) < MIN_REFERENCE_SPEECH_SEC:
+        return None
+    matched_text = _ensure_terminal_punctuation(" ".join(row[2] for row in selected))
+    return snapped, matched_text
+
+
+def _finalize_reference_clip(
+    raw_ref: np.ndarray,
+    ref_text: str,
+    sample_rate: int,
+    *,
+    take_end: bool,
+) -> tuple[np.ndarray, float, str]:
+    pre_tail_cap = max(0.5, MAX_REFERENCE_SPEECH_SEC - REF_SILENCE_TAIL_MS / 1000.0)
+    capped = _cap_reference_duration(raw_ref, sample_rate, take_end=take_end, max_sec=pre_tail_cap)
+    ref_rms = _rms(capped)
+    tailed = _append_reference_silence_tail(capped, sample_rate, REF_SILENCE_TAIL_MS)
+    return tailed, ref_rms, _ensure_terminal_punctuation(ref_text)
+
+
+def _prepare_reference_and_text(
+    vocals: np.ndarray,
+    mute_start: int,
+    mute_end: int,
+    sample_rate: int,
+    *,
+    window_start_sample: int,
+    spec: SpanReplacementSpec,
+    explicit_ranges: Sequence[tuple[int, int]] | None = None,
+) -> tuple[np.ndarray | None, float, str, str | None]:
+    mono = _collapse_active_vocal_mono(vocals)
+    if explicit_ranges:
+        ref, err = _select_explicit_reference(mono, mute_start, mute_end, sample_rate, explicit_ranges)
+        if ref is None:
+            return None, 0.0, "", err
+        if spec.nearby_words and spec.voice_ref_spans:
+            parts = [
+                text
+                for s_ms, e_ms, text in spec.nearby_words
+                if any(e_ms > r_s and s_ms < r_e for r_s, r_e in spec.voice_ref_spans)
+            ]
+            matched = " ".join(parts) or spec.ref_text
+        else:
+            matched = spec.ref_text
+        tailed, ref_rms, final_text = _finalize_reference_clip(ref, matched, sample_rate, take_end=False)
+        return tailed, ref_rms, final_text, None
+
+    before_sec = _active_speech_seconds(mono[:mute_start], sample_rate)
+    after_sec = _active_speech_seconds(mono[mute_end:], sample_rate)
+    if before_sec >= MIN_REFERENCE_SPEECH_SEC or after_sec >= MIN_REFERENCE_SPEECH_SEC:
+        order = (True, False) if before_sec >= after_sec else (False, True)
+        for try_before in order:
+            side_sec = before_sec if try_before else after_sec
+            if side_sec < MIN_REFERENCE_SPEECH_SEC:
+                continue
+            snapped = _snap_auto_reference_to_words(
+                mono,
+                0 if try_before else mute_end,
+                mute_start if try_before else mono.shape[0],
+                sample_rate,
+                window_start_sample=window_start_sample,
+                nearby_words=spec.nearby_words,
+                mute_start=mute_start,
+                mute_end=mute_end,
+                prefer_tail=try_before,
+            )
+            if snapped is not None:
+                tailed, ref_rms, final_text = _finalize_reference_clip(
+                    snapped[0], snapped[1], sample_rate, take_end=try_before
+                )
+                return tailed, ref_rms, final_text, None
+        take_before = before_sec >= after_sec
+        raw = mono[:mute_start] if take_before else mono[mute_end:]
+        tailed, ref_rms, final_text = _finalize_reference_clip(
+            raw, spec.ref_text, sample_rate, take_end=take_before
+        )
+        return tailed, ref_rms, final_text, None
+
+    fallback, err = _select_clean_reference(vocals, mute_start, mute_end, sample_rate)
+    if fallback is None:
+        return None, 0.0, "", err
+    tailed, ref_rms, final_text = _finalize_reference_clip(
+        fallback, spec.ref_text, sample_rate, take_end=False
+    )
+    return tailed, ref_rms, final_text, None
+
+
 def _time_stretch_ffmpeg(
     ffmpeg: Path, audio: np.ndarray, sample_rate: int, ratio: float
 ) -> np.ndarray:
@@ -939,8 +1200,13 @@ class ConfiguredWordReplacer:
         sample_rate: int,
         spec: SpanReplacementSpec,
         target_ms: int,
+        *,
+        ref_text: str | None = None,
     ) -> tuple[np.ndarray, int] | None:
         self._last_synth_error = None
+        effective_ref_text = (spec.ref_text if ref_text is None else ref_text)[:240]
+        synth_text = _ensure_terminal_punctuation(spec.replacement_text)[:60]
+        budget_ms = _synthesis_budget_ms(spec.replacement_text, target_ms)
         if self.remote_url:
             try:
                 remote_len = max(
@@ -956,9 +1222,9 @@ class ConfiguredWordReplacer:
                 wav_bytes = self.remote_fn(
                     self.remote_url,
                     _encode_wav_f32_bytes(ref_24k, REMOTE_REF_SAMPLE_RATE),
-                    ref_text=spec.ref_text,
-                    replacement_text=spec.replacement_text,
-                    target_duration_ms=target_ms,
+                    ref_text=effective_ref_text,
+                    replacement_text=synth_text,
+                    target_duration_ms=budget_ms,
                     mode=self.mode,
                     model=self.model,
                 )
@@ -978,8 +1244,8 @@ class ConfiguredWordReplacer:
                     self.local_python,
                     ref,
                     sample_rate,
-                    ref_text=spec.ref_text,
-                    replacement_text=spec.replacement_text,
+                    ref_text=effective_ref_text,
+                    replacement_text=spec.replacement_text[:60],
                     mode=self.mode,
                 )
                 if synth.size > 0 and np.all(np.isfinite(synth)):
@@ -995,7 +1261,7 @@ class ConfiguredWordReplacer:
         self,
         synth: np.ndarray,
         synth_sr: int,
-        ref: np.ndarray,
+        ref_rms: float,
         target_len: int,
         sample_rate: int,
         *,
@@ -1008,26 +1274,35 @@ class ConfiguredWordReplacer:
             max(1, round(synth.shape[0] * sample_rate / max(1, synth_sr))),
             target_channels=1,
         )
-        ratio = synth_mono.shape[0] / max(1, target_len)
-        if not (MIN_FIT_RATIO <= ratio <= MAX_STRETCH_RATIO):
+        trimmed = _trim_synth_silence(synth_mono, sample_rate)
+        ratio = trimmed.shape[0] / max(1, target_len)
+        max_allowed = MAX_REPLACE_COMPRESS_RATIO if self.ffmpeg is not None else MAX_STRETCH_RATIO
+        if not (MIN_FIT_RATIO <= ratio <= max_allowed):
+            trimmed_ms = trimmed.shape[0] * 1000 / max(1, sample_rate)
+            target_ms = target_len * 1000 / max(1, sample_rate)
+            reason = (
+                f'"{label}" is {round(trimmed_ms)}ms vs {round(target_ms)}ms slot '
+                f"({ratio:.2f}× — try a shorter word or widen selection to the full phrase)"
+                if ratio > max_allowed
+                else f'"{label}" fell back to stem mute '
+                f"(timing {ratio:.2f}× outside {MIN_FIT_RATIO:.2f}–{max_allowed:.2f}×; try Nyra alignment)"
+            )
             self._record_outcome(
                 label=label,
                 used_replacement=False,
                 stretch_ratio=ratio,
-                reason=(
-                    f'"{label}" fell back to stem mute '
-                    f"(timing {ratio:.2f}× outside {MIN_FIT_RATIO:.2f}–{MAX_STRETCH_RATIO:.2f}×; try Nyra alignment)"
-                ),
+                reason=reason,
             )
             return None
         if ratio < MIN_STRETCH_RATIO:
-            fitted = _center_place_with_fade(synth_mono, target_len, sample_rate)
+            fitted = _center_place_with_fade(trimmed, target_len, sample_rate)
             effective_stretch = 1.0
         else:
+            stretched = trimmed
             if self.ffmpeg is not None and abs(ratio - 1.0) > 0.02:
                 try:
-                    synth_mono = _time_stretch_ffmpeg(
-                        self.ffmpeg, synth_mono, sample_rate, ratio
+                    stretched = _time_stretch_ffmpeg(
+                        self.ffmpeg, trimmed, sample_rate, ratio
                     )
                 except Exception:
                     self._record_outcome(
@@ -1038,15 +1313,14 @@ class ConfiguredWordReplacer:
                     )
                     return None
             fitted = resample_and_fit(
-                synth_mono,
+                stretched,
                 sample_rate,
                 sample_rate,
                 target_len,
                 target_channels=1,
             )
-            effective_stretch = ratio
-        ref_rms = _rms(ref)
-        gen_rms = _rms(fitted if ratio >= MIN_STRETCH_RATIO else synth_mono)
+            effective_stretch = min(ratio, MAX_STRETCH_RATIO)
+        gen_rms = _rms(fitted if ratio >= MIN_STRETCH_RATIO else trimmed)
         if ref_rms > 1e-4 and gen_rms > 1e-4:
             gain = min(3.0, max(0.3, ref_rms / gen_rms))
             fitted = np.clip(fitted * gain, -1.0, 1.0).astype(np.float32)
@@ -1079,11 +1353,13 @@ class ConfiguredWordReplacer:
             if spec.voice_ref_spans
             else None
         )
-        ref, ref_err = _select_clean_reference(
+        ref, ref_rms, ref_text, ref_err = _prepare_reference_and_text(
             ctx.vocals,
             ctx.mute_start,
             ctx.mute_end,
             ctx.sample_rate,
+            window_start_sample=ctx.window_start_sample,
+            spec=spec,
             explicit_ranges=explicit_ranges,
         )
         if ref is None:
@@ -1098,7 +1374,9 @@ class ConfiguredWordReplacer:
             return None
         target_len = ctx.mute_end - ctx.mute_start
         target_ms = max(1, round(target_len * 1000 / ctx.sample_rate))
-        synthesized = self._synthesize_candidate(ref, ctx.sample_rate, spec, target_ms)
+        synthesized = self._synthesize_candidate(
+            ref, ctx.sample_rate, spec, target_ms, ref_text=ref_text
+        )
         if synthesized is None:
             err_detail = self._last_synth_error or "F5-TTS synthesis unavailable"
             self._record_outcome(
@@ -1111,7 +1389,7 @@ class ConfiguredWordReplacer:
         prepared = self._fit_and_normalize_clip(
             synth,
             synth_sr,
-            ref,
+            ref_rms,
             target_len,
             ctx.sample_rate,
             label=spec.replacement_text,

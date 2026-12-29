@@ -3918,7 +3918,7 @@ function FamilyEditorView() {
                     maxLength={60}
                     value={replaceDraft}
                     onChange={(event) => setReplaceDraft(event.target.value)}
-                    placeholder="Custom clean replacement word…"
+                    placeholder='Custom word or short phrase (e.g. "butt", or select full phrase)…'
                     className="flex-1 min-w-[180px] rounded bg-[var(--bg-primary)] border border-[var(--border-color)] px-2 py-1 text-xs text-white"
                   />
                   <button

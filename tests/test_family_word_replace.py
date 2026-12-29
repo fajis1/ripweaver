@@ -1150,3 +1150,99 @@ def test_update_surround_mute_mode_route():
         )
     assert resp == {"surround_mute_mode": "front_lcr"}
     assert saved and saved[0].family_surround_mute_mode == "front_lcr"
+
+
+def test_prepare_reference_snaps_words_strips_dangling_and_adds_silence_tail():
+    from mkv_episode_matcher.media.family_word_replace import (
+        REF_SILENCE_TAIL_MS,
+        _prepare_reference_and_text,
+    )
+
+    sr = 16_000
+    n = sr * 10
+    t = np.arange(n, dtype=np.float32) / sr
+    voc = (0.25 * np.sin(2 * np.pi * 220 * t))[:, None]
+    words = [
+        {"text": "That", "start_ms": 1000, "end_ms": 1300},
+        {"text": "hurt", "start_ms": 1400, "end_ms": 1800},
+        {"text": "man", "start_ms": 1900, "end_ms": 2300},
+        {"text": "It's", "start_ms": 2600, "end_ms": 2850},
+        {"text": "supposed", "start_ms": 2900, "end_ms": 3400},
+        {"text": "to", "start_ms": 3450, "end_ms": 3600},
+        {"text": "hurt", "start_ms": 3650, "end_ms": 4000},
+        {"text": "It's", "start_ms": 4200, "end_ms": 4400},
+        {"text": "an", "start_ms": 4420, "end_ms": 4580},
+        {"text": "ass", "start_ms": 4600, "end_ms": 4860},
+        {"text": "kicking", "start_ms": 4900, "end_ms": 5300},
+    ]
+    edits = (Edit(start_ms=4600, end_ms=4860, action="mute", replacement_text="butt"),)
+    spec = build_span_replacement_specs(edits, words)[0]
+    ref, ref_rms, ref_text, err = _prepare_reference_and_text(
+        voc,
+        int(4.6 * sr),
+        int(4.86 * sr),
+        sr,
+        window_start_sample=0,
+        spec=spec,
+    )
+    assert err is None and ref is not None
+    assert ref_rms > 0.1
+    # Dangling "It's an" stripped, "kicking" after mute excluded, terminal period added.
+    assert ref_text == "That hurt man It's supposed to hurt."
+    # Silence tail appended cleanly (last 100ms is zero).
+    assert ref.shape[0] > round(REF_SILENCE_TAIL_MS * sr / 1000)
+    assert float(np.max(np.abs(ref[-round(0.10 * sr) :]))) == 0.0
+
+
+def test_synthesis_budget_and_silence_trim_and_atempo_cap(tmp_path: Path):
+    from mkv_episode_matcher.media.family_word_replace import (
+        _synthesis_budget_ms,
+        _trim_synth_silence,
+    )
+
+    assert _synthesis_budget_ms("butt", 200) >= 520
+    assert _synthesis_budget_ms("buttocks", 200) >= 900
+
+    # 600ms clip with 260ms spoken tone surrounded by silence -> trimmed to ~290ms (~1.1x)
+    sr = 16_000
+    padded = np.zeros((int(0.6 * sr), 1), dtype=np.float32)
+    t_tone = np.arange(int(0.26 * sr), dtype=np.float32) / sr
+    padded[int(0.15 * sr) : int(0.41 * sr), 0] = 0.25 * np.sin(2 * np.pi * 440 * t_tone)
+    trimmed = _trim_synth_silence(padded, sr)
+    assert 0.24 * sr <= trimmed.shape[0] <= 0.32 * sr
+
+    # With ffmpeg present, 1.30x ratio succeeds via pitch-preserving atempo; >1.40x gives helpful hint.
+    n = sr * 6
+    t = np.arange(n, dtype=np.float32) / sr
+    voc = (0.3 * np.sin(2 * np.pi * 220 * t))[:, None]
+    inst = np.zeros_like(voc)
+    spec = SpanReplacementSpec(
+        start_ms=2500, end_ms=2800, replacement_text="butt", ref_text="hello world"
+    )
+    mutes = [(int(2.5 * sr), int(2.8 * sr))]
+    clip_130 = (0.25 * np.sin(2 * np.pi * 440 * np.arange(int(0.39 * sr)) / sr))[:, None]
+
+    with patch(
+        "mkv_episode_matcher.media.family_word_replace._time_stretch_ffmpeg",
+        side_effect=lambda _ff, audio, _sr, _ratio: audio[: int(0.3 * sr)],
+    ):
+        rep_ok = ConfiguredWordReplacer(
+            [spec],
+            remote_url="http://127.0.0.1:11444",
+            ffmpeg=Path("ffmpeg"),
+            remote_fn=lambda *_a, **_kw: _wav_bytes(clip_130, sr),
+        )
+        apply_ramped_vocal_mute(voc, inst, voc.copy(), mutes, sr, word_replacer=rep_ok)
+    assert rep_ok.last_outcomes[0]["used_replacement"] is True
+
+    # >1.40x even with ffmpeg rejects with helpful phrase/shorter-word guidance.
+    clip_160 = (0.25 * np.sin(2 * np.pi * 440 * np.arange(int(0.48 * sr)) / sr))[:, None]
+    rep_too_long = ConfiguredWordReplacer(
+        [spec],
+        remote_url="http://127.0.0.1:11444",
+        ffmpeg=Path("ffmpeg"),
+        remote_fn=lambda *_a, **_kw: _wav_bytes(clip_160, sr),
+    )
+    apply_ramped_vocal_mute(voc, inst, voc.copy(), mutes, sr, word_replacer=rep_too_long)
+    assert rep_too_long.last_outcomes[0]["used_replacement"] is False
+    assert "try a shorter word or widen selection" in str(rep_too_long.last_outcomes[0]["reason"])
