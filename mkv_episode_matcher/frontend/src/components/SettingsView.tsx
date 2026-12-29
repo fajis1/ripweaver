@@ -131,7 +131,7 @@ interface CatalogueStatus {
     } | null;
 }
 
-type SettingsSectionId =
+export type SettingsSectionId =
     | 'core'
     | 'locations'
     | 'tools'
@@ -259,9 +259,15 @@ const GEMINI_MODEL_OPTIONS = [
 
 interface SettingsViewProps {
     onDirtyChange?: (dirty: boolean) => void;
+    initialSection?: SettingsSectionId | null;
+    onInitialSectionApplied?: () => void;
 }
 
-const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
+const SettingsView: React.FC<SettingsViewProps> = ({
+    onDirtyChange,
+    initialSection = null,
+    onInitialSectionApplied,
+}) => {
     const [config, setConfig] = useState<Config | null>(null);
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
@@ -523,6 +529,13 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
         setActiveSection(section);
         contentScrollRef.current?.scrollTo({ top: 0 });
     };
+
+    useEffect(() => {
+        if (!initialSection) return;
+        setActiveSection(initialSection);
+        contentScrollRef.current?.scrollTo({ top: 0 });
+        onInitialSectionApplied?.();
+    }, [initialSection, onInitialSectionApplied]);
 
     const openCredentialSetting = (name: string) => {
         if (!config || !CREDENTIAL_SETTING_TARGETS[name]) return;

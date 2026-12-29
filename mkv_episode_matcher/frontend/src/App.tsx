@@ -2,7 +2,9 @@ import { useState, useEffect } from 'react';
 import Layout from './components/Layout';
 import FileBrowser from './components/FileBrowser';
 import FileReviewGrid from './components/FileReviewGrid';
-import SettingsView from './components/SettingsView';
+import SettingsView, { type SettingsSectionId } from './components/SettingsView';
+import WhatsNewModal from './components/WhatsNewModal';
+import { shouldShowWhatsNew } from './utils/whatsNew';
 import OnboardingModal from './components/OnboardingModal';
 import RipPipelineView from './components/RipPipelineView';
 import FamilyEditorView from './components/FamilyEditorView';
@@ -62,8 +64,15 @@ function App() {
   const [systemStatus, setSystemStatus] = useState({ status: 'loading', model_loaded: false, version: '...' });
   const [activityLog, setActivityLog] = useState<{ time: string, message: string, type: 'info' | 'success' | 'warning' }[]>([]);
   const [showOnboarding, setShowOnboarding] = useState(false);
+  const [showWhatsNew, setShowWhatsNew] = useState(false);
+  const [settingsInitialSection, setSettingsInitialSection] = useState<SettingsSectionId | null>(null);
   const [libraryMode, setLibraryMode] = useState<'standard' | 'repair'>('standard');
   const [settingsDirty, setSettingsDirty] = useState(false);
+
+  const openSettingsAt = (section: SettingsSectionId) => {
+    setSettingsInitialSection(section);
+    navigate('settings');
+  };
 
   const navigate = (view: string) => {
     if (
@@ -84,6 +93,8 @@ function App() {
           const data = await res.json();
           if (data.needs_onboarding) {
             setShowOnboarding(true);
+          } else if (shouldShowWhatsNew()) {
+            setShowWhatsNew(true);
           }
         }
       } catch (err) {
@@ -367,7 +378,13 @@ function App() {
     }
 
     if (currentView === 'settings') {
-      return <SettingsView onDirtyChange={setSettingsDirty} />;
+      return (
+        <SettingsView
+          onDirtyChange={setSettingsDirty}
+          initialSection={settingsInitialSection}
+          onInitialSectionApplied={() => setSettingsInitialSection(null)}
+        />
+      );
     }
 
     if (currentView === 'setup-health') {
@@ -734,8 +751,21 @@ function App() {
           onSkip={() => setShowOnboarding(false)}
         />
       )}
-      {!showOnboarding && <ExpiredSourceCleanupModal />}
-      <Layout currentView={currentView} onNavigate={navigate} systemStatus={systemStatus}>
+      {!showOnboarding && showWhatsNew && (
+        <WhatsNewModal
+          version={systemStatus.version}
+          onClose={() => setShowWhatsNew(false)}
+          onOpenSettingsSection={openSettingsAt}
+          onNavigate={navigate}
+        />
+      )}
+      {!showOnboarding && !showWhatsNew && <ExpiredSourceCleanupModal />}
+      <Layout
+        currentView={currentView}
+        onNavigate={navigate}
+        onOpenWhatsNew={() => setShowWhatsNew(true)}
+        systemStatus={systemStatus}
+      >
         {renderContent()}
       </Layout>
     </>
