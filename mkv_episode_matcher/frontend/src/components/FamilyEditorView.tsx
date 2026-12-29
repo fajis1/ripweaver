@@ -333,6 +333,7 @@ function FamilyEditorView() {
   const [wordSearch, setWordSearch] = useState('');
   const [jumpInput, setJumpInput] = useState('');
   const [selAnchor, setSelAnchor] = useState<number | null>(null);
+  const [wordMenu, setWordMenu] = useState<{ word: TimelineWord; x: number; y: number } | null>(null);
 
   const videoRef = useRef<HTMLVideoElement>(null);
 
@@ -1486,17 +1487,36 @@ function FamilyEditorView() {
     }
   };
 
-  const handleSelectWord = (wordIndex: number, shiftKey: boolean) => {
+  const openWordMenu = useCallback((word: TimelineWord, clientX: number, clientY: number) => {
+    const x = Math.min(Math.max(8, clientX), Math.max(8, window.innerWidth - 250));
+    const y = Math.min(Math.max(8, clientY), Math.max(8, window.innerHeight - 210));
+    setWordMenu({ word, x, y });
+  }, []);
+
+  useEffect(() => {
+    if (!wordMenu) return;
+    const onClose = () => setWordMenu(null);
+    const onEsc = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setWordMenu(null);
+    };
+    window.addEventListener('click', onClose);
+    window.addEventListener('keydown', onEsc);
+    return () => {
+      window.removeEventListener('click', onClose);
+      window.removeEventListener('keydown', onEsc);
+    };
+  }, [wordMenu]);
+
+  const handleSelectWord = (word: TimelineWord, shiftKey: boolean) => {
     if (!detail) return;
-    const target = detail.words[wordIndex];
-    if (!target) return;
-    setActiveFindingId(null);
     if (shiftKey && selAnchor !== null && detail.words[selAnchor]) {
-      const lo = Math.min(selAnchor, wordIndex);
-      const hi = Math.max(selAnchor, wordIndex);
+      const lo = Math.min(selAnchor, word.index);
+      const hi = Math.max(selAnchor, word.index);
       const first = detail.words[lo];
       const last = detail.words[hi];
       const next = { start_ms: first.start_ms, end_ms: Math.max(first.start_ms + 20, last.end_ms) };
+      setActiveFindingId(null);
+      spacePlayModeRef.current = 'selection';
       setDraftRange(next);
       setPlayheadMs(next.start_ms);
       if (!viewWindow || next.start_ms < viewWindow.start_ms || next.end_ms > viewWindow.end_ms) {
@@ -1504,13 +1524,11 @@ function FamilyEditorView() {
       }
       return;
     }
-    setSelAnchor(wordIndex);
-    const next = { start_ms: target.start_ms, end_ms: Math.max(target.start_ms + 20, target.end_ms) };
-    setDraftRange(next);
-    setPlayheadMs(next.start_ms);
-    if (!viewWindow || target.start_ms < viewWindow.start_ms || target.end_ms > viewWindow.end_ms) {
-      setViewWindow(windowAround(next.start_ms, next.end_ms, detail.session.duration_ms));
+    setSelAnchor(word.index);
+    if (!viewWindow || word.start_ms < viewWindow.start_ms || word.start_ms > viewWindow.end_ms) {
+      setViewWindow(windowAround(word.start_ms, Math.max(word.start_ms + 20, word.end_ms), detail.session.duration_ms));
     }
+    handleSeek(word.start_ms);
   };
 
   const commitDraftAction = (action: 'mute' | 'skip' | 'restore', replacementText?: string | null) => {
@@ -1900,15 +1918,23 @@ function FamilyEditorView() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeFindingId, applyRevision, autoCommitActiveRange, busy, detail?.findings, detail?.session.can_undo, draftRange, playFromPlayhead, playSelectionRange, playheadMs]);
 
-  const { videoCount, audioCount } = useMemo(() => {
-    if (!detail) return { videoCount: 0, audioCount: 0 };
+  const { videoCount, audioCount, ignoredCount, activeUncertainCount } = useMemo(() => {
+    if (!detail) return { videoCount: 0, audioCount: 0, ignoredCount: 0, activeUncertainCount: 0 };
     let video = 0;
     let audio = 0;
+    let ignored = 0;
+    let uncertain = 0;
     for (const row of detail.findings) {
+      if (row.decision === 'disabled') continue;
+      if (row.decision === 'restore') {
+        ignored += 1;
+        continue;
+      }
       if (getModality(row) === 'video') video += 1;
       else audio += 1;
+      if (row.uncertain) uncertain += 1;
     }
-    return { videoCount: video, audioCount: audio };
+    return { videoCount: video, audioCount: audio, ignoredCount: ignored, activeUncertainCount: uncertain };
   }, [detail]);
 
   const swallowPreview = useMemo(() => {
@@ -1916,7 +1942,7 @@ function FamilyEditorView() {
     let forSkip = 0;
     let forMute = 0;
     for (const row of detail.findings) {
-      if (row.finding_id === activeFindingId || row.decision === 'disabled') continue;
+      if (row.finding_id === activeFindingId || row.decision === 'disabled' || row.decision === 'restore') continue;
       if (row.effective_start_ms >= draftRange.start_ms && row.effective_end_ms <= draftRange.end_ms) {
         forSkip += 1;
         if (row.decision !== 'skip') forMute += 1;
@@ -1941,11 +1967,12 @@ function FamilyEditorView() {
   const filteredFindings = useMemo(() => {
     if (!detail) return [];
     const rows = detail.findings.filter((row) => {
+      if (filterMode === 'restored') return row.decision === 'restore';
+      if (row.decision === 'restore' || row.decision === 'disabled') return false;
       if (filterMode === 'video') return getModality(row) === 'video';
       if (filterMode === 'audio') return getModality(row) === 'audio';
       if (filterMode === 'uncertain') return row.uncertain;
       if (filterMode === 'profanity') return row.category === 'profanity';
-      if (filterMode === 'restored') return row.decision === 'restore';
       return true;
     });
     return [...rows].sort((a, b) => {
@@ -2822,7 +2849,7 @@ function FamilyEditorView() {
             <span className="font-semibold text-white">v{detail.session.revision_version}</span>
             <span className="text-amber-300">{detail.session.mute_count} mutes ({(detail.session.total_muted_ms / 1000).toFixed(1)}s)</span>
             <span className="text-rose-300">{detail.session.skip_count} skips ({(detail.session.total_removed_ms / 1000).toFixed(1)}s)</span>
-            <span className="text-sky-300">{detail.session.uncertain_count} uncertain</span>
+            <span className="text-sky-300">{activeUncertainCount} uncertain</span>
             <label className="flex items-center gap-1.5 cursor-pointer">
               <input
                 type="checkbox"
@@ -2933,7 +2960,7 @@ function FamilyEditorView() {
               onZoom={handleZoom}
               onPan={handlePan}
               onFitSelection={() => setViewWindow(windowAround(draftRange.start_ms, draftRange.end_ms, detail.session.duration_ms))}
-              onSelectWord={handleSelectWord}
+              onWordActionMenu={openWordMenu}
               onSelectFinding={(fid) => {
                 const found = detail.findings.find((f) => f.finding_id === fid);
                 if (found) {
@@ -2998,10 +3025,10 @@ function FamilyEditorView() {
               <button
                 className="px-3 py-1 rounded bg-emerald-600/90 hover:bg-emerald-500 text-white font-semibold"
                 disabled={busy}
-                title="Remove from timeline / Keep original (Delete key)"
+                title="Ignore this suggestion and remove it from timeline (Delete key)"
                 onClick={() => commitDraftAction('restore')}
               >
-                Delete / Keep
+                Ignore (Del)
               </button>
               <button
                 className="px-2.5 py-1 rounded bg-sky-600/80 hover:bg-sky-500 text-white font-medium disabled:opacity-40"
@@ -3153,7 +3180,7 @@ function FamilyEditorView() {
                       className={`px-2 py-0.5 rounded capitalize ${filterMode === mode ? 'bg-indigo-500/40 text-white' : 'bg-[var(--bg-tertiary)] text-[var(--text-muted)]'}`}
                     >
                       {mode === 'restored'
-                        ? 'Kept'
+                        ? `Ignored (${ignoredCount})`
                         : mode === 'video'
                           ? `Video (${videoCount})`
                           : mode === 'audio'
@@ -3217,14 +3244,17 @@ function FamilyEditorView() {
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => void applyRevision({ op: 'override', finding_id: row.finding_id, decision: 'restore' }, 'Kept finding.')}
+                          onClick={() => {
+                            if (activeFindingId === row.finding_id) setActiveFindingId(null);
+                            void applyRevision({ op: 'override', finding_id: row.finding_id, decision: 'restore' }, 'Moved to Ignored (Ctrl+Z to undo).');
+                          }}
                           className={`px-2.5 py-0.5 rounded transition ${
                             row.decision === 'restore'
                               ? 'bg-emerald-500/90 text-slate-950 font-semibold'
                               : 'bg-zinc-700/80 text-zinc-200 hover:bg-emerald-600/70 hover:text-white'
                           }`}
                         >
-                          Keep
+                          {row.decision === 'restore' ? 'Ignored' : 'Ignore'}
                         </button>
                         <button
                           type="button"
@@ -3273,8 +3303,19 @@ function FamilyEditorView() {
                     <button
                       key={word.index}
                       type="button"
-                      title={`${formatMs(word.start_ms)}–${formatMs(word.end_ms)}${word.aligned ? ' (Nyra)' : ' (approx)'}`}
-                      onClick={(e) => handleSelectWord(word.index, e.shiftKey)}
+                      title={`${formatMs(word.start_ms)}–${formatMs(word.end_ms)}${word.aligned ? ' (Nyra)' : ' (approx)'} · Click to seek · Ctrl+Click for options`}
+                      onClick={(e) => {
+                        if (e.ctrlKey || e.metaKey) {
+                          e.preventDefault();
+                          openWordMenu(word, e.clientX, e.clientY);
+                        } else {
+                          handleSelectWord(word, e.shiftKey);
+                        }
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        openWordMenu(word, e.clientX, e.clientY);
+                      }}
                       className={`px-1 rounded transition ${
                         inDraft
                           ? 'ring-1 ring-cyan-300 bg-cyan-500/30 text-white'
@@ -3293,6 +3334,83 @@ function FamilyEditorView() {
             </div>
           </div>
         </>
+      )}
+
+      {wordMenu && draftRange && (
+        <div
+          style={{ left: `${wordMenu.x}px`, top: `${wordMenu.y}px` }}
+          onClick={(e) => e.stopPropagation()}
+          className="fixed z-50 w-60 rounded-lg border border-cyan-400/50 bg-slate-900/95 shadow-2xl p-1.5 text-xs flex flex-col gap-0.5"
+        >
+          <div className="px-2 py-1 border-b border-slate-700/80 text-slate-300 truncate">
+            <span className="font-semibold text-white">&ldquo;{wordMenu.word.text}&rdquo;</span>{' '}
+            <span className="font-mono text-[10px] text-slate-400">
+              {formatMs(wordMenu.word.start_ms)}–{formatMs(wordMenu.word.end_ms)}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="text-left px-2 py-1.5 rounded hover:bg-cyan-500/20 text-white"
+            onClick={() => {
+              const w = wordMenu.word;
+              const next = { start_ms: w.start_ms, end_ms: Math.max(w.start_ms + 20, w.end_ms) };
+              setActiveFindingId(null);
+              spacePlayModeRef.current = 'selection';
+              setSelAnchor(w.index);
+              setDraftRange(next);
+              setPlayheadMs(next.start_ms);
+              setWordMenu(null);
+            }}
+          >
+            Select just this word
+          </button>
+          <button
+            type="button"
+            className="text-left px-2 py-1.5 rounded hover:bg-cyan-500/20 text-white"
+            onClick={() => {
+              const nextStart = Math.min(draftRange.end_ms - 20, wordMenu.word.start_ms);
+              setDraftRange({ start_ms: nextStart, end_ms: draftRange.end_ms });
+              autoCommitActiveRange(nextStart, draftRange.end_ms);
+              setWordMenu(null);
+            }}
+          >
+            Set selection Start here [
+          </button>
+          <button
+            type="button"
+            className="text-left px-2 py-1.5 rounded hover:bg-cyan-500/20 text-white"
+            onClick={() => {
+              const nextEnd = Math.max(draftRange.start_ms + 20, wordMenu.word.end_ms);
+              setDraftRange({ start_ms: draftRange.start_ms, end_ms: nextEnd });
+              autoCommitActiveRange(draftRange.start_ms, nextEnd);
+              setWordMenu(null);
+            }}
+          >
+            Set selection End here ]
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            className="text-left px-2 py-1.5 rounded hover:bg-amber-500/25 text-amber-200 disabled:opacity-40"
+            onClick={() => {
+              const w = wordMenu.word;
+              setWordMenu(null);
+              void applyRevision(
+                {
+                  op: 'add_manual',
+                  category: 'profanity',
+                  action: 'mute',
+                  start_ms: w.start_ms,
+                  end_ms: Math.max(w.start_ms + 20, w.end_ms),
+                  uncertain: false,
+                },
+                `Added MUTE for "${w.text}".`,
+              );
+            }}
+          >
+            Mute just this word
+          </button>
+        </div>
       )}
     </div>
   );

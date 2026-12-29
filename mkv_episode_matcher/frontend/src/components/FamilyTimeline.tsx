@@ -42,7 +42,7 @@ interface FamilyTimelineProps {
   onZoom: (factor: number) => void;
   onPan: (deltaMs: number) => void;
   onFitSelection: () => void;
-  onSelectWord: (wordIndex: number, shiftKey: boolean) => void;
+  onWordActionMenu: (word: TimelineWord, clientX: number, clientY: number) => void;
   onSelectFinding?: (findingId: string) => void;
 }
 
@@ -107,7 +107,7 @@ function FamilyTimeline({
   onZoom,
   onPan,
   onFitSelection,
-  onSelectWord,
+  onWordActionMenu,
   onSelectFinding,
 }: FamilyTimelineProps) {
   const trackRef = useRef<HTMLDivElement>(null);
@@ -418,11 +418,21 @@ function FamilyTimeline({
               <button
                 key={word.index}
                 type="button"
-                title={`${word.text} (${formatTick(word.start_ms)}–${formatTick(word.end_ms)})`}
+                title={`${word.text} (${formatTick(word.start_ms)}–${formatTick(word.end_ms)}) · Click to seek · Ctrl+Click for options`}
                 onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onSelectWord(word.index, e.shiftKey);
+                  e.currentTarget.blur();
+                  if (e.ctrlKey || e.metaKey) {
+                    onWordActionMenu(word, e.clientX, e.clientY);
+                  } else {
+                    onSeek(word.start_ms);
+                  }
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onWordActionMenu(word, e.clientX, e.clientY);
                 }}
                 style={{ left: `${x0}px`, width: `${w}px` }}
                 className={`absolute top-1 bottom-1 px-1 rounded text-[10px] leading-none truncate text-left border transition ${
