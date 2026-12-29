@@ -37,6 +37,7 @@ interface FamilyTimelineProps {
   playheadMs: number | null;
   peaks: number[];
   onChangeDraft: (startMs: number, endMs: number) => void;
+  onCommitDraft?: (startMs: number, endMs: number) => void;
   onSeek: (movieMs: number) => void;
   onZoom: (factor: number) => void;
   onPan: (deltaMs: number) => void;
@@ -46,9 +47,9 @@ interface FamilyTimelineProps {
 }
 
 type DragState =
-  | { type: 'start'; originX: number; initStart: number; initEnd: number }
-  | { type: 'end'; originX: number; initStart: number; initEnd: number }
-  | { type: 'move'; originX: number; initStart: number; initEnd: number }
+  | { type: 'start'; originX: number; initStart: number; initEnd: number; lastStart: number; lastEnd: number }
+  | { type: 'end'; originX: number; initStart: number; initEnd: number; lastStart: number; lastEnd: number }
+  | { type: 'move'; originX: number; initStart: number; initEnd: number; lastStart: number; lastEnd: number }
   | { type: 'seek' };
 
 const RULER_H = 20;
@@ -84,6 +85,7 @@ function FamilyTimeline({
   playheadMs,
   peaks,
   onChangeDraft,
+  onCommitDraft,
   onSeek,
   onZoom,
   onPan,
@@ -194,6 +196,8 @@ function FamilyTimeline({
       originX: event.clientX,
       initStart: draftStartMs,
       initEnd: draftEndMs,
+      lastStart: draftStartMs,
+      lastEnd: draftEndMs,
     };
     setDragMode(type);
     trackRef.current.setPointerCapture(event.pointerId);
@@ -210,23 +214,33 @@ function FamilyTimeline({
     const deltaMs = Math.round(((event.clientX - drag.originX) / width) * spanMs);
     if (drag.type === 'start') {
       const next = Math.max(0, Math.min(drag.initEnd - MIN_DRAFT_MS, drag.initStart + deltaMs));
+      drag.lastStart = next;
+      drag.lastEnd = drag.initEnd;
       onChangeDraft(next, drag.initEnd);
     } else if (drag.type === 'end') {
       const next = Math.min(durationMs, Math.max(drag.initStart + MIN_DRAFT_MS, drag.initEnd + deltaMs));
+      drag.lastStart = drag.initStart;
+      drag.lastEnd = next;
       onChangeDraft(drag.initStart, next);
     } else {
       const length = drag.initEnd - drag.initStart;
       const nextStart = Math.max(0, Math.min(durationMs - length, drag.initStart + deltaMs));
+      drag.lastStart = nextStart;
+      drag.lastEnd = nextStart + length;
       onChangeDraft(nextStart, nextStart + length);
     }
   };
 
   const endDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (!dragRef.current) return;
+    const drag = dragRef.current;
+    if (!drag) return;
     dragRef.current = null;
     setDragMode(null);
     if (trackRef.current?.hasPointerCapture(event.pointerId)) {
       trackRef.current.releasePointerCapture(event.pointerId);
+    }
+    if (drag.type !== 'seek' && (drag.lastStart !== drag.initStart || drag.lastEnd !== drag.initEnd)) {
+      onCommitDraft?.(drag.lastStart, drag.lastEnd);
     }
   };
 
@@ -241,7 +255,7 @@ function FamilyTimeline({
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
         <div className="flex items-center gap-2">
           <span className="font-medium text-cyan-200">{draftLabel}</span>
-          <span>Click any A/V bar to select it, drag cyan edges to trim, click waveform to seek</span>
+          <span>Click any A/V bar to select · Drag cyan edges (auto-saves) · Space plays selection</span>
         </div>
         <div className="flex items-center gap-1">
           <button type="button" className="px-2 py-0.5 rounded bg-[var(--bg-tertiary)] hover:bg-slate-600 text-white" onClick={() => onPan(-Math.round(spanMs * 0.4))}>← Pan</button>
@@ -346,6 +360,7 @@ function FamilyTimeline({
                   onPointerDown={(e) => e.stopPropagation()}
                   onClick={(e) => {
                     e.stopPropagation();
+                    e.currentTarget.blur();
                     onSelectFinding?.(item.finding_id);
                   }}
                   style={{ left: `${x0}px`, width: `${w}px` }}

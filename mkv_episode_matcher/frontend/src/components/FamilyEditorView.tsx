@@ -281,6 +281,8 @@ function FamilyEditorView() {
   const [replaceDraft, setReplaceDraft] = useState('');
   const [replaceCache, setReplaceCache] = useState<Record<string, ReplacementSuggestionPayload>>({});
   const [replaceBusy, setReplaceBusy] = useState(false);
+  const selectionPlayEndRef = useRef<number | null>(null);
+  const pendingSelectionPlayRef = useRef<{ startMs: number; endMs: number } | null>(null);
   const [showMerge, setShowMerge] = useState(false);
   const [mergePath, setMergePath] = useState('');
   const [showRender, setShowRender] = useState(false);
@@ -1626,51 +1628,164 @@ function FamilyEditorView() {
     }
   };
 
-  const handleSeek = (movieMs: number) => {
-    setPlayheadMs(movieMs);
-    const video = videoRef.current;
-    if (!video || !previewWindow || !detail) return;
-    if (movieMs < previewWindow.start_ms || movieMs > previewWindow.end_ms) return;
-    if (previewMode === 'original') {
-      video.currentTime = (movieMs - previewWindow.start_ms) / 1000;
-      return;
-    }
-    const segs = keptSegments(previewWindow.start_ms, previewWindow.end_ms, detail.effective_edits);
-    let elapsed = 0;
-    for (const [s, e] of segs) {
-      if (movieMs <= s) {
-        video.currentTime = elapsed / 1000;
+  const autoCommitActiveRange = useCallback(
+    (startMs: number, endMs: number) => {
+      if (!detail || !activeFindingId || busy) return;
+      const found = detail.findings.find((f) => f.finding_id === activeFindingId);
+      if (!found || (found.decision !== 'mute' && found.decision !== 'skip')) return;
+      if (startMs === found.effective_start_ms && endMs === found.effective_end_ms) return;
+      const payload: Record<string, unknown> = {
+        op: 'override',
+        finding_id: found.finding_id,
+        decision: found.decision,
+        start_ms: startMs,
+        end_ms: endMs,
+      };
+      if (found.decision === 'mute' && found.replacement_text) {
+        payload.replacement_text = found.replacement_text;
+      }
+      void applyRevision(
+        payload,
+        `Trimmed ${found.decision.toUpperCase()} (${formatMs(startMs)}–${formatMs(endMs)}).`,
+      );
+    },
+    [activeFindingId, applyRevision, busy, detail],
+  );
+
+  const seekVideoToMovieMs = useCallback(
+    (movieMs: number, targetMode: 'original' | 'edited' = previewMode) => {
+      setPlayheadMs(movieMs);
+      const video = videoRef.current;
+      if (!video || !previewWindow || !detail) return;
+      if (movieMs < previewWindow.start_ms || movieMs > previewWindow.end_ms) return;
+      if (targetMode === 'original') {
+        video.currentTime = (movieMs - previewWindow.start_ms) / 1000;
         return;
       }
-      if (movieMs <= e) {
-        video.currentTime = (elapsed + (movieMs - s)) / 1000;
-        return;
+      const segs = keptSegments(previewWindow.start_ms, previewWindow.end_ms, detail.effective_edits);
+      let elapsed = 0;
+      for (const [s, e] of segs) {
+        if (movieMs <= s) {
+          video.currentTime = elapsed / 1000;
+          return;
+        }
+        if (movieMs <= e) {
+          video.currentTime = (elapsed + (movieMs - s)) / 1000;
+          return;
+        }
+        elapsed += e - s;
       }
-      elapsed += e - s;
-    }
-    video.currentTime = elapsed / 1000;
-  };
+      video.currentTime = elapsed / 1000;
+    },
+    [detail, previewMode, previewWindow],
+  );
+
+  const handleSeek = useCallback(
+    (movieMs: number) => {
+      selectionPlayEndRef.current = null;
+      seekVideoToMovieMs(movieMs);
+    },
+    [seekVideoToMovieMs],
+  );
+
+  const videoTimeToMovieMs = useCallback(
+    (clipMs: number): number | null => {
+      if (!previewWindow || !detail) return null;
+      if (previewMode === 'original') {
+        return Math.round(previewWindow.start_ms + clipMs);
+      }
+      const segs = keptSegments(previewWindow.start_ms, previewWindow.end_ms, detail.effective_edits);
+      let remaining = clipMs;
+      for (const [s, e] of segs) {
+        const len = e - s;
+        if (remaining <= len) {
+          return Math.round(s + remaining);
+        }
+        remaining -= len;
+      }
+      return previewWindow.end_ms;
+    },
+    [detail, previewMode, previewWindow],
+  );
 
   const handleVideoTimeUpdate = () => {
     const video = videoRef.current;
-    if (!video || !previewWindow || !detail) return;
-    const clipMs = video.currentTime * 1000;
-    if (previewMode === 'original') {
-      setPlayheadMs(Math.round(previewWindow.start_ms + clipMs));
-      return;
+    if (!video) return;
+    const movieMs = videoTimeToMovieMs(video.currentTime * 1000);
+    if (movieMs === null) return;
+    setPlayheadMs(movieMs);
+    if (selectionPlayEndRef.current !== null && movieMs >= selectionPlayEndRef.current) {
+      selectionPlayEndRef.current = null;
+      video.pause();
     }
-    const segs = keptSegments(previewWindow.start_ms, previewWindow.end_ms, detail.effective_edits);
-    let remaining = clipMs;
-    for (const [s, e] of segs) {
-      const len = e - s;
-      if (remaining <= len) {
-        setPlayheadMs(Math.round(s + remaining));
+  };
+
+  const playSelectionRange = useCallback(
+    (startMs: number, endMs: number) => {
+      if (!detail) return;
+      const found = activeFindingId
+        ? detail.findings.find((f) => f.finding_id === activeFindingId) ?? null
+        : null;
+      const overlapsSkip =
+        found?.decision === 'skip' ||
+        detail.effective_edits.some(
+          (edit) => edit.action === 'skip' && edit.end_ms > startMs && edit.start_ms < endMs,
+        );
+      const needsOriginal = previewMode === 'edited' && overlapsSkip;
+      const needsNewWindow =
+        !previewWindow || startMs < previewWindow.start_ms || endMs > previewWindow.end_ms;
+      if (needsOriginal || needsNewWindow) {
+        pendingSelectionPlayRef.current = { startMs, endMs };
+        if (needsOriginal) setPreviewMode('original');
+        if (needsNewWindow) {
+          setPreviewWindow(windowAround(startMs, endMs, detail.session.duration_ms));
+        }
         return;
       }
-      remaining -= len;
-    }
-    setPlayheadMs(previewWindow.end_ms);
-  };
+      const video = videoRef.current;
+      if (!video) return;
+      seekVideoToMovieMs(startMs);
+      selectionPlayEndRef.current = endMs;
+      void video.play().catch(() => {
+        selectionPlayEndRef.current = null;
+      });
+    },
+    [activeFindingId, detail, previewMode, previewWindow, seekVideoToMovieMs],
+  );
+
+  const consumePendingSelectionPlay = useCallback(() => {
+    const pending = pendingSelectionPlayRef.current;
+    const video = videoRef.current;
+    if (!pending || !video || !previewWindow || !detail) return;
+    if (pending.startMs < previewWindow.start_ms || pending.endMs > previewWindow.end_ms) return;
+    pendingSelectionPlayRef.current = null;
+    seekVideoToMovieMs(pending.startMs);
+    selectionPlayEndRef.current = pending.endMs;
+    void video.play().catch(() => {
+      selectionPlayEndRef.current = null;
+    });
+  }, [detail, previewWindow, seekVideoToMovieMs]);
+
+  useEffect(() => {
+    let rafId = 0;
+    const tick = () => {
+      const endMs = selectionPlayEndRef.current;
+      const video = videoRef.current;
+      if (endMs !== null && video && !video.paused) {
+        const movieMs = videoTimeToMovieMs(video.currentTime * 1000);
+        if (movieMs !== null) {
+          setPlayheadMs(movieMs);
+          if (movieMs >= endMs) {
+            selectionPlayEndRef.current = null;
+            video.pause();
+          }
+        }
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [videoTimeToMovieMs]);
 
   const handleZoom = (factor: number) => {
     if (!detail || !viewWindow) return;
@@ -1696,24 +1811,41 @@ function FamilyEditorView() {
         if (detail?.session.can_undo && !busy) void applyRevision({ op: 'undo' }, 'Undid last edit.');
         return;
       }
-      if (event.key === ' ' && videoRef.current) {
+      if (event.key === ' ') {
+        const video = videoRef.current;
+        if (!video && !draftRange) return;
         event.preventDefault();
-        if (videoRef.current.paused) void videoRef.current.play();
-        else videoRef.current.pause();
+        if (video && !video.paused) {
+          selectionPlayEndRef.current = null;
+          video.pause();
+          return;
+        }
+        if (event.shiftKey && video) {
+          selectionPlayEndRef.current = null;
+          void video.play();
+          return;
+        }
+        if (draftRange) {
+          playSelectionRange(draftRange.start_ms, draftRange.end_ms);
+        }
         return;
       }
       if (event.key === '[' && playheadMs !== null && draftRange) {
         event.preventDefault();
-        setDraftRange({ start_ms: Math.min(draftRange.end_ms - 20, playheadMs), end_ms: draftRange.end_ms });
+        const nextStart = Math.min(draftRange.end_ms - 20, playheadMs);
+        setDraftRange({ start_ms: nextStart, end_ms: draftRange.end_ms });
+        autoCommitActiveRange(nextStart, draftRange.end_ms);
       }
       if (event.key === ']' && playheadMs !== null && draftRange) {
         event.preventDefault();
-        setDraftRange({ start_ms: draftRange.start_ms, end_ms: Math.max(draftRange.start_ms + 20, playheadMs) });
+        const nextEnd = Math.max(draftRange.start_ms + 20, playheadMs);
+        setDraftRange({ start_ms: draftRange.start_ms, end_ms: nextEnd });
+        autoCommitActiveRange(draftRange.start_ms, nextEnd);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [applyRevision, busy, detail?.session.can_undo, draftRange, playheadMs]);
+  }, [applyRevision, autoCommitActiveRange, busy, detail?.session.can_undo, draftRange, playSelectionRange, playheadMs]);
 
   const { videoCount, audioCount } = useMemo(() => {
     if (!detail) return { videoCount: 0, audioCount: 0 };
@@ -1808,7 +1940,7 @@ function FamilyEditorView() {
 
   const previewUrl =
     detail && detail.session.has_source_preview && previewWindow
-      ? `/family/sessions/${encodeURIComponent(detail.session.session_id)}/preview?start_ms=${previewWindow.start_ms}&end_ms=${previewWindow.end_ms}&mode=${previewMode}&rev=${detail.session.revision_sha256.slice(0, 8)}`
+      ? `/family/sessions/${encodeURIComponent(detail.session.session_id)}/preview?start_ms=${previewWindow.start_ms}&end_ms=${previewWindow.end_ms}&mode=${previewMode}&rev=${previewMode === 'edited' ? detail.session.revision_sha256.slice(0, 8) : 'orig'}`
       : null;
 
   const handleJump = () => {
@@ -2669,6 +2801,18 @@ function FamilyEditorView() {
               </div>
               <div className="flex items-center gap-1.5">
                 <button
+                  type="button"
+                  disabled={!detail.session.has_source_preview}
+                  title="Play only the span between the cyan bars (Spacebar; Shift+Space plays full window)"
+                  className="px-2.5 py-1 rounded text-xs font-medium bg-cyan-500/20 text-cyan-100 border border-cyan-400/40 hover:bg-cyan-500/30 disabled:opacity-40"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    playSelectionRange(draftRange.start_ms, draftRange.end_ms);
+                  }}
+                >
+                  ▶ Play Selection (Space)
+                </button>
+                <button
                   className={`px-2.5 py-1 rounded text-xs font-medium ${previewMode === 'original' ? 'bg-blue-500/30 text-blue-200 border border-blue-400/50' : 'bg-[var(--bg-tertiary)] text-[var(--text-muted)]'}`}
                   onClick={() => setPreviewMode('original')}
                 >
@@ -2690,6 +2834,14 @@ function FamilyEditorView() {
                 controls
                 src={previewUrl}
                 onTimeUpdate={handleVideoTimeUpdate}
+                onLoadedMetadata={consumePendingSelectionPlay}
+                onCanPlay={consumePendingSelectionPlay}
+                onPause={() => {
+                  selectionPlayEndRef.current = null;
+                }}
+                onEnded={() => {
+                  selectionPlayEndRef.current = null;
+                }}
                 className="w-full max-h-48 rounded-lg bg-black"
               />
             ) : (
@@ -2716,6 +2868,7 @@ function FamilyEditorView() {
               playheadMs={playheadMs}
               peaks={peaks}
               onChangeDraft={(s, e) => setDraftRange({ start_ms: s, end_ms: e })}
+              onCommitDraft={(s, e) => autoCommitActiveRange(s, e)}
               onSeek={handleSeek}
               onZoom={handleZoom}
               onPan={handlePan}
@@ -2737,14 +2890,24 @@ function FamilyEditorView() {
               <button
                 className="px-2 py-1 rounded bg-[var(--bg-tertiary)] hover:bg-slate-600 text-white"
                 disabled={playheadMs === null}
-                onClick={() => playheadMs !== null && setDraftRange({ start_ms: Math.min(draftRange.end_ms - 20, playheadMs), end_ms: draftRange.end_ms })}
+                onClick={() => {
+                  if (playheadMs === null) return;
+                  const nextStart = Math.min(draftRange.end_ms - 20, playheadMs);
+                  setDraftRange({ start_ms: nextStart, end_ms: draftRange.end_ms });
+                  autoCommitActiveRange(nextStart, draftRange.end_ms);
+                }}
               >
                 Start @ Playhead [
               </button>
               <button
                 className="px-2 py-1 rounded bg-[var(--bg-tertiary)] hover:bg-slate-600 text-white"
                 disabled={playheadMs === null}
-                onClick={() => playheadMs !== null && setDraftRange({ start_ms: draftRange.start_ms, end_ms: Math.max(draftRange.start_ms + 20, playheadMs) })}
+                onClick={() => {
+                  if (playheadMs === null) return;
+                  const nextEnd = Math.max(draftRange.start_ms + 20, playheadMs);
+                  setDraftRange({ start_ms: draftRange.start_ms, end_ms: nextEnd });
+                  autoCommitActiveRange(draftRange.start_ms, nextEnd);
+                }}
               >
                 End @ Playhead ]
               </button>
