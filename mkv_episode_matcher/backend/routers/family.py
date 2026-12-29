@@ -76,6 +76,8 @@ class OpenSessionRequest(BaseModel):
 class ReviseSessionRequest(BaseModel):
     op: Literal[
         "override",
+        "batch_override",
+        "group_findings",
         "restore_range",
         "add_manual",
         "set_profanity",
@@ -83,6 +85,7 @@ class ReviseSessionRequest(BaseModel):
         "undo",
     ]
     finding_id: str | None = None
+    finding_ids: list[str] | None = Field(default=None, max_length=200)
     decision: Literal["restore", "mute", "skip"] | None = None
     action: Literal["mute", "skip"] | None = None
     category: Category | None = None

@@ -31,6 +31,7 @@ interface FamilyTimelineProps {
   effectiveEdits: TimelineEdit[];
   findings?: TimelineFinding[];
   activeFindingId?: string | null;
+  selectedFindingIds?: string[];
   draftStartMs: number;
   draftEndMs: number;
   draftLabel: string;
@@ -44,6 +45,7 @@ interface FamilyTimelineProps {
   onFitSelection: () => void;
   onWordActionMenu: (word: TimelineWord, clientX: number, clientY: number) => void;
   onSelectFinding?: (findingId: string) => void;
+  onMarqueeSelect?: (startMs: number, endMs: number, findingIds: string[]) => void;
 }
 
 type DragState =
@@ -65,7 +67,14 @@ type DragState =
       lastStart: number;
       lastEnd: number;
     }
-  | { type: 'seek' };
+  | {
+      type: 'seek';
+      originX: number;
+      originMs: number;
+      currentMs: number;
+      isMarquee: boolean;
+      allowMarquee: boolean;
+    };
 
 const RULER_H = 20;
 const WORD_H = 30;
@@ -96,6 +105,7 @@ function FamilyTimeline({
   effectiveEdits,
   findings = [],
   activeFindingId = null,
+  selectedFindingIds = [],
   draftStartMs,
   draftEndMs,
   draftLabel,
@@ -109,6 +119,7 @@ function FamilyTimeline({
   onFitSelection,
   onWordActionMenu,
   onSelectFinding,
+  onMarqueeSelect,
 }: FamilyTimelineProps) {
   const trackRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -117,6 +128,7 @@ function FamilyTimeline({
   const [width, setWidth] = useState(0);
   const [dragMode, setDragMode] = useState<DragState['type'] | null>(null);
   const [snapGuideMs, setSnapGuideMs] = useState<number | null>(null);
+  const [marqueeRange, setMarqueeRange] = useState<{ startMs: number; endMs: number } | null>(null);
 
   useEffect(() => {
     lastSnappedRef.current = null;
@@ -202,8 +214,18 @@ function FamilyTimeline({
     if (event.button !== 0 || !trackRef.current) return;
     const rect = trackRef.current.getBoundingClientRect();
     const movieMs = toMs(event.clientX - rect.left);
-    dragRef.current = { type: 'seek' };
+    const localY = event.clientY - rect.top;
+    const allowMarquee = Boolean(onMarqueeSelect) && localY >= RULER_H;
+    dragRef.current = {
+      type: 'seek',
+      originX: event.clientX,
+      originMs: movieMs,
+      currentMs: movieMs,
+      isMarquee: false,
+      allowMarquee,
+    };
     setDragMode('seek');
+    setMarqueeRange(null);
     trackRef.current.setPointerCapture(event.pointerId);
     onSeek(movieMs);
   };
@@ -303,7 +325,17 @@ function FamilyTimeline({
     if (!drag || !trackRef.current || width <= 0) return;
     const rect = trackRef.current.getBoundingClientRect();
     if (drag.type === 'seek') {
-      onSeek(toMs(event.clientX - rect.left));
+      const curMs = toMs(event.clientX - rect.left);
+      if (drag.allowMarquee && (drag.isMarquee || Math.abs(event.clientX - drag.originX) >= 6)) {
+        drag.isMarquee = true;
+        drag.currentMs = curMs;
+        setMarqueeRange({
+          startMs: Math.min(drag.originMs, curMs),
+          endMs: Math.max(drag.originMs, curMs),
+        });
+      } else {
+        onSeek(curMs);
+      }
       return;
     }
     const deltaMs = Math.round(((event.clientX - drag.originX) / width) * spanMs);
@@ -346,6 +378,7 @@ function FamilyTimeline({
     dragRef.current = null;
     setDragMode(null);
     setSnapGuideMs(null);
+    setMarqueeRange(null);
     if (drag.type === 'start' || drag.type === 'end') {
       lastSnappedRef.current = drag.snapped
         ? { edge: drag.type, wordIndex: drag.snapped.wordIndex, snappedMs: drag.snapped.snappedMs }
@@ -353,6 +386,21 @@ function FamilyTimeline({
     }
     if (trackRef.current?.hasPointerCapture(event.pointerId)) {
       trackRef.current.releasePointerCapture(event.pointerId);
+    }
+    if (drag.type === 'seek' && drag.isMarquee) {
+      const selStart = Math.min(drag.originMs, drag.currentMs);
+      const selEnd = Math.max(drag.originMs, drag.currentMs);
+      const matchedIds = findings
+        .filter(
+          (item) =>
+            item.decision !== 'disabled' &&
+            item.decision !== 'restore' &&
+            item.end_ms > selStart &&
+            item.start_ms < selEnd,
+        )
+        .map((item) => item.finding_id);
+      onMarqueeSelect?.(selStart, selEnd, matchedIds);
+      return;
     }
     if (drag.type !== 'seek' && (drag.lastStart !== drag.initStart || drag.lastEnd !== drag.initEnd)) {
       onCommitDraft?.(drag.lastStart, drag.lastEnd);
@@ -371,7 +419,7 @@ function FamilyTimeline({
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
         <div className="flex items-center gap-2">
           <span className="font-medium text-cyan-200">{draftLabel}</span>
-          <span>Click A/V bar (Del removes) · Drag cyan edges (snaps once per word, auto-saves) · Space plays selection</span>
+          <span>Click A/V or drag waveform to multi-select (Del removes) · Drag cyan edges (snaps once/word, auto-saves) · Space plays selection</span>
         </div>
         <div className="flex items-center gap-1">
           <button type="button" className="px-2 py-0.5 rounded bg-[var(--bg-tertiary)] hover:bg-slate-600 text-white" onClick={() => onPan(-Math.round(spanMs * 0.4))}>← Pan</button>
@@ -469,6 +517,12 @@ function FamilyTimeline({
               const x0 = Math.max(0, toX(item.start_ms));
               const x1 = Math.min(width, toX(item.end_ms));
               const w = Math.max(4, x1 - x0);
+              const isMultiSelected = selectedFindingIds.includes(item.finding_id);
+              const inMarquee =
+                marqueeRange !== null &&
+                item.decision !== 'restore' &&
+                item.end_ms > marqueeRange.startMs &&
+                item.start_ms < marqueeRange.endMs;
               const willSwallow =
                 item.finding_id !== activeFindingId &&
                 item.start_ms >= draftStartMs &&
@@ -493,12 +547,29 @@ function FamilyTimeline({
                   style={{ left: `${x0}px`, width: `${w}px` }}
                   className={`absolute top-0 z-20 h-4 rounded-b-sm flex items-center justify-center text-[9px] font-bold leading-none transition hover:brightness-125 ${
                     onSelectFinding ? 'cursor-pointer' : 'pointer-events-none'
-                  } ${barClass} ${willSwallow ? 'ring-1 ring-white shadow' : ''}`}
+                  } ${barClass} ${
+                    inMarquee || isMultiSelected
+                      ? 'ring-2 ring-white brightness-125 shadow-md'
+                      : willSwallow
+                        ? 'ring-1 ring-white shadow'
+                        : ''
+                  }`}
                 >
                   {w >= 16 ? (item.modality === 'video' ? 'V' : 'A') : null}
                 </button>
               );
             })}
+
+          {/* Active marquee drag overlay */}
+          {marqueeRange && marqueeRange.endMs > marqueeRange.startMs && (
+            <div
+              style={{
+                left: `${Math.max(0, toX(marqueeRange.startMs))}px`,
+                width: `${Math.max(2, Math.min(width, toX(marqueeRange.endMs)) - Math.max(0, toX(marqueeRange.startMs)))}px`,
+              }}
+              className="pointer-events-none absolute top-0 bottom-0 z-30 border-2 border-indigo-300 bg-indigo-400/25"
+            />
+          )}
 
           {/* Active draggable selection overlay */}
           {draftVisible && (

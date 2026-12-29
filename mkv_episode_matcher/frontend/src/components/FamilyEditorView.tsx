@@ -289,6 +289,7 @@ function FamilyEditorView() {
 
   useEffect(() => {
     lastNavIndexRef.current = null;
+    setSelectedFindingIds([]);
   }, [activeId]);
 
   const rememberIndexBeforeDelete = useCallback((findingId: string) => {
@@ -347,6 +348,7 @@ function FamilyEditorView() {
   const [jumpInput, setJumpInput] = useState('');
   const [selAnchor, setSelAnchor] = useState<number | null>(null);
   const [wordMenu, setWordMenu] = useState<{ word: TimelineWord; x: number; y: number } | null>(null);
+  const [selectedFindingIds, setSelectedFindingIds] = useState<string[]>([]);
 
   const videoRef = useRef<HTMLVideoElement>(null);
 
@@ -1488,6 +1490,7 @@ function FamilyEditorView() {
     if (!detail) return;
     spacePlayModeRef.current = 'selection';
     selectionPlayEndRef.current = null;
+    setSelectedFindingIds([]);
     setActiveFindingId(fid);
     setDraftRange({ start_ms: startMs, end_ms: Math.max(startMs + 20, endMs) });
     const win = windowAround(startMs, endMs, detail.session.duration_ms);
@@ -1869,6 +1872,68 @@ function FamilyEditorView() {
     setViewWindow(clampWindow(viewWindow.start_ms + deltaMs, viewWindow.end_ms + deltaMs, detail.session.duration_ms));
   };
 
+  const handleBatchIgnore = useCallback(
+    (ids: string[]) => {
+      if (!detail || ids.length === 0 || busy) return;
+      const firstSlot = ids
+        .map((id) => filteredFindingsRef.current.findIndex((f) => f.finding_id === id))
+        .filter((idx) => idx >= 0)
+        .sort((a, b) => a - b)[0];
+      if (firstSlot !== undefined) {
+        lastNavIndexRef.current = firstSlot;
+      }
+      setSelectedFindingIds([]);
+      setActiveFindingId(null);
+      void applyRevision(
+        { op: 'batch_override', finding_ids: ids, decision: 'restore' },
+        `Ignored ${ids.length} item${ids.length === 1 ? '' : 's'} (Ctrl+Z to undo).`,
+      );
+    },
+    [applyRevision, busy, detail],
+  );
+
+  const handleGroupSelected = useCallback(
+    (ids: string[], action: 'mute' | 'skip') => {
+      if (!detail || ids.length === 0 || busy) return;
+      setSelectedFindingIds([]);
+      setActiveFindingId(null);
+      void applyRevision(
+        { op: 'group_findings', finding_ids: ids, action },
+        `Grouped ${ids.length} item${ids.length === 1 ? '' : 's'} into 1 ${action.toUpperCase()} (Ctrl+Z to undo).`,
+      );
+    },
+    [applyRevision, busy, detail],
+  );
+
+  const handleMarqueeSelect = (startMs: number, endMs: number, findingIds: string[]) => {
+    if (!detail) return;
+    if (findingIds.length === 1) {
+      const only = detail.findings.find((f) => f.finding_id === findingIds[0]);
+      if (only) {
+        focusRange(only.effective_start_ms, only.effective_end_ms, only.finding_id);
+        return;
+      }
+    }
+    if (findingIds.length > 1) {
+      const matched = detail.findings.filter((f) => findingIds.includes(f.finding_id));
+      const minStart = Math.min(...matched.map((f) => f.effective_start_ms));
+      const maxEnd = Math.max(...matched.map((f) => f.effective_end_ms));
+      spacePlayModeRef.current = 'selection';
+      setActiveFindingId(null);
+      setSelectedFindingIds(findingIds);
+      setDraftRange({ start_ms: minStart, end_ms: Math.max(minStart + 20, maxEnd) });
+      setPlayheadMs(minStart);
+      return;
+    }
+    if (endMs - startMs >= 40) {
+      spacePlayModeRef.current = 'selection';
+      setSelectedFindingIds([]);
+      setActiveFindingId(null);
+      setDraftRange({ start_ms: startMs, end_ms: endMs });
+      setPlayheadMs(startMs);
+    }
+  };
+
   // Keyboard shortcuts: Space play/pause, [ / ] set edges at playhead, Ctrl+Z undo.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1902,6 +1967,15 @@ function FamilyEditorView() {
         }
         return;
       }
+      if (event.key === 'Escape' && selectedFindingIds.length > 0) {
+        setSelectedFindingIds([]);
+        return;
+      }
+      if ((event.key === 'Delete' || event.key === 'Backspace') && selectedFindingIds.length > 0 && !busy) {
+        event.preventDefault();
+        handleBatchIgnore(selectedFindingIds);
+        return;
+      }
       if ((event.key === 'Delete' || event.key === 'Backspace') && activeFindingId && !busy) {
         const found = detail?.findings.find((f) => f.finding_id === activeFindingId);
         if (found && found.decision !== 'restore' && found.decision !== 'disabled') {
@@ -1931,7 +2005,7 @@ function FamilyEditorView() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeFindingId, applyRevision, autoCommitActiveRange, busy, detail?.findings, detail?.session.can_undo, draftRange, playFromPlayhead, playSelectionRange, playheadMs, rememberIndexBeforeDelete]);
+  }, [activeFindingId, applyRevision, autoCommitActiveRange, busy, detail?.findings, detail?.session.can_undo, draftRange, handleBatchIgnore, playFromPlayhead, playSelectionRange, playheadMs, rememberIndexBeforeDelete, selectedFindingIds]);
 
   const { videoCount, audioCount, ignoredCount, activeUncertainCount } = useMemo(() => {
     if (!detail) return { videoCount: 0, audioCount: 0, ignoredCount: 0, activeUncertainCount: 0 };
@@ -2985,6 +3059,7 @@ function FamilyEditorView() {
               effectiveEdits={detail.effective_edits}
               findings={timelineFindings}
               activeFindingId={activeFindingId}
+              selectedFindingIds={selectedFindingIds}
               draftStartMs={draftRange.start_ms}
               draftEndMs={draftRange.end_ms}
               draftLabel={
@@ -3007,6 +3082,7 @@ function FamilyEditorView() {
               onPan={handlePan}
               onFitSelection={() => setViewWindow(windowAround(draftRange.start_ms, draftRange.end_ms, detail.session.duration_ms))}
               onWordActionMenu={openWordMenu}
+              onMarqueeSelect={handleMarqueeSelect}
               onSelectFinding={(fid) => {
                 const found = detail.findings.find((f) => f.finding_id === fid);
                 if (found) {
@@ -3014,6 +3090,54 @@ function FamilyEditorView() {
                 }
               }}
             />
+
+            {/* Multi-select batch action bar */}
+            {selectedFindingIds.length > 0 && (() => {
+              const selRows = detail.findings.filter((f) => selectedFindingIds.includes(f.finding_id));
+              const selVid = selRows.filter((f) => getModality(f) === 'video').length;
+              const selAud = selRows.length - selVid;
+              return (
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-indigo-400/50 bg-indigo-500/15 px-3 py-2 text-xs">
+                  <span className="font-semibold text-indigo-100">
+                    Selected {selRows.length} items
+                  </span>
+                  <span className="text-indigo-200/80">
+                    ({selVid} Video · {selAud} Audio)
+                  </span>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className="px-2.5 py-1 rounded bg-rose-500/90 hover:bg-rose-400 text-white font-semibold disabled:opacity-40"
+                    onClick={() => handleGroupSelected(selectedFindingIds, 'skip')}
+                  >
+                    Group as 1 Skip
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className="px-2.5 py-1 rounded bg-amber-500/90 hover:bg-amber-400 text-slate-950 font-semibold disabled:opacity-40"
+                    onClick={() => handleGroupSelected(selectedFindingIds, 'mute')}
+                  >
+                    Group as 1 Mute
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className="px-2.5 py-1 rounded bg-emerald-600/90 hover:bg-emerald-500 text-white font-semibold disabled:opacity-40"
+                    onClick={() => handleBatchIgnore(selectedFindingIds)}
+                  >
+                    Delete / Ignore All ({selRows.length})
+                  </button>
+                  <button
+                    type="button"
+                    className="ml-auto text-[var(--text-muted)] hover:text-white underline"
+                    onClick={() => setSelectedFindingIds([])}
+                  >
+                    Clear (Esc)
+                  </button>
+                </div>
+              );
+            })()}
 
             {/* Unified Action Bar */}
             <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-[var(--border-color)] text-xs">
@@ -3249,7 +3373,9 @@ function FamilyEditorView() {
                     className={`p-2.5 rounded-lg border text-xs transition ${
                       activeFindingId === row.finding_id
                         ? 'border-cyan-400 bg-cyan-500/10'
-                        : 'border-[var(--border-color)] bg-[var(--bg-tertiary)]/30 hover:bg-[var(--bg-tertiary)]/60'
+                        : selectedFindingIds.includes(row.finding_id)
+                          ? 'border-indigo-400 bg-indigo-500/15'
+                          : 'border-[var(--border-color)] bg-[var(--bg-tertiary)]/30 hover:bg-[var(--bg-tertiary)]/60'
                     }`}
                   >
                     <button

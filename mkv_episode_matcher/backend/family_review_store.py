@@ -1729,6 +1729,10 @@ class FamilyReviewStore:
                     end_ms=int(action["end_ms"]),
                 )
             return updated, []
+        if op == "batch_override":
+            return self._batch_override(revision, action), []
+        if op == "group_findings":
+            return self._group_findings(revision, action)
         if op == "set_profanity":
             return self._set_profanity(revision, bool(action["include_profanity"])), []
         if op == "toggle_tier":
@@ -1739,6 +1743,110 @@ class FamilyReviewStore:
                 [],
             )
         raise FamilyFilterError("Unsupported Family review operation")
+
+    def _batch_override(
+        self, revision: FamilyRevision, action: dict
+    ) -> FamilyRevision | None:
+        decision = action.get("decision")
+        raw_ids = action.get("finding_ids")
+        if decision not in ("restore", "mute", "skip") or not isinstance(raw_ids, list):
+            raise FamilyFilterError("Select one or more findings and a valid decision")
+        enabled_ids = {
+            row.finding_id
+            for row in revision.evidence.findings
+            if revision.category_enabled(row.category)
+        }
+        target_ids = sorted({
+            str(fid) for fid in raw_ids if isinstance(fid, str) and fid in enabled_ids
+        })
+        if not target_ids:
+            return None
+        overrides = list(revision.overrides)
+        for fid in target_ids:
+            overrides.append(Override(decision=decision, finding_id=fid, span=None))
+        return FamilyRevision(
+            evidence=revision.evidence,
+            include_profanity=revision.include_profanity,
+            overrides=tuple(overrides),
+        )
+
+    def _group_findings(
+        self, revision: FamilyRevision, action: dict
+    ) -> tuple[FamilyRevision | None, list[str]]:
+        edit_action = action.get("action")
+        raw_ids = action.get("finding_ids")
+        if edit_action not in ("mute", "skip") or not isinstance(raw_ids, list):
+            raise FamilyFilterError("Select one or more findings to group")
+        decisions = finding_edits(revision)
+        selected_rows = [
+            row
+            for row in revision.evidence.findings
+            if row.finding_id in set(raw_ids) and revision.category_enabled(row.category)
+        ]
+        if not selected_rows:
+            return None, []
+        selected_ids = {row.finding_id for row in selected_rows}
+        starts: list[int] = []
+        ends: list[int] = []
+        for row in selected_rows:
+            resolved = decisions.get(row.finding_id)
+            starts.append(resolved.start_ms if resolved is not None else row.start_ms)
+            ends.append(resolved.end_ms if resolved is not None else row.end_ms)
+        group_start = min(starts)
+        group_end = max(ends)
+        raw_s, raw_e = action.get("start_ms"), action.get("end_ms")
+        if (
+            isinstance(raw_s, int)
+            and isinstance(raw_e, int)
+            and 0 <= raw_s < raw_e <= revision.evidence.duration_ms
+        ):
+            group_start, group_end = raw_s, raw_e
+        if group_end <= group_start:
+            raise FamilyFilterError("Grouped interval must have positive length")
+        if edit_action == "skip" and any(r.category == "sexual_scene" for r in selected_rows):
+            category: Category = "sexual_scene"
+        elif all(r.category == "profanity" for r in selected_rows):
+            category = "profanity"
+        else:
+            category = "sexual_dialogue"
+        new_id = f"manual-{group_start}-{uuid4().hex[:6]}"
+        new_finding = Finding(
+            finding_id=new_id,
+            category=category,
+            start_ms=group_start,
+            end_ms=group_end,
+            uncertain=False,
+        )
+        kept_findings = tuple(
+            row for row in revision.evidence.findings if row.finding_id not in selected_ids
+        )
+        evidence = FamilyEvidence(
+            mode=revision.evidence.mode,
+            schema_version=revision.evidence.schema_version,
+            source_sha256=revision.evidence.source_sha256,
+            duration_ms=revision.evidence.duration_ms,
+            audio_stream_index=revision.evidence.audio_stream_index,
+            completed_categories=revision.evidence.completed_categories,
+            findings=(*kept_findings, new_finding),
+        )
+        kept_overrides = [
+            ov
+            for ov in revision.overrides
+            if ov.finding_id is None or ov.finding_id not in selected_ids
+        ]
+        default_action = "skip" if category == "sexual_scene" else "mute"
+        if edit_action != default_action:
+            kept_overrides.append(
+                Override(decision=edit_action, finding_id=new_id, span=None)
+            )
+        return (
+            FamilyRevision(
+                evidence=evidence,
+                include_profanity=revision.include_profanity or category == "profanity",
+                overrides=tuple(kept_overrides),
+            ),
+            sorted(selected_ids),
+        )
 
     def _add_manual_finding(
         self, revision: FamilyRevision, action: dict

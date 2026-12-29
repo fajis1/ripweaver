@@ -451,3 +451,81 @@ def test_tool_catalog_includes_local_speech_replace_and_wiring(tmp_path: Path):
     assert opts.word_replacer.remote_url is None
     assert opts.word_replacer.local_python == fake_py
     assert opts.word_replacer.mode == "clone"
+
+
+def test_review_store_batch_override_and_group_findings(tmp_path: Path):
+    words_path = tmp_path / "words.json"
+    words_path.write_text(
+        json.dumps({
+            "mode": "family-filter-words",
+            "schema_version": 1,
+            "source_sha256": "a" * 64,
+            "duration_ms": 20_000,
+            "audio_stream_index": 1,
+            "words": [
+                {"text": "Hello", "start": 1.0, "end": 1.3, "nyraTiming": {"start": 1.0, "end": 1.3}},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    ev_path = tmp_path / "evidence.json"
+    ev_path.write_text(
+        _evidence(
+            Finding(
+                finding_id="a1",
+                category="sexual_dialogue",
+                start_ms=2000,
+                end_ms=3000,
+                uncertain=False,
+            ),
+            Finding(
+                finding_id="v1",
+                category="sexual_scene",
+                start_ms=3200,
+                end_ms=5500,
+                uncertain=True,
+            ),
+            Finding(
+                finding_id="a2",
+                category="sexual_dialogue",
+                start_ms=6000,
+                end_ms=7000,
+                uncertain=False,
+            ),
+            duration_ms=20_000,
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+    store = FamilyReviewStore(tmp_path / "reviews")
+    opened = store.open_local_session(
+        label="Batch Test",
+        words_path=words_path,
+        evidence_path=ev_path,
+    )
+    sid = opened["session_id"]
+
+    # 1. Batch ignore a1 + v1 in ONE revision and undo atomically
+    after_batch = store.revise_session(
+        sid,
+        {"op": "batch_override", "finding_ids": ["a1", "v1"], "decision": "restore"},
+    )
+    decisions = {row["finding_id"]: row["decision"] for row in after_batch["findings"]}
+    assert decisions == {"a1": "restore", "v1": "restore", "a2": "mute"}
+    undone_batch = store.revise_session(sid, {"op": "undo"})
+    decisions_u = {row["finding_id"]: row["decision"] for row in undone_batch["findings"]}
+    assert decisions_u == {"a1": "mute", "v1": "skip", "a2": "mute"}
+
+    # 2. Group a1 + v1 + a2 into 1 single skip spanning [2000, 7000] and undo atomically
+    grouped = store.revise_session(
+        sid,
+        {"op": "group_findings", "finding_ids": ["a1", "v1", "a2"], "action": "skip"},
+    )
+    assert len(grouped["findings"]) == 1
+    single = grouped["findings"][0]
+    assert single["effective_start_ms"] == 2000
+    assert single["effective_end_ms"] == 7000
+    assert single["effective_action"] == "skip"
+    assert single["category"] == "sexual_scene"
+
+    undone_group = store.revise_session(sid, {"op": "undo"})
+    assert len(undone_group["findings"]) == 3
