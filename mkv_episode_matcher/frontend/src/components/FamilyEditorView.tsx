@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import FamilyLanguageAudit, { countLeftInLanguageHits } from './FamilyLanguageAudit';
 import FamilyTimeline, { type TimelineEdit, type TimelineWord } from './FamilyTimeline';
 
 interface FamilySessionSummary {
@@ -59,6 +60,7 @@ interface FamilyQueueItem {
 interface FamilyQueueWorkerStatus {
   automatic_family_scan: boolean;
   default_scan_mode?: 'guided_vision' | 'coarse_to_fine' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
+  catalogue_enabled?: boolean;
   advisory_search_enabled?: boolean;
   angelfin_enabled?: boolean;
   dtdd_enabled?: boolean;
@@ -76,6 +78,8 @@ interface ServerFamilyPlanItem {
   state: string;
   independent_support: number;
   duration_ms: number;
+  duration_delta_ms?: number | null;
+  compatible?: boolean;
   effective_edit_count: number;
   decision_count: number;
   include_profanity: boolean;
@@ -325,6 +329,17 @@ function FamilyEditorView() {
   const [replaceCache, setReplaceCache] = useState<Record<string, ReplacementSuggestionPayload>>({});
   const [replaceBusy, setReplaceBusy] = useState(false);
   const [transitionMsDraft, setTransitionMsDraft] = useState('500');
+  const [rightPaneTab, setRightPaneTab] = useState<'transcript' | 'language'>('transcript');
+  const [transcribeState, setTranscribeState] = useState<{
+    status: string;
+    progress_pct?: number | null;
+    stage?: string | null;
+    error?: string | null;
+    word_count?: number | null;
+  } | null>(null);
+  const [queueServerPlans, setQueueServerPlans] = useState<
+    Record<string, { loading: boolean; checked: boolean; plans: ServerFamilyPlanItem[]; reason?: string | null }>
+  >({});
   const selectionPlayEndRef = useRef<number | null>(null);
   const pendingSelectionPlayRef = useRef<{ startMs: number; endMs: number | null } | null>(null);
   const spacePlayModeRef = useRef<'selection' | 'playhead'>('selection');
@@ -546,6 +561,179 @@ function FamilyEditorView() {
       setError(err instanceof Error ? err.message : 'Could not save scene hints.');
     } finally {
       setQueueBusyKey(null);
+    }
+  };
+
+  const checkQueueItemServerPlans = useCallback(
+    async (item: FamilyQueueItem, refresh = false) => {
+      const key = `${item.job_id}:${item.media_id}`;
+      setQueueServerPlans((prev) => ({
+        ...prev,
+        [key]: { loading: true, checked: prev[key]?.checked ?? false, plans: prev[key]?.plans ?? [] },
+      }));
+      try {
+        const res = await fetch(
+          `/family/queue/${encodeURIComponent(item.job_id)}/${encodeURIComponent(item.media_id)}/server-plans${refresh ? '?refresh=true' : ''}`,
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.supported) {
+          setQueueServerPlans((prev) => ({
+            ...prev,
+            [key]: {
+              loading: false,
+              checked: true,
+              plans: [],
+              reason: typeof data.reason === 'string' ? data.reason : null,
+            },
+          }));
+          return;
+        }
+        setQueueServerPlans((prev) => ({
+          ...prev,
+          [key]: {
+            loading: false,
+            checked: true,
+            plans: Array.isArray(data.plans) ? data.plans : [],
+            reason: null,
+          },
+        }));
+      } catch {
+        setQueueServerPlans((prev) => ({
+          ...prev,
+          [key]: { loading: false, checked: true, plans: [], reason: null },
+        }));
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!queueWorker?.catalogue_enabled) return;
+    for (const item of queueItems) {
+      if (item.state !== 'waiting' && item.state !== 'failed') continue;
+      const key = `${item.job_id}:${item.media_id}`;
+      if (queueServerPlans[key]?.loading || queueServerPlans[key]?.checked) continue;
+      void checkQueueItemServerPlans(item, false);
+    }
+  }, [checkQueueItemServerPlans, queueItems, queueServerPlans, queueWorker?.catalogue_enabled]);
+
+  const handleApplyQueueServerPlan = async (
+    item: FamilyQueueItem,
+    planItem: ServerFamilyPlanItem,
+    runAudioTranscript: boolean,
+  ) => {
+    const key = `${item.job_id}:${item.media_id}`;
+    setQueueBusyKey(key);
+    setError(null);
+    setStatusNote(null);
+    try {
+      const res = await fetch(
+        `/family/queue/${encodeURIComponent(item.job_id)}/${encodeURIComponent(item.media_id)}/apply-server-plan`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            plan: planItem.plan,
+            run_audio_transcript: runAudioTranscript,
+          }),
+        },
+      );
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(typeof payload.detail === 'string' ? payload.detail : 'Could not apply server plan.');
+      }
+      const sid = String(payload.session_id);
+      await loadSessions(sid);
+      setActiveId(sid);
+      if (payload.detail) setDetail(payload.detail);
+      setShowOpen(false);
+      await loadQueue();
+      if (payload.transcribing) {
+        setRightPaneTab('language');
+        setTranscribeState({
+          status: 'running',
+          stage: 'Starting fast audio transcription…',
+          progress_pct: 0,
+        });
+        setStatusNote(`Applied community plan ${planItem.plan_id} and started fast audio transcript.`);
+      } else {
+        setStatusNote(
+          payload.transcribe_note
+            ? `Applied community plan ${planItem.plan_id}. (${payload.transcribe_note})`
+            : `Applied community plan ${planItem.plan_id} — ready to review.`,
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not apply server plan.');
+    } finally {
+      setQueueBusyKey(null);
+    }
+  };
+
+  const fetchTranscribeStatus = useCallback(async (sid: string) => {
+    try {
+      const res = await fetch(`/family/sessions/${encodeURIComponent(sid)}/transcribe-status`);
+      if (!res.ok) return;
+      const data = await res.json();
+      setTranscribeState(data);
+    } catch {
+      // Retry next tick
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!activeId) {
+      setTranscribeState(null);
+      return;
+    }
+    void fetchTranscribeStatus(activeId);
+  }, [activeId, fetchTranscribeStatus]);
+
+  const prevTranscribeStatusRef = useRef<string | null>(null);
+  useEffect(() => {
+    const prev = prevTranscribeStatusRef.current;
+    const curr = transcribeState?.status ?? null;
+    prevTranscribeStatusRef.current = curr;
+    if (prev === 'running' && curr === 'completed' && activeId) {
+      void fetch(`/family/sessions/${encodeURIComponent(activeId)}`)
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (data) setDetail(data);
+        })
+        .catch(() => undefined);
+      setStatusNote(
+        typeof transcribeState?.word_count === 'number'
+          ? `Fast audio transcript ready (${transcribeState.word_count.toLocaleString()} words).`
+          : 'Fast audio transcript ready.',
+      );
+    }
+  }, [activeId, transcribeState?.status, transcribeState?.word_count]);
+
+  useEffect(() => {
+    if (!activeId || transcribeState?.status !== 'running') return;
+    const timer = window.setInterval(() => {
+      void fetchTranscribeStatus(activeId);
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [activeId, fetchTranscribeStatus, transcribeState?.status]);
+
+  const handleStartAudioTranscribe = async () => {
+    if (!activeId) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(`/family/sessions/${encodeURIComponent(activeId)}/transcribe-audio`, {
+        method: 'POST',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(typeof data.detail === 'string' ? data.detail : 'Could not start audio transcription.');
+      }
+      setTranscribeState(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not start audio transcription.');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -1310,6 +1498,38 @@ function FamilyEditorView() {
                       )}
                     </div>
                   </div>
+                  {(item.state === 'waiting' || item.state === 'failed') && (() => {
+                    const sp = queueServerPlans[itemKey];
+                    const compat = (sp?.plans ?? []).filter((p) => p.compatible !== false);
+                    if (!compat.length) return null;
+                    const best = compat[0];
+                    return (
+                      <div className="rounded-lg border border-emerald-400/45 bg-emerald-500/10 px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <div className="text-emerald-100">
+                          <span className="font-semibold">Community Family Plan found</span>{' '}
+                          <span className="font-mono text-[10px] opacity-80">{best.plan_id}</span> · {best.state} ({best.independent_support} support) · {best.effective_edit_count} edits ({best.decision_count} decisions)
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={isBusyItem}
+                            className="px-2 py-0.5 rounded bg-emerald-500/90 hover:bg-emerald-400 text-slate-950 font-semibold disabled:opacity-40"
+                            onClick={() => void handleApplyQueueServerPlan(item, best, true)}
+                          >
+                            Apply Plan + Fast Audio Transcript
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusyItem}
+                            className="px-2 py-0.5 rounded bg-[var(--bg-tertiary)] hover:bg-slate-600 text-white disabled:opacity-40"
+                            onClick={() => void handleApplyQueueServerPlan(item, best, false)}
+                          >
+                            Apply Only (Instant)
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
                   {(item.state === 'waiting' || item.state === 'scanning' || item.state === 'failed') && (() => {
                     const selectedScope = queueScopeByItem[itemKey] ?? 'video';
                     const effectiveSource = item.scan_mode_source ?? 'default';
@@ -2231,6 +2451,11 @@ function FamilyEditorView() {
       focusRange(target.effective_start_ms, target.effective_end_ms, target.finding_id);
     }
   };
+
+  const leftInLanguageCount = useMemo(
+    () => (detail ? countLeftInLanguageHits(detail.words, detail.effective_edits) : 0),
+    [detail],
+  );
 
   const visibleWords = useMemo(() => {
     if (!detail) return [];
@@ -3848,6 +4073,88 @@ function FamilyEditorView() {
             </div>
 
             <div className="flex flex-col min-h-0 rounded-xl border border-[var(--border-color)] bg-[var(--bg-secondary)]/40 overflow-hidden">
+              <div className="px-2.5 pt-2 pb-1.5 border-b border-[var(--border-color)] flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="inline-flex rounded border border-[var(--border-color)] overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setRightPaneTab('transcript')}
+                    className={`px-2.5 py-1 font-medium transition ${
+                      rightPaneTab === 'transcript'
+                        ? 'bg-cyan-500/25 text-white'
+                        : 'text-[var(--text-muted)] hover:text-white'
+                    }`}
+                  >
+                    Transcript{detail.words.length > 0 ? ` (${detail.words.length.toLocaleString()})` : ''}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRightPaneTab('language')}
+                    className={`px-2.5 py-1 border-l border-[var(--border-color)] font-medium inline-flex items-center gap-1.5 transition ${
+                      rightPaneTab === 'language'
+                        ? 'bg-amber-500/25 text-white'
+                        : 'text-[var(--text-muted)] hover:text-white'
+                    }`}
+                  >
+                    <span>Language Audit</span>
+                    {leftInLanguageCount > 0 && (
+                      <span className="px-1.5 py-0.5 rounded-full bg-rose-500/30 text-rose-100 font-mono text-[10px] leading-none">
+                        {leftInLanguageCount}
+                      </span>
+                    )}
+                  </button>
+                </div>
+                {transcribeState?.status === 'running' && (
+                  <span className="inline-flex items-center gap-1.5 text-[11px] text-sky-200">
+                    <span className="h-1.5 w-1.5 rounded-full bg-sky-300 animate-pulse" />
+                    Transcribing {(transcribeState.progress_pct ?? 0).toFixed(0)}%
+                  </span>
+                )}
+              </div>
+              {rightPaneTab === 'language' ? (
+                <FamilyLanguageAudit
+                  words={detail.words}
+                  effectiveEdits={detail.effective_edits}
+                  busy={busy}
+                  hasSourcePreview={detail.session.has_source_preview}
+                  transcribeState={transcribeState}
+                  onStartTranscribe={() => void handleStartAudioTranscribe()}
+                  onJumpToWord={(s, e) => {
+                    focusRange(s, e, null);
+                  }}
+                  onMuteSpan={(s, e, label) => {
+                    void applyRevision(
+                      {
+                        op: 'add_manual',
+                        category: 'profanity',
+                        action: 'mute',
+                        start_ms: s,
+                        end_ms: e,
+                        uncertain: false,
+                      },
+                      `Muted "${label}" (Ctrl+Z to undo).`,
+                    );
+                  }}
+                  onReplaceSpan={(s, e) => {
+                    setDraftCategory('profanity');
+                    focusRange(s, e, null);
+                  }}
+                  onBatchMute={(items, label) => {
+                    void applyRevision(
+                      {
+                        op: 'batch_add_manual',
+                        items: items.map((it) => ({
+                          start_ms: it.start_ms,
+                          end_ms: it.end_ms,
+                          action: 'mute',
+                          category: 'profanity',
+                        })),
+                      },
+                      `Muted ${items.length} word${items.length === 1 ? '' : 's'} from ${label} (Ctrl+Z to undo).`,
+                    );
+                  }}
+                />
+              ) : (
+                <>
               <div className="p-2.5 border-b border-[var(--border-color)] flex flex-wrap items-center gap-2 text-xs">
                 <input className="input text-xs flex-1 min-w-[120px]" placeholder="Search words…" value={wordSearch} onChange={(e) => setWordSearch(e.target.value)} />
                 <input className="input text-xs w-24 font-mono" placeholder="MM:SS" value={jumpInput} onChange={(e) => setJumpInput(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') handleJump(); }} />
@@ -3856,7 +4163,22 @@ function FamilyEditorView() {
                 <button className="btn btn-secondary text-xs" onClick={() => setWordOffset((o) => Math.min(Math.max(0, detail.words.length - WINDOW_WORDS), o + WINDOW_WORDS))}>→</button>
               </div>
               <div className="flex-1 overflow-y-auto p-3 leading-relaxed text-sm flex flex-wrap content-start gap-1">
-                {visibleWords.map((word) => {
+                {detail.words.length === 0 ? (
+                  <div className="w-full py-6 text-center text-xs text-[var(--text-muted)] space-y-2">
+                    <p>No local transcript attached to this review session yet.</p>
+                    <button
+                      type="button"
+                      disabled={!detail.session.has_source_preview || busy || transcribeState?.status === 'running'}
+                      onClick={() => void handleStartAudioTranscribe()}
+                      className="btn btn-primary text-xs"
+                    >
+                      {transcribeState?.status === 'running'
+                        ? `Transcribing… ${(transcribeState.progress_pct ?? 0).toFixed(0)}%`
+                        : 'Generate Fast Audio Transcript'}
+                    </button>
+                  </div>
+                ) : (
+                visibleWords.map((word) => {
                   const state = wordStatus(word);
                   const inDraft = word.end_ms > draftRange.start_ms && word.start_ms < draftRange.end_ms;
                   return (
@@ -3896,8 +4218,10 @@ function FamilyEditorView() {
                       )}
                     </button>
                   );
-                })}
+                }))}
               </div>
+                </>
+              )}
             </div>
           </div>
         </>

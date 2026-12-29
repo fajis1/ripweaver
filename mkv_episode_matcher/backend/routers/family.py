@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Literal
@@ -73,6 +74,14 @@ class OpenSessionRequest(BaseModel):
     source_path: str | None = Field(default=None, max_length=1024)
 
 
+class BatchManualItem(BaseModel):
+    start_ms: int = Field(ge=0, le=43_200_000)
+    end_ms: int = Field(ge=1, le=43_200_000)
+    action: Literal["mute", "skip"] = "mute"
+    category: Category = "profanity"
+    replacement_text: str | None = Field(default=None, max_length=60)
+
+
 class ReviseSessionRequest(BaseModel):
     op: Literal[
         "override",
@@ -80,12 +89,14 @@ class ReviseSessionRequest(BaseModel):
         "group_findings",
         "restore_range",
         "add_manual",
+        "batch_add_manual",
         "set_profanity",
         "toggle_tier",
         "undo",
     ]
     finding_id: str | None = None
     finding_ids: list[str] | None = Field(default=None, max_length=200)
+    items: list[BatchManualItem] | None = Field(default=None, max_length=500)
     decision: Literal["restore", "mute", "skip"] | None = None
     action: Literal["mute", "skip"] | None = None
     category: Category | None = None
@@ -213,6 +224,7 @@ def list_family_queue(store: StoreDep) -> dict[str, object]:
         "worker": {
             "automatic_family_scan": bool(cfg.automatic_family_scan),
             "default_scan_mode": default_mode,
+            "catalogue_enabled": bool(cfg.ripweaver_catalogue_enabled),
             "advisory_search_enabled": bool(
                 getattr(cfg, "family_advisory_search_enabled", False)
             ),
@@ -364,6 +376,299 @@ def fetch_family_queue_angelfin(
         "fetched": True,
         **meta,
         "scene_hints": raw_json,
+    }
+
+
+def _resolve_asr_runtime(
+    cfg, *, require_align: bool = False
+) -> tuple[str | None, Path | None, Path | None]:
+    from mkv_episode_matcher.media.family_setup import (
+        check_timing_runtime,
+        detected_timing_tools,
+    )
+
+    remote_asr_url = (
+        cfg.external_asr_url
+        if cfg.external_ai_enabled
+        and cfg.external_asr_url
+        and (not require_align or cfg.external_asr_align_enabled)
+        else None
+    )
+    python_raw = getattr(cfg, "family_timing_python", None)
+    snap_raw = getattr(cfg, "family_crisper_snapshot", None)
+    timing_python: Path | None = None
+    snapshot: Path | None = None
+    candidates: list[tuple[Path, Path | None]] = []
+    if python_raw:
+        candidates.append((Path(python_raw), Path(snap_raw) if snap_raw else None))
+    else:
+        for tool in detected_timing_tools():
+            candidates.append(
+                (
+                    Path(tool["python"]),
+                    Path(tool["snapshot"]) if tool.get("snapshot") else None,
+                )
+            )
+    for candidate_py, candidate_snap in candidates:
+        try:
+            check_timing_runtime(candidate_py, candidate_snap)
+            timing_python = candidate_py
+            snapshot = candidate_snap
+            break
+        except FamilyFilterError:
+            if not remote_asr_url:
+                raise
+    if timing_python is None and not remote_asr_url:
+        raise FamilyFilterError(
+            "Set up the isolated Family timing runtime or enable an external ASR server first"
+        )
+    return remote_asr_url, timing_python, snapshot
+
+
+_QUEUE_PLAN_CACHE: dict[tuple[str, int | None], tuple[float, dict[str, object]]] = {}
+_QUEUE_PLAN_CACHE_TTL_S = 120.0
+
+
+class ApplyQueueServerPlanRequest(BaseModel):
+    plan: dict[str, object]
+    run_audio_transcript: bool = True
+
+
+def _find_queue_row(job_id: str, media_id: str, cfg) -> dict[str, object] | None:
+    jobs = get_orchestration_store()
+    default_mode = str(getattr(cfg, "family_scan_mode", "balanced"))
+    rows = jobs.list_family_scan_queue(
+        default=bool(cfg.automatic_family_scan),
+        default_mode=default_mode,
+    )
+    return next(
+        (
+            row
+            for row in rows
+            if str(row["job_id"]) == job_id and str(row["media_id"]) == media_id
+        ),
+        None,
+    )
+
+
+def _queue_source_duration_ms(pipeline, media_id: str, fingerprint: str, cfg) -> int | None:
+    try:
+        from mkv_episode_matcher.backend.family_scan import _verified_source
+        from mkv_episode_matcher.media.family_render import _probe
+
+        item = pipeline.get(media_id)
+        if not cfg.rip_output_root:
+            return None
+        source = _verified_source(
+            pipeline,
+            item,
+            fingerprint,
+            cfg.rip_output_root,
+            deletion_staging_root=getattr(cfg, "deletion_staging_root", None),
+        )
+        ffprobe = resolve_ffprobe_path(getattr(cfg, "ffprobe_path", None))
+        payload = _probe(ffprobe, source)
+        dur = payload.get("format", {}).get("duration")
+        return round(float(dur) * 1000) if dur is not None else None
+    except Exception:
+        return None
+
+
+@router.get("/queue/{job_id}/{media_id}/server-plans")
+def lookup_queue_server_plans(
+    job_id: str,
+    media_id: str,
+    refresh: Annotated[bool, Query()] = False,
+) -> dict[str, object]:
+    cfg = get_config_manager().load()
+    row = _find_queue_row(job_id, media_id, cfg)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Family queue item not found")
+    if not cfg.ripweaver_catalogue_enabled:
+        return {
+            "supported": False,
+            "plans": [],
+            "source_duration_ms": None,
+            "reason": "RipWeaver Catalogue is disabled in Settings",
+        }
+    token = load_environment_settings().ripweaver_catalogue_token
+    if not token:
+        return {
+            "supported": False,
+            "plans": [],
+            "source_duration_ms": None,
+            "reason": "Connect this installation in Settings first",
+        }
+    fingerprint = str(row["fingerprint"]).strip().lower()
+    title_match = re.search(r"-title-(\d+)$", media_id)
+    title_index = int(title_match.group(1)) if title_match else None
+    cache_key = (fingerprint, title_index)
+    now = time.monotonic()
+    cached = _QUEUE_PLAN_CACHE.get(cache_key)
+    if not refresh and cached is not None and (now - cached[0]) < _QUEUE_PLAN_CACHE_TTL_S:
+        return cached[1]
+    pipeline = get_pipeline_queue_store()
+    duration_ms = _queue_source_duration_ms(pipeline, media_id, fingerprint, cfg)
+    try:
+        client = RipWeaverCatalogueClient(base_url=cfg.ripweaver_catalogue_url)
+        capabilities = client.capabilities()
+        if not capabilities.compatible or not capabilities.family_plans_supported:
+            result: dict[str, object] = {
+                "supported": False,
+                "plans": [],
+                "source_duration_ms": duration_ms,
+                "reason": "RipWeaver server does not advertise Family Plan support yet",
+            }
+            _QUEUE_PLAN_CACHE[cache_key] = (now, result)
+            return result
+        found = client.lookup_family_plans(
+            fingerprint,
+            token=token,
+            title_index=title_index,
+            duration_ms=duration_ms,
+        )
+        plans_out = [
+            {
+                "plan_id": item.plan_id,
+                "disc_fingerprint": item.disc_fingerprint,
+                "content_hash": item.content_hash,
+                "title_index": item.title_index,
+                "state": item.state,
+                "independent_support": item.independent_support,
+                "duration_ms": item.duration_ms,
+                "duration_delta_ms": (
+                    abs(item.duration_ms - duration_ms)
+                    if duration_ms is not None
+                    else None
+                ),
+                "compatible": (
+                    duration_ms is None or abs(item.duration_ms - duration_ms) <= 2000
+                ),
+                "effective_edit_count": len(
+                    item.payload.get("effective_edits", [])
+                    if isinstance(item.payload.get("effective_edits"), list)
+                    else []
+                ),
+                "decision_count": len(
+                    item.payload.get("decisions", [])
+                    if isinstance(item.payload.get("decisions"), list)
+                    else []
+                ),
+                "include_profanity": bool(item.payload.get("include_profanity", False)),
+                "plan": item.payload,
+            }
+            for item in found
+        ]
+        result = {
+            "supported": True,
+            "plans": plans_out,
+            "source_duration_ms": duration_ms,
+            "reason": None,
+        }
+        _QUEUE_PLAN_CACHE[cache_key] = (now, result)
+        return result
+    except RipWeaverCatalogueError as exc:
+        return {
+            "supported": False,
+            "plans": [],
+            "source_duration_ms": duration_ms,
+            "reason": str(exc),
+        }
+
+
+@router.post("/queue/{job_id}/{media_id}/apply-server-plan")
+def apply_queue_server_plan(
+    job_id: str,
+    media_id: str,
+    body: ApplyQueueServerPlanRequest,
+    store: StoreDep,
+) -> dict[str, object]:
+    from mkv_episode_matcher.backend.family_scan import _verified_source
+
+    cfg = get_config_manager().load()
+    jobs = get_orchestration_store()
+    pipeline = get_pipeline_queue_store()
+    row = _find_queue_row(job_id, media_id, cfg)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Family queue item not found")
+    fingerprint = str(row["fingerprint"]).strip().lower()
+    title_match = re.search(r"-title-(\d+)$", media_id)
+    title_index = int(title_match.group(1)) if title_match else None
+    try:
+        if not cfg.rip_output_root:
+            raise FamilyFilterError("Configure a rip output root first")
+        item = pipeline.get(media_id)
+        source = _verified_source(
+            pipeline,
+            item,
+            fingerprint,
+            cfg.rip_output_root,
+            deletion_staging_root=getattr(cfg, "deletion_staging_root", None),
+        )
+        ffprobe = resolve_ffprobe_path(getattr(cfg, "ffprobe_path", None))
+        detail = store.open_session_from_family_plan(
+            label=_queue_display_title(pipeline, media_id),
+            source_path=source,
+            plan=body.plan,
+            ffprobe=ffprobe,
+            disc_fingerprint=fingerprint,
+            title_index=title_index,
+            catalogue_store=get_catalogue_contribution_store(),
+        )
+        if str(row["state"]) == "failed":
+            jobs.requeue_family_scan(job_id, media_id)
+        jobs.settle_family_scan(job_id, media_id, "ready")
+        clear_family_scan_progress(job_id, media_id)
+    except (
+        FamilyPlanError,
+        FamilyFilterError,
+        FFprobeError,
+        FileNotFoundError,
+        OSError,
+        ValidationError,
+        ValueError,
+    ) as exc:
+        msg = (
+            str(exc)
+            if isinstance(exc, FamilyPlanError | FamilyFilterError | FFprobeError)
+            else type(exc).__name__
+        )
+        raise HTTPException(status_code=400, detail=msg) from None
+
+    session_id = str(detail["session"]["session_id"])
+    transcribing = False
+    transcribe_note: str | None = None
+    if body.run_audio_transcript:
+        try:
+            ffmpeg = resolve_ffmpeg_path(None)
+            remote_asr_url, timing_python, snapshot = _resolve_asr_runtime(cfg)
+            store.start_session_audio_transcript(
+                session_id,
+                ffmpeg=ffmpeg,
+                timing_python=timing_python,
+                snapshot=snapshot,
+                remote_asr_url=remote_asr_url,
+                remote_asr_model=str(
+                    getattr(cfg, "external_asr_family_model", None)
+                    or "crisperwhisper-2-small"
+                ),
+                remote_align_enabled=bool(
+                    getattr(cfg, "external_asr_align_enabled", True)
+                ),
+                fallback_local=bool(getattr(cfg, "external_ai_fallback_local", True)),
+            )
+            transcribing = True
+        except (FamilyFilterError, TranscriptBatchError, OSError) as exc:
+            transcribe_note = (
+                str(exc)
+                if isinstance(exc, FamilyFilterError)
+                else "Audio transcription unavailable right now; plan was applied."
+            )
+    return {
+        "session_id": session_id,
+        "detail": detail,
+        "transcribing": transcribing,
+        "transcribe_note": transcribe_note,
     }
 
 
@@ -570,54 +875,12 @@ class AlignWindowRequest(BaseModel):
 
 @router.post("/sessions/{session_id}/align-window")
 def align_window(session_id: str, body: AlignWindowRequest, store: StoreDep) -> dict:
-    from mkv_episode_matcher.core.config_manager import get_config_manager
-    from mkv_episode_matcher.media.family_setup import (
-        check_timing_runtime,
-        detected_timing_tools,
-    )
-
     try:
         ffmpeg = resolve_ffmpeg_path(None)
         cfg = get_config_manager().load()
-        remote_asr_url = (
-            cfg.external_asr_url
-            if cfg.external_ai_enabled
-            and cfg.external_asr_url
-            and cfg.external_asr_align_enabled
-            else None
+        remote_asr_url, timing_python, snapshot = _resolve_asr_runtime(
+            cfg, require_align=True
         )
-        python_raw = getattr(cfg, "family_timing_python", None)
-        snap_raw = getattr(cfg, "family_crisper_snapshot", None)
-        timing_python: Path | None = None
-        snapshot: Path | None = None
-        if python_raw:
-            candidate_py = Path(python_raw)
-            candidate_snap = Path(snap_raw) if snap_raw else None
-            try:
-                check_timing_runtime(candidate_py, candidate_snap)
-                timing_python = candidate_py
-                snapshot = candidate_snap
-            except FamilyFilterError:
-                if not remote_asr_url:
-                    raise
-        else:
-            tools = detected_timing_tools()
-            if tools:
-                candidate_py = Path(tools[0]["python"])
-                candidate_snap = (
-                    Path(tools[0]["snapshot"]) if tools[0].get("snapshot") else None
-                )
-                try:
-                    check_timing_runtime(candidate_py, candidate_snap)
-                    timing_python = candidate_py
-                    snapshot = candidate_snap
-                except FamilyFilterError:
-                    if not remote_asr_url:
-                        raise
-            elif not remote_asr_url:
-                raise FamilyFilterError(
-                    "Set up the isolated Family timing runtime or enable an external ASR server first"
-                )
         return store.align_window(
             session_id,
             start_ms=body.start_ms,
@@ -635,6 +898,42 @@ def align_window(session_id: str, body: AlignWindowRequest, store: StoreDep) -> 
     except (FamilyFilterError, TranscriptBatchError, OSError) as exc:
         detail = str(exc) if isinstance(exc, FamilyFilterError) else type(exc).__name__
         raise HTTPException(status_code=400, detail=detail) from None
+
+
+@router.post("/sessions/{session_id}/transcribe-audio")
+def transcribe_session_audio(session_id: str, store: StoreDep) -> dict:
+    try:
+        ffmpeg = resolve_ffmpeg_path(None)
+        cfg = get_config_manager().load()
+        remote_asr_url, timing_python, snapshot = _resolve_asr_runtime(cfg)
+        return store.start_session_audio_transcript(
+            session_id,
+            ffmpeg=ffmpeg,
+            timing_python=timing_python,
+            snapshot=snapshot,
+            remote_asr_url=remote_asr_url,
+            remote_asr_model=str(
+                getattr(cfg, "external_asr_family_model", None)
+                or "crisperwhisper-2-small"
+            ),
+            remote_align_enabled=bool(
+                getattr(cfg, "external_asr_align_enabled", True)
+            ),
+            fallback_local=bool(getattr(cfg, "external_ai_fallback_local", True)),
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Session not found") from None
+    except (FamilyFilterError, TranscriptBatchError, OSError) as exc:
+        detail = str(exc) if isinstance(exc, FamilyFilterError) else type(exc).__name__
+        raise HTTPException(status_code=400, detail=detail) from None
+
+
+@router.get("/sessions/{session_id}/transcribe-status")
+def session_transcribe_status(session_id: str, store: StoreDep) -> dict:
+    try:
+        return store.get_transcribe_status(session_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Session not found") from None
 
 
 @router.get("/sessions/{session_id}/waveform")

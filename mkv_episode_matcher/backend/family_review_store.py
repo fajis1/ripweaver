@@ -52,7 +52,7 @@ from mkv_episode_matcher.media.family_render import (
     resolve_skip_junctions,
 )
 from mkv_episode_matcher.media.family_setup import tool_environment
-from mkv_episode_matcher.media.family_words import WordTimeline
+from mkv_episode_matcher.media.family_words import WordTimeline, WordTiming
 from mkv_episode_matcher.media.handbrake import (
     HandBrakeProfile,
     _quality_for_profile,
@@ -67,6 +67,8 @@ MAX_PREVIEW_MS = 45_000
 _SESSION_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 _RENDER_LOCK = threading.Lock()
 _RENDER_JOBS: dict[str, dict] = {}
+_TRANSCRIBE_LOCK = threading.Lock()
+_TRANSCRIBE_JOBS: dict[str, dict] = {}
 
 
 def _utc_now() -> str:
@@ -1734,54 +1736,56 @@ class FamilyReviewStore:
             sorted(swallowed_ids),
         )
 
+    def _apply_override_action(
+        self, revision: FamilyRevision, action: dict
+    ) -> tuple[FamilyRevision, list[str]]:
+        decision = action.get("decision")
+        finding_id = action.get("finding_id")
+        span = (
+            Span(start_ms=action["start_ms"], end_ms=action["end_ms"])
+            if action.get("start_ms") is not None or action.get("end_ms") is not None
+            else None
+        )
+        rep_raw = action.get("replacement_text")
+        rep_text = str(rep_raw) if (decision == "mute" and rep_raw) else None
+        tr_raw = action.get("transition") if decision == "skip" else None
+        tr_val = tr_raw if tr_raw in ("cut", "dip_to_black", "dissolve") else None
+        tr_ms_raw = action.get("transition_ms") if decision == "skip" else None
+        tr_ms_val = (
+            int(tr_ms_raw) if (tr_ms_raw is not None and tr_val != "cut") else None
+        )
+        updated = revision.revise(
+            Override(
+                decision=decision,
+                finding_id=finding_id,
+                span=span,
+                replacement_text=rep_text,
+                transition=tr_val,
+                transition_ms=tr_ms_val,
+            )
+        )
+        if (
+            action.get("absorb_encompassed", True)
+            and span is not None
+            and isinstance(finding_id, str)
+            and decision in ("mute", "skip")
+        ):
+            return self._absorb_encompassed_findings(
+                revision,
+                updated,
+                keep_finding_id=finding_id,
+                target_action=decision,
+                start_ms=span.start_ms,
+                end_ms=span.end_ms,
+            )
+        return updated, []
+
     def _build_next_revision(
         self, entry: dict, revision: FamilyRevision, action: dict
     ) -> tuple[FamilyRevision | None, list[str]]:
         op = action.get("op")
         if op == "override":
-            decision = action.get("decision")
-            finding_id = action.get("finding_id")
-            span = (
-                Span(start_ms=action["start_ms"], end_ms=action["end_ms"])
-                if action.get("start_ms") is not None
-                or action.get("end_ms") is not None
-                else None
-            )
-            rep_raw = action.get("replacement_text")
-            rep_text = str(rep_raw) if (decision == "mute" and rep_raw) else None
-            tr_raw = action.get("transition") if decision == "skip" else None
-            tr_val = tr_raw if tr_raw in ("cut", "dip_to_black", "dissolve") else None
-            tr_ms_raw = action.get("transition_ms") if decision == "skip" else None
-            tr_ms_val = (
-                int(tr_ms_raw)
-                if (tr_ms_raw is not None and tr_val != "cut")
-                else None
-            )
-            updated = revision.revise(
-                Override(
-                    decision=decision,
-                    finding_id=finding_id,
-                    span=span,
-                    replacement_text=rep_text,
-                    transition=tr_val,
-                    transition_ms=tr_ms_val,
-                )
-            )
-            if (
-                action.get("absorb_encompassed", True)
-                and span is not None
-                and isinstance(finding_id, str)
-                and decision in ("mute", "skip")
-            ):
-                return self._absorb_encompassed_findings(
-                    revision,
-                    updated,
-                    keep_finding_id=finding_id,
-                    target_action=decision,
-                    start_ms=span.start_ms,
-                    end_ms=span.end_ms,
-                )
-            return updated, []
+            return self._apply_override_action(revision, action)
         if op == "restore_range":
             span = Span(start_ms=action["start_ms"], end_ms=action["end_ms"])
             return (
@@ -1810,6 +1814,8 @@ class FamilyReviewStore:
             return self._batch_override(revision, action), []
         if op == "group_findings":
             return self._group_findings(revision, action)
+        if op == "batch_add_manual":
+            return self._batch_add_manual(revision, action), []
         if op == "set_profanity":
             return self._set_profanity(revision, bool(action["include_profanity"])), []
         if op == "toggle_tier":
@@ -1987,6 +1993,286 @@ class FamilyReviewStore:
             ),
             finding_id,
         )
+
+    @staticmethod
+    def _parse_batch_manual_entry(
+        raw: object,
+        *,
+        duration: int,
+        existing: tuple[Edit, ...],
+        existing_exact: set[tuple[int, int, str]],
+        seen_new: set[tuple[int, int, str]],
+    ) -> tuple[Finding, Override | None] | None:
+        if not isinstance(raw, dict):
+            return None
+        start_ms = int(raw["start_ms"])
+        end_ms = int(raw["end_ms"])
+        if not 0 <= start_ms < end_ms <= duration:
+            raise FamilyFilterError("Batch edit span falls outside the movie")
+        edit_action = raw.get("action", "mute")
+        if edit_action not in ("mute", "skip"):
+            raise FamilyFilterError("Batch edit action must be mute or skip")
+        category: Category = raw.get("category", "profanity")
+        if category not in ("profanity", "sexual_dialogue", "sexual_scene"):
+            raise FamilyFilterError("Invalid batch edit category")
+        key = (start_ms, end_ms, edit_action)
+        if key in existing_exact or key in seen_new:
+            return None
+        already_covered = any(
+            (e.action == "skip" and e.start_ms <= start_ms and e.end_ms >= end_ms)
+            or (
+                edit_action == "mute"
+                and e.action == "mute"
+                and e.start_ms <= start_ms
+                and e.end_ms >= end_ms
+                and not raw.get("replacement_text")
+            )
+            for e in existing
+        )
+        if already_covered:
+            return None
+        seen_new.add(key)
+        finding_id = f"manual-{start_ms}-{uuid4().hex[:6]}"
+        finding = Finding(
+            finding_id=finding_id,
+            category=category,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            uncertain=False,
+        )
+        rep_raw = raw.get("replacement_text")
+        rep_text = str(rep_raw) if (edit_action == "mute" and rep_raw) else None
+        default_action = "skip" if category == "sexual_scene" else "mute"
+        override = (
+            Override(
+                decision=edit_action,
+                finding_id=finding_id,
+                span=None,
+                replacement_text=rep_text,
+            )
+            if (edit_action != default_action or rep_text is not None)
+            else None
+        )
+        return finding, override
+
+    def _batch_add_manual(
+        self, revision: FamilyRevision, action: dict
+    ) -> FamilyRevision | None:
+        raw_items = action.get("items")
+        if not isinstance(raw_items, list) or not raw_items:
+            raise FamilyFilterError("Provide one or more spans to add")
+        if len(raw_items) > 500:
+            raise FamilyFilterError("Too many batch edits (max 500)")
+        existing = effective_edits(revision)
+        existing_exact = {(e.start_ms, e.end_ms, e.action) for e in existing}
+        new_findings: list[Finding] = []
+        new_overrides: list[Override] = []
+        include_profanity = revision.include_profanity
+        seen_new: set[tuple[int, int, str]] = set()
+        for raw in raw_items:
+            parsed = self._parse_batch_manual_entry(
+                raw,
+                duration=revision.evidence.duration_ms,
+                existing=existing,
+                existing_exact=existing_exact,
+                seen_new=seen_new,
+            )
+            if parsed is None:
+                continue
+            finding, override = parsed
+            new_findings.append(finding)
+            if finding.category == "profanity":
+                include_profanity = True
+            if override is not None:
+                new_overrides.append(override)
+        if not new_findings:
+            return None
+        evidence = FamilyEvidence(
+            mode=revision.evidence.mode,
+            schema_version=revision.evidence.schema_version,
+            source_sha256=revision.evidence.source_sha256,
+            duration_ms=revision.evidence.duration_ms,
+            audio_stream_index=revision.evidence.audio_stream_index,
+            completed_categories=revision.evidence.completed_categories,
+            findings=(*revision.evidence.findings, *new_findings),
+        )
+        return FamilyRevision(
+            evidence=evidence,
+            include_profanity=include_profanity,
+            overrides=(*revision.overrides, *new_overrides),
+        )
+
+    @staticmethod
+    def _build_word_timeline_from_words(
+        words: list[TimedWord], revision: FamilyRevision
+    ) -> WordTimeline:
+        dur_sec = revision.evidence.duration_ms / 1000.0
+        prev_start = 0.0
+        timed_items: list[WordTiming] = []
+        for word in sorted(words, key=lambda w: (w.start_ms, w.end_ms)):
+            text = str(word.text).strip()
+            if not text:
+                continue
+            w_start = max(prev_start, min(dur_sec, word.start_ms / 1000.0))
+            w_end = max(w_start, min(dur_sec, word.end_ms / 1000.0))
+            prev_start = w_start
+            nyra = (
+                {"start": w_start, "end": w_end}
+                if word.aligned and w_start < w_end
+                else None
+            )
+            timed_items.append(
+                WordTiming(
+                    text=text[:512],
+                    start=w_start,
+                    end=w_end,
+                    nyraTiming=nyra,
+                )
+            )
+        return WordTimeline(
+            mode="family-filter-words",
+            schema_version=1,
+            source_sha256=revision.evidence.source_sha256,
+            duration_ms=revision.evidence.duration_ms,
+            audio_stream_index=revision.evidence.audio_stream_index,
+            words=tuple(timed_items),
+        )
+
+    def get_transcribe_status(self, session_id: str) -> dict:
+        self._entry(session_id)
+        with _TRANSCRIBE_LOCK:
+            job = _TRANSCRIBE_JOBS.get(session_id)
+            if job is None:
+                return {
+                    "status": "idle",
+                    "progress_pct": None,
+                    "stage": None,
+                    "error": None,
+                    "word_count": None,
+                }
+            return dict(job)
+
+    def start_session_audio_transcript(
+        self,
+        session_id: str,
+        *,
+        ffmpeg: Path,
+        timing_python: Path | None = None,
+        snapshot: Path | None = None,
+        remote_asr_url: str | None = None,
+        remote_asr_model: str = "crisperwhisper-2-small",
+        remote_align_enabled: bool = True,
+        fallback_local: bool = True,
+        transcriber=None,
+    ) -> dict:
+        entry = self._entry(session_id)
+        source_raw = entry.get("source_path")
+        if not source_raw or not Path(source_raw).is_file():
+            raise FamilyFilterError(
+                "Attach an existing source MKV path to generate a transcript"
+            )
+        source = Path(source_raw)
+        revision, _ = self._load_revision(entry)
+        with _TRANSCRIBE_LOCK:
+            current = _TRANSCRIBE_JOBS.get(session_id)
+            if current and current.get("status") == "running":
+                return dict(current)
+            now = _utc_now()
+            job = {
+                "status": "running",
+                "stage": "Starting fast audio transcription...",
+                "progress_pct": 0.0,
+                "error": None,
+                "word_count": None,
+                "started_at": now,
+                "updated_at": now,
+            }
+            _TRANSCRIBE_JOBS[session_id] = job
+            initial = dict(job)
+
+        def _progress(done: int, total: int) -> None:
+            pct = round(min(98.0, max(0.0, (done / max(1, total)) * 96.0)), 1)
+            with _TRANSCRIBE_LOCK:
+                if _TRANSCRIBE_JOBS.get(session_id) is job:
+                    job["stage"] = "Transcribing audio track (skipping video scan)..."
+                    job["progress_pct"] = pct
+                    job["updated_at"] = _utc_now()
+
+        def _worker() -> None:
+            error_msg: str | None = None
+            word_count: int | None = None
+            final_status = "completed"
+            try:
+                revisions_dir = Path(entry["revisions_dir"])
+                revisions_dir.mkdir(parents=True, exist_ok=True)
+                attempt_dir = revisions_dir / f"audio-tx-{uuid4().hex[:8]}"
+                attempt_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    if transcriber is not None:
+                        words = transcriber(
+                            source,
+                            attempt_dir,
+                            duration=revision.evidence.duration_ms,
+                            audio_index=revision.evidence.audio_stream_index,
+                            progress=_progress,
+                        )
+                    else:
+                        analyzer = LocalMovieAnalysis(
+                            ffmpeg=ffmpeg,
+                            timing_python=timing_python,
+                            snapshot=snapshot,
+                            environment=tool_environment(),
+                            stop=threading.Event(),
+                            remote_asr_url=remote_asr_url,
+                            remote_asr_model=remote_asr_model,
+                            remote_align_enabled=remote_align_enabled,
+                            fallback_local=fallback_local,
+                        )
+                        words = analyzer.transcribe(
+                            source,
+                            attempt_dir,
+                            duration=revision.evidence.duration_ms,
+                            audio_index=revision.evidence.audio_stream_index,
+                            progress=_progress,
+                        )
+                finally:
+                    shutil.rmtree(attempt_dir, ignore_errors=True)
+                timeline = self._build_word_timeline_from_words(words, revision)
+                words_target = revisions_dir / f"words-audio-{uuid4().hex[:6]}.json"
+                write_record(words_target, timeline, compact=True)
+                registry = self._load_registry()
+                current_entry = registry.get(session_id)
+                if current_entry is not None:
+                    current_entry["words_path"] = str(words_target)
+                    registry[session_id] = current_entry
+                    self._save_registry(registry)
+                word_count = len(timeline.words)
+            except Exception as exc:
+                final_status = "failed"
+                error_msg = (
+                    str(exc)
+                    if isinstance(exc, FamilyFilterError)
+                    else type(exc).__name__
+                )
+            with _TRANSCRIBE_LOCK:
+                _TRANSCRIBE_JOBS[session_id] = {
+                    **job,
+                    "status": final_status,
+                    "stage": (
+                        f"Transcript ready ({word_count:,} words)"
+                        if final_status == "completed" and word_count is not None
+                        else "Transcript ready"
+                        if final_status == "completed"
+                        else "Transcription failed"
+                    ),
+                    "progress_pct": 100.0 if final_status == "completed" else job["progress_pct"],
+                    "word_count": word_count,
+                    "error": error_msg,
+                    "updated_at": _utc_now(),
+                }
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return initial
 
     def _set_profanity(self, revision: FamilyRevision, include: bool) -> FamilyRevision:
         enabled_ids = {
