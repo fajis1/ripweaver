@@ -40,6 +40,7 @@ interface Config {
     automatic_family_scan?: boolean;
     family_scan_mode?: 'guided_vision' | 'coarse_to_fine' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
     family_advisory_search_enabled?: boolean;
+    family_angelfin_enabled?: boolean;
     family_dtdd_enabled?: boolean;
     doesthedogdie_api_key?: string;
     family_coarse_step_seconds?: number;
@@ -1434,17 +1435,33 @@ const SettingsView: React.FC<SettingsViewProps> = ({
                                     <option value="0">Advisory cues only (skip coarse net in Guided mode)</option>
                                 </select>
                             </label>
-                            <div className="border-t border-[var(--border-color)] pt-2.5 text-xs text-[var(--text-muted)]">
-                                <span className="font-medium text-white">AngelFin community filters:</span>{' '}
-                                You can import AngelFin JSON filter files per movie inside{' '}
-                                <strong className="text-white">Family Review → Queue → Scene hints</strong>.{' '}
-                                <a href="https://angelfin.app" target="_blank" rel="noopener noreferrer" className="text-indigo-300 underline hover:text-white">
-                                    angelfin.app
-                                </a>
-                                {' · '}
-                                <a href="https://angelfin.media" target="_blank" rel="noopener noreferrer" className="text-indigo-300 underline hover:text-white">
-                                    angelfin.media →
-                                </a>
+                            <div className="space-y-1.5 border-t border-[var(--border-color)] pt-2.5 text-xs text-[var(--text-muted)]">
+                                <label className="block text-sm text-white">
+                                    <input
+                                        type="checkbox"
+                                        className="mr-2.5"
+                                        checked={Boolean(config.family_angelfin_enabled)}
+                                        onChange={(event) => handleChange('family_angelfin_enabled', event.target.checked)}
+                                    />
+                                    <span className="font-medium">Allow AngelFin Community Registry lookup (Title/Year only, no API key needed)</span>
+                                </label>
+                                <p className="leading-relaxed">
+                                    Automatically matches the closest edition runtime, widens ±padding for minor Blu-ray vs. streaming offsets,
+                                    and drops timestamps if the cut differs by more than 3 minutes (still keeping scene cues and IMDb/TMDB IDs).
+                                    You can also paste a <code className="text-cyan-200">flt_…</code> Filter ID or URL inside{' '}
+                                    <strong className="text-white">Family Review → Queue → Scene hints</strong>.{' '}
+                                    <a href="https://angelfin.media" target="_blank" rel="noopener noreferrer" className="text-indigo-300 underline hover:text-white">
+                                        angelfin.media →
+                                    </a>
+                                    {' · '}
+                                    <a href="https://angelfin.app" target="_blank" rel="noopener noreferrer" className="text-indigo-300 underline hover:text-white">
+                                        angelfin.app
+                                    </a>
+                                    {' · '}
+                                    <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer" className="text-[var(--text-muted)] underline hover:text-white">
+                                        CC-BY-4.0
+                                    </a>
+                                </p>
                             </div>
                         </div>
                         <p className="text-xs text-[var(--text-muted)]">Runs locally after RipWeaver verifies and identifies the main feature. You can turn it off for a disc from its drive card during the rip.</p>

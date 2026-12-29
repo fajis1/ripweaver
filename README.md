@@ -49,7 +49,8 @@ installed vs missing and print the exact commands for your OS. See
 > for title-only Parents Guide lookup),
 > [DoesTheDogDie](https://www.doesthedogdie.com/account/api/terms?next=%2Fprofile)
 (free trigger API key — accept terms → profile; Powered by [DoesTheDogDie.com](https://www.doesthedogdie.com)),
-> [AngelFin](https://angelfin.media) (community filter JSON import), and
+> [AngelFin](https://angelfin.media) (automatic lookup, `flt_…` ID / URL fetch,
+> or JSON import — CC-BY-4.0, no API key needed), and
 > [NudeNet](https://github.com/notAI-tech/NudeNet) (1-click local CPU Vision
 > Scout pre-filter).
 

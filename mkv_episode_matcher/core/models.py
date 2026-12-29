@@ -136,6 +136,7 @@ class Config(BaseModel):
         "audio_only",
     ] = "balanced"
     family_advisory_search_enabled: bool = False
+    family_angelfin_enabled: bool = False
     family_dtdd_enabled: bool = False
     family_coarse_step_seconds: int = Field(default=12, ge=0, le=60)
     family_guided_window_pad_seconds: int = Field(default=150, ge=30, le=600)

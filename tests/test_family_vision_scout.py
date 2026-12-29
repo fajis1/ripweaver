@@ -16,10 +16,15 @@ from mkv_episode_matcher.core.credentials import CREDENTIAL_SPECS
 from mkv_episode_matcher.core.external_ai import ExternalAIError
 from mkv_episode_matcher.media.family_advisory import (
     MovieAdvisory,
+    angelfin_document_to_advisory,
+    extract_angelfin_reference,
     extract_angelfin_work_ids,
+    fetch_angelfin_filter_document,
+    lookup_movie_advisory_angelfin,
     lookup_movie_advisory_dtdd,
     merge_advisories,
     parse_angelfin_and_timestamp_hints,
+    slug_to_title_year,
 )
 from mkv_episode_matcher.media.family_local_analysis import (
     LocalMovieAnalysis,
@@ -627,6 +632,280 @@ def test_resolve_guided_advisory_passes_angelfin_work_ids_to_dtdd():
     assert dtdd_mock.call_args.kwargs["tmdb_id"] == 4321
     assert cues == ("Beach scene",)
     assert direct == ((70_000, 140_000),)
+
+
+def test_dtdd_matches_sexually_assaulted_and_objectified_topics():
+    def fake_get(url, **_kw):
+        if url.endswith("/api/v3/items"):
+            return _FakeResp(
+                200, [{"id": 99, "releaseYear": 2009, "itemTypeName": "Movie"}]
+            )
+        if url.endswith("/ratings"):
+            return _FakeResp(200, [])
+        return _FakeResp(
+            200,
+            {
+                "topicItemStats": [
+                    {
+                        "topicId": 182,
+                        "yesSum": 10,
+                        "noSum": 0,
+                        "numComments": 0,
+                        "topicName": "someone is sexually assaulted",
+                    },
+                    {
+                        "topicId": 276,
+                        "yesSum": 17,
+                        "noSum": 0,
+                        "numComments": 0,
+                        "topicName": "someone is sexually objectified",
+                    },
+                ]
+            },
+        )
+
+    adv = lookup_movie_advisory_dtdd(
+        "Example", 2009, api_key="dtdd-key", get=fake_get
+    )
+    assert adv.sex_nudity_severity == "severe"
+    assert "someone is sexually assaulted" in adv.scene_cues
+    assert "someone is sexually objectified" in adv.scene_cues
+
+
+def test_extract_angelfin_reference_and_slug_to_title_year():
+    assert extract_angelfin_reference("flt_ok429u4un244mv6jocx9hca1") == (
+        "flt_ok429u4un244mv6jocx9hca1",
+        None,
+    )
+    assert extract_angelfin_reference(
+        "https://angelfin.media/filters/flt_ok429u4un244mv6jocx9hca1?tab=entries"
+    ) == ("flt_ok429u4un244mv6jocx9hca1", None)
+    assert extract_angelfin_reference(
+        "https://angelfin.media/movies/transformers-revenge-of-the-fallen-2009"
+    ) == (None, "transformers-revenge-of-the-fallen-2009")
+    assert extract_angelfin_reference('{"entries": []}') == (None, None)
+    assert slug_to_title_year("transformers-revenge-of-the-fallen-2009") == (
+        "transformers revenge of the fallen",
+        2009,
+    )
+
+
+def test_fetch_angelfin_filter_document_and_runtime_guard():
+    sample_doc = {
+        "schemaVersion": 1,
+        "filterId": "flt_abc123456789",
+        "meta": {"author": {"displayName": "community"}, "license": "CC-BY-4.0"},
+        "work": {
+            "title": "Transformers: Revenge of the Fallen",
+            "year": 2009,
+            "imdbId": "tt1055369",
+            "tmdbId": 8373,
+            "mediaType": "movie",
+        },
+        "edition": {"name": "Streaming cut", "runtimeMs": 8_994_000},
+        "entries": [
+            {
+                "startMs": 100_000,
+                "endMs": 120_000,
+                "category": "sexNudity",
+                "subcategory": "partial-nudity",
+                "recommendedAction": "skip",
+                "label": "Bedroom shot",
+            }
+        ],
+    }
+    calls: list[dict] = []
+
+    def fake_get(url, params=None, headers=None, timeout=None, allow_redirects=None):
+        calls.append({"url": url, "params": params, "allow_redirects": allow_redirects})
+        if url.endswith("/download"):
+            return _FakeResp(200, sample_doc)
+        if params == {"q": "Transformers Revenge of the Fallen"}:
+            return _FakeResp(200, {"items": [], "total": 0})
+        return _FakeResp(
+            200,
+            {
+                "items": [
+                    {
+                        "filterId": "flt_wrong123456",
+                        "mediaType": "movie",
+                        "work": {"title": "Transformers", "year": 2007},
+                        "edition": {"runtimeMs": 8_601_000},
+                        "counts": {"mute": 99, "skip": 109},
+                    },
+                    {
+                        "filterId": "flt_abc123456789",
+                        "mediaType": "movie",
+                        "work": {
+                            "title": "Transformers: Revenge of the Fallen",
+                            "year": 2009,
+                        },
+                        "edition": {"runtimeMs": 8_994_000},
+                        "counts": {"mute": 92, "skip": 82},
+                    },
+                ]
+            },
+        )
+
+    doc, raw = fetch_angelfin_filter_document(
+        title="Transformers Revenge of the Fallen",
+        year=2009,
+        duration_ms=9_004_000,
+        get=fake_get,
+    )
+    assert doc is not None and raw is not None
+    assert calls[-1]["url"].endswith("/filters/flt_abc123456789/download")
+    assert all(c["allow_redirects"] is False for c in calls)
+
+    # Small 10s Blu-ray offset widens pad from 30s -> 40s
+    adv_ok, meta_ok = angelfin_document_to_advisory(doc, duration_ms=9_004_000)
+    assert meta_ok["runtime_mismatch"] is False
+    assert adv_ok.direct_windows == ((60_000, 160_000),)
+    assert adv_ok.scene_cues == ("Bedroom shot",)
+    assert meta_ok["author"] == "community"
+    assert meta_ok["license"] == "CC-BY-4.0"
+
+    # Large >3min cut mismatch drops windows but keeps cues & IDs
+    adv_cut, meta_cut = angelfin_document_to_advisory(doc, duration_ms=9_400_000)
+    assert meta_cut["runtime_mismatch"] is True
+    assert adv_cut.direct_windows == ()
+    assert adv_cut.scene_cues == ("Bedroom shot",)
+    assert meta_cut["imdb_id"] == "tt1055369"
+    assert meta_cut["tmdb_id"] == 8373
+
+    # Direct lookup helper by filter_id skips search
+    calls.clear()
+    adv_dir, ids_dir = lookup_movie_advisory_angelfin(
+        "Ignored", filter_id="flt_abc123456789", get=fake_get
+    )
+    assert len(calls) == 1
+    assert calls[0]["url"].endswith("/filters/flt_abc123456789/download")
+    assert ids_dir == ("tt1055369", 8373)
+    assert adv_dir.source == "angelfin"
+
+
+def test_resolve_guided_advisory_fetches_angelfin_and_forwards_ids_to_dtdd():
+    cfg = SimpleNamespace(
+        family_angelfin_enabled=True,
+        family_dtdd_enabled=True,
+        family_advisory_search_enabled=False,
+        gemini_model="gemini-3.6-flash",
+        gemini_fallback_models=(),
+    )
+    env = SimpleNamespace(
+        doesthedogdie_api_key="dtdd-key",
+        gemini_primary_api_key=None,
+        gemini_paid_api_key=None,
+    )
+    with (
+        patch(
+            "mkv_episode_matcher.backend.family_scan.load_environment_settings",
+            return_value=env,
+        ),
+        patch(
+            "mkv_episode_matcher.backend.family_scan.lookup_movie_advisory_angelfin",
+            return_value=(
+                MovieAdvisory(
+                    sex_nudity_severity="moderate",
+                    scene_cues=("Dorm shot",),
+                    direct_windows=((50_000, 120_000),),
+                    source="angelfin",
+                ),
+                ("tt1055369", 8373),
+            ),
+        ) as af_mock,
+        patch(
+            "mkv_episode_matcher.backend.family_scan.lookup_movie_advisory_dtdd",
+            return_value=MovieAdvisory(
+                sex_nudity_severity="severe",
+                scene_cues=("someone is sexually assaulted",),
+                source="doesthedogdie",
+            ),
+        ) as dtdd_mock,
+    ):
+        cues, severity, direct = _resolve_guided_advisory(
+            cfg,
+            effective_mode="guided_vision",
+            scene_hints="flt_abc123456789",
+            display_title="Transformers Revenge of the Fallen (2009)",
+            duration_ms=8_994_000,
+            progress_callback=None,
+        )
+    assert af_mock.called
+    assert af_mock.call_args.kwargs["filter_id"] == "flt_abc123456789"
+    assert dtdd_mock.called
+    assert dtdd_mock.call_args.kwargs["imdb_id"] == "tt1055369"
+    assert dtdd_mock.call_args.kwargs["tmdb_id"] == 8373
+    assert severity == "severe"
+    assert direct == ((50_000, 120_000),)
+    assert "Dorm shot" in cues
+    assert "someone is sexually assaulted" in cues
+
+
+def test_fetch_family_queue_angelfin_route(tmp_path: Path):
+    from mkv_episode_matcher.backend.routers import family as family_router
+    from mkv_episode_matcher.disc.orchestration_store import OrchestrationStore
+    from tests.test_orchestration_store import _preview
+
+    store = OrchestrationStore(tmp_path / "orchestration.db")
+    preview, _report, _output_root = _preview(tmp_path)
+    job = store.create_job(preview, idempotency_key="angelfin-fetch-job-0001")
+    fp = "0123456789abcdef"
+    media_id = f"Movie--disc-01-{fp}-title-000"
+    store.register_family_scan_inputs(job.job_id, ((fp, media_id),))
+
+    sample_doc = {
+        "schemaVersion": 1,
+        "filterId": "flt_abc123456789",
+        "meta": {"author": {"displayName": "tester"}, "license": "CC-BY-4.0"},
+        "work": {
+            "title": "Example Film",
+            "year": 2009,
+            "imdbId": "tt1234567",
+            "tmdbId": 55,
+            "mediaType": "movie",
+        },
+        "edition": {"name": "Streaming cut", "runtimeMs": 7_200_000},
+        "entries": [
+            {
+                "startMs": 100_000,
+                "endMs": 120_000,
+                "category": "sexNudity",
+                "subcategory": "partial-nudity",
+                "recommendedAction": "skip",
+                "label": "Brief shot",
+            }
+        ],
+    }
+    raw_json = json.dumps(sample_doc)
+    fake_cfg = SimpleNamespace(
+        automatic_family_scan=True,
+        family_scan_mode="guided_vision",
+    )
+    fake_pipeline = SimpleNamespace(get=lambda _mid: (_ for _ in ()).throw(KeyError()))
+    with (
+        patch.object(family_router, "get_orchestration_store", return_value=store),
+        patch.object(family_router, "get_pipeline_queue_store", return_value=fake_pipeline),
+        patch.object(
+            family_router,
+            "get_config_manager",
+            return_value=SimpleNamespace(load=lambda: fake_cfg),
+        ),
+        patch(
+            "mkv_episode_matcher.media.family_advisory.fetch_angelfin_filter_document",
+            return_value=(sample_doc, raw_json),
+        ) as fetch_mock,
+    ):
+        resp = family_router.fetch_family_queue_angelfin(
+            job.job_id,
+            media_id,
+            family_router.FetchAngelFinRequest(reference="flt_abc123456789"),
+        )
+    assert fetch_mock.call_args.kwargs["filter_id"] == "flt_abc123456789"
+    assert resp["fetched"] is True
+    assert resp["total_entries"] == 1
+    assert resp["license"] == "CC-BY-4.0"
+    assert store.get_family_scene_hints(job.job_id, media_id) == raw_json
 
 
 def test_tool_catalog_includes_local_vision_scout_and_isolated_worker(tmp_path: Path):

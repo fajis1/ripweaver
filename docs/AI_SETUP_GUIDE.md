@@ -155,9 +155,12 @@ If the user wants automated profanity/scene review:
      <https://www.doesthedogdie.com/api/3.0#quick-start>) and save it in
      **Settings → Family Planning** (stored only in local `.env`). Powered by
      [DoesTheDogDie.com](https://www.doesthedogdie.com).
-   - **AngelFin community filters (offline import):** Download filter JSONs from
-     <https://angelfin.media> (plugin home: <https://angelfin.app>) and import
-     them per movie inside **Family Review → Queue → Scene hints**.
+   - **AngelFin community filters (no API key required, CC-BY-4.0):** Enable
+     automatic lookup in **Settings → Family Planning**, paste a `flt_…` ID or
+     <https://angelfin.media> URL and click **Fetch from AngelFin**, or import a
+     downloaded JSON inside **Family Review → Queue → Scene hints** (plugin
+     home: <https://angelfin.app>). RipWeaver compares `edition.runtimeMs`
+     against your MKV duration before applying timestamps.
    - **Local Vision Scout (NudeNet ONNX CPU, ~25 MB):** Click **Install Local
      Vision Scout (NudeNet CPU)** inside **Settings → Family Planning**
      (`family_vision_scout_cpu`) for a lightweight isolated CPU pre-filter.

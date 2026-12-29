@@ -145,6 +145,10 @@ class UpdateQueueSceneHintsRequest(BaseModel):
     scene_hints: str | None = Field(default=None, max_length=256000)
 
 
+class FetchAngelFinRequest(BaseModel):
+    reference: str | None = Field(default=None, max_length=512)
+
+
 @router.get("/queue")
 def list_family_queue(store: StoreDep) -> dict[str, object]:
     cfg = get_config_manager().load()
@@ -200,6 +204,7 @@ def list_family_queue(store: StoreDep) -> dict[str, object]:
             "advisory_search_enabled": bool(
                 getattr(cfg, "family_advisory_search_enabled", False)
             ),
+            "angelfin_enabled": bool(getattr(cfg, "family_angelfin_enabled", False)),
             "dtdd_enabled": bool(getattr(cfg, "family_dtdd_enabled", False)),
             "coarse_step_seconds": int(getattr(cfg, "family_coarse_step_seconds", 12)),
             "automatic_processing_enabled": bool(cfg.automatic_processing_enabled),
@@ -270,6 +275,83 @@ def update_family_queue_scene_hints(
     return {
         "updated": True,
         "scene_hints": jobs.get_family_scene_hints(job_id, media_id),
+    }
+
+
+@router.post("/queue/{job_id}/{media_id}/fetch-angelfin")
+def fetch_family_queue_angelfin(
+    job_id: str,
+    media_id: str,
+    body: FetchAngelFinRequest,
+) -> dict[str, object]:
+    from mkv_episode_matcher.media.family_advisory import (
+        FamilyAdvisoryError,
+        angelfin_document_to_advisory,
+        extract_angelfin_reference,
+        fetch_angelfin_filter_document,
+        sanitize_title_for_advisory,
+        slug_to_title_year,
+    )
+
+    cfg = get_config_manager().load()
+    jobs = get_orchestration_store()
+    pipeline = get_pipeline_queue_store()
+    rows = jobs.list_family_scan_queue(
+        default=bool(cfg.automatic_family_scan),
+        default_mode=str(getattr(cfg, "family_scan_mode", "balanced")),
+    )
+    match = next(
+        (
+            row
+            for row in rows
+            if str(row["job_id"]) == job_id and str(row["media_id"]) == media_id
+        ),
+        None,
+    )
+    if match is None:
+        raise HTTPException(status_code=404, detail="Family queue item not found")
+
+    raw_ref = (body.reference or "").strip()
+    if raw_ref and re.search(r"(?i)(?:[a-z]:\\|\\\\)", raw_ref):
+        raise HTTPException(
+            status_code=400, detail="AngelFin reference must not contain local paths"
+        )
+    ref_filter_id, ref_slug = extract_angelfin_reference(raw_ref)
+    if ref_slug:
+        query_title, query_year = slug_to_title_year(ref_slug)
+    elif raw_ref and not ref_filter_id:
+        query_title, query_year = sanitize_title_for_advisory(raw_ref)
+    else:
+        query_title, query_year = sanitize_title_for_advisory(
+            _queue_display_title(pipeline, media_id)
+        )
+
+    try:
+        doc, raw_json = fetch_angelfin_filter_document(
+            filter_id=ref_filter_id,
+            title=query_title or None,
+            year=query_year,
+        )
+    except FamilyAdvisoryError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from None
+    if doc is None or raw_json is None:
+        raise HTTPException(
+            status_code=404,
+            detail="No matching AngelFin filter found. Try pasting a flt_... ID or angelfin.media URL.",
+        )
+
+    try:
+        ok = jobs.set_family_scene_hints(job_id, media_id, raw_json)
+    except RipError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    if not ok:
+        raise HTTPException(status_code=404, detail="Family queue item not found")
+
+    _adv, meta = angelfin_document_to_advisory(doc)
+    return {
+        "fetched": True,
+        **meta,
+        "scene_hints": raw_json,
     }
 
 

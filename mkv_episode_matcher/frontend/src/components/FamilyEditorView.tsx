@@ -58,6 +58,7 @@ interface FamilyQueueWorkerStatus {
   automatic_family_scan: boolean;
   default_scan_mode?: 'guided_vision' | 'coarse_to_fine' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
   advisory_search_enabled?: boolean;
+  angelfin_enabled?: boolean;
   dtdd_enabled?: boolean;
   coarse_step_seconds?: number;
   automatic_processing_enabled: boolean;
@@ -453,6 +454,67 @@ function FamilyEditorView() {
       await loadQueue();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not save scene hints.');
+    } finally {
+      setQueueBusyKey(null);
+    }
+  };
+
+  const handleFetchAngelFin = async (
+    item: FamilyQueueItem,
+    referenceText: string,
+  ) => {
+    const key = `${item.job_id}:${item.media_id}`;
+    setQueueBusyKey(key);
+    setError(null);
+    setStatusNote(null);
+    try {
+      const trimmed = referenceText.trim();
+      const bodyRef = trimmed && !trimmed.startsWith('{') && !trimmed.startsWith('[')
+        ? trimmed
+        : null;
+      const res = await fetch(
+        `/family/queue/${encodeURIComponent(item.job_id)}/${encodeURIComponent(item.media_id)}/fetch-angelfin`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reference: bodyRef }),
+        },
+      );
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(
+          typeof payload.detail === 'string'
+            ? payload.detail
+            : 'Could not fetch AngelFin filter.',
+        );
+      }
+      if (typeof payload.scene_hints === 'string') {
+        setHintsDraftByItem((prev) => ({ ...prev, [key]: payload.scene_hints }));
+      }
+      const title =
+        typeof payload.title === 'string' && payload.title.trim()
+          ? payload.title.trim()
+          : item.display_title;
+      const edition =
+        typeof payload.edition_name === 'string' && payload.edition_name.trim()
+          ? ` · ${payload.edition_name.trim()}`
+          : '';
+      const entryCount =
+        typeof payload.total_entries === 'number' ? `${payload.total_entries} entries` : 'filter';
+      const author =
+        typeof payload.author === 'string' && payload.author.trim()
+          ? ` by ${payload.author.trim()}`
+          : '';
+      const license =
+        typeof payload.license === 'string' && payload.license.trim()
+          ? ` (${payload.license.trim()})`
+          : ' (CC-BY-4.0)';
+      setStatusNote(
+        `Fetched AngelFin ${entryCount} for ${title}${edition}${author}${license}.`,
+      );
+      await loadQueue();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not fetch AngelFin filter.');
     } finally {
       setQueueBusyKey(null);
     }
@@ -1021,6 +1083,16 @@ function FamilyEditorView() {
                 Powered by DoesTheDogDie.com
               </a>
             )}
+            {queueWorker?.angelfin_enabled && (
+              <a
+                href="https://angelfin.media"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[11px] text-indigo-300 underline hover:text-white"
+              >
+                Filters via AngelFin (CC-BY-4.0)
+              </a>
+            )}
           </div>
           <div className="flex items-center gap-2">
             <button
@@ -1242,7 +1314,7 @@ function FamilyEditorView() {
                                   [itemKey]: event.target.value,
                                 }))
                               }
-                              placeholder="Parents Guide bullets, MM:SS-MM:SS ranges, or AngelFin filter JSON — works 100% offline"
+                              placeholder="Parents Guide bullets, MM:SS-MM:SS ranges, flt_... ID, angelfin.media URL, or AngelFin filter JSON"
                               className="w-full rounded bg-[var(--bg-primary)] border border-[var(--border-color)] px-2 py-1 text-[11px] text-white"
                             />
                             <div className="flex flex-wrap items-center gap-2">
@@ -1258,6 +1330,19 @@ function FamilyEditorView() {
                                 }
                               >
                                 Save Hints
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusyItem}
+                                className="btn btn-secondary text-[11px] py-0.5 px-2"
+                                onClick={() =>
+                                  void handleFetchAngelFin(
+                                    item,
+                                    hintsDraftByItem[itemKey] ?? item.scene_hints ?? '',
+                                  )
+                                }
+                              >
+                                Fetch from AngelFin
                               </button>
                               <label className="btn btn-secondary text-[11px] py-0.5 px-2 cursor-pointer">
                                 Import AngelFin JSON…

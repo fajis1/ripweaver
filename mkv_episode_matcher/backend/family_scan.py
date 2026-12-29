@@ -21,13 +21,16 @@ from mkv_episode_matcher.core.environment import load_environment_settings
 from mkv_episode_matcher.disc.orchestration_store import OrchestrationStore
 from mkv_episode_matcher.media.family_advisory import (
     MovieAdvisory,
+    extract_angelfin_reference,
     extract_angelfin_work_ids,
+    lookup_movie_advisory_angelfin,
     lookup_movie_advisory_dtdd,
     lookup_movie_advisory_gemini,
     merge_advisories,
     merge_intervals,
     parse_angelfin_and_timestamp_hints,
     sanitize_title_for_advisory,
+    slug_to_title_year,
 )
 from mkv_episode_matcher.media.family_filter import (
     FamilyEvidence,
@@ -523,6 +526,50 @@ def _resolve_fallback_timing_runtime(config) -> tuple[Path | None, Path | None]:
     return None, None
 
 
+def _maybe_lookup_angelfin(
+    config,
+    *,
+    scene_hints: str | None,
+    clean_title: str,
+    release_year: int | None,
+    imdb_id: str | None,
+    tmdb_id: int | None,
+    duration_ms: int | None,
+    progress_callback: Callable[[str, float], None] | None,
+) -> tuple[MovieAdvisory | None, str | None, int | None]:
+    ref_filter_id, ref_slug = extract_angelfin_reference(scene_hints)
+    stripped_hints = (scene_hints or "").strip()
+    has_inline_json = stripped_hints.startswith(("{", "["))
+    should_lookup = bool(ref_filter_id or ref_slug) or (
+        bool(getattr(config, "family_angelfin_enabled", False))
+        and not has_inline_json
+        and bool(clean_title)
+    )
+    if not should_lookup:
+        return None, imdb_id, tmdb_id
+    query_title, query_year = (
+        slug_to_title_year(ref_slug) if ref_slug else (clean_title, release_year)
+    )
+    if progress_callback is not None:
+        progress_callback(
+            "Looking up AngelFin community filter (title & year only)…",
+            3.2,
+        )
+    try:
+        af_adv, (af_imdb, af_tmdb) = lookup_movie_advisory_angelfin(
+            query_title,
+            query_year,
+            filter_id=ref_filter_id,
+            imdb_id=imdb_id,
+            tmdb_id=tmdb_id,
+            duration_ms=duration_ms,
+        )
+        return af_adv, imdb_id or af_imdb, tmdb_id or af_tmdb
+    except Exception as exc:
+        logger.warning("AngelFin lookup skipped safely: {}", type(exc).__name__)
+        return None, imdb_id, tmdb_id
+
+
 def _resolve_guided_advisory(
     config,
     *,
@@ -543,15 +590,35 @@ def _resolve_guided_advisory(
         source=(
             "angelfin"
             if direct_windows and not manual_cues
-            else ("combined" if direct_windows and manual_cues else ("manual_hints" if manual_cues else "none"))
+            else (
+                "combined"
+                if direct_windows and manual_cues
+                else ("manual_hints" if manual_cues else "none")
+            )
         ),
     )
     clean_title, release_year = (
         sanitize_title_for_advisory(display_title) if display_title else ("", None)
     )
-    if not clean_title:
-        return combined.scene_cues, combined.sex_nudity_severity, tuple(direct_windows)
     imdb_id, tmdb_id = extract_angelfin_work_ids(scene_hints)
+    af_adv, imdb_id, tmdb_id = _maybe_lookup_angelfin(
+        config,
+        scene_hints=scene_hints,
+        clean_title=clean_title,
+        release_year=release_year,
+        imdb_id=imdb_id,
+        tmdb_id=tmdb_id,
+        duration_ms=duration_ms,
+        progress_callback=progress_callback,
+    )
+    if af_adv is not None:
+        combined = merge_advisories(combined, af_adv)
+    if not clean_title and not (imdb_id or tmdb_id):
+        merged_only = merge_intervals(
+            list(direct_windows) + list(combined.direct_windows),
+            max_end=duration_ms,
+        )
+        return combined.scene_cues, combined.sex_nudity_severity, tuple(merged_only)
     env = load_environment_settings()
     if bool(getattr(config, "family_dtdd_enabled", False)) and env.doesthedogdie_api_key:
         if progress_callback is not None:
@@ -572,7 +639,11 @@ def _resolve_guided_advisory(
         except Exception as exc:
             logger.warning("DoesTheDogDie lookup skipped safely: {}", type(exc).__name__)
     gemini_key = env.gemini_primary_api_key or env.gemini_paid_api_key
-    if bool(getattr(config, "family_advisory_search_enabled", False)) and gemini_key:
+    if (
+        bool(getattr(config, "family_advisory_search_enabled", False))
+        and gemini_key
+        and clean_title
+    ):
         if progress_callback is not None:
             progress_callback(
                 "Looking up movie advisory cues (title & year only)…",

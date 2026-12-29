@@ -22,17 +22,28 @@ from mkv_episode_matcher.media.gemini_failover import (
 
 GENERATE_CONTENT_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 DTDD_BASE_URL = "https://www.doesthedogdie.com/api/v3"
+ANGELFIN_REGISTRY_BASE_URL = "https://angelfin.media/api/registry/v1"
+_ANGELFIN_MAX_DOC_CHARS = 256_000
+_ANGELFIN_FILTER_ID_RE = re.compile(r"\b(flt_[A-Za-z0-9]{8,48})\b")
+_ANGELFIN_FILTER_URL_RE = re.compile(
+    r"https?://(?:www\.)?angelfin\.media/filters/(flt_[A-Za-z0-9]{8,48})(?:[/?#]|$)",
+    re.IGNORECASE,
+)
+_ANGELFIN_MOVIE_SLUG_RE = re.compile(
+    r"https?://(?:www\.)?angelfin\.media/movies/([a-z0-9][a-z0-9-]{1,120})(?:[/?#]|$)",
+    re.IGNORECASE,
+)
 AdvisorySeverity = Literal["none", "mild", "moderate", "severe", "unknown"]
 AdvisorySource = Literal[
     "gemini_search", "doesthedogdie", "angelfin", "manual_hints", "combined", "none"
 ]
 _IMDB_ID_RE = re.compile(r"^tt\d{6,10}$")
 _DTDD_SEX_TOPIC_RE = re.compile(
-    r"(?i)\b(?:nudity|nude|sex|sexual|topless|lingerie|underwear|erotic|"
+    r"(?i)\b(?:nudity|nude|sex|sexual(?:ly)?|topless|lingerie|underwear|erotic|"
     r"make\s+out|making\s+out|assault|rape|explicit)\b"
 )
 _DTDD_SEVERE_TOPIC_RE = re.compile(
-    r"(?i)\b(?:explicit|rape|sexual\s+assault|full\s+frontal|graphic\s+sex)\b"
+    r"(?i)\b(?:explicit|rape|sexual(?:ly)?\s+assault(?:ed)?|full\s+frontal|graphic\s+sex)\b"
 )
 _ANGELFIN_KEEP_CAT_RE = re.compile(
     r"(?i)(?:nudity|nude|sex|sexual|suggestive|immodest|sensual|romance|"
@@ -646,6 +657,379 @@ def _parse_angelfin_json(
                 cue_texts.append(val.strip())
                 break
     return merge_intervals(raw_windows, max_end=duration_ms), _sanitize_cues(cue_texts)
+
+
+def extract_angelfin_reference(
+    raw_text: str | None,
+) -> tuple[str | None, str | None]:
+    """Extract (filter_id, movie_slug) from a pasted AngelFin ID or URL."""
+    if not raw_text or not isinstance(raw_text, str):
+        return None, None
+    stripped = raw_text.strip()
+    if not stripped or stripped.startswith(("{", "[")):
+        return None, None
+    url_filter = _ANGELFIN_FILTER_URL_RE.search(stripped)
+    if url_filter:
+        return url_filter.group(1), None
+    bare_filter = _ANGELFIN_FILTER_ID_RE.search(stripped)
+    if bare_filter:
+        return bare_filter.group(1), None
+    movie_url = _ANGELFIN_MOVIE_SLUG_RE.search(stripped)
+    if movie_url:
+        return None, movie_url.group(1).lower()
+    return None, None
+
+
+def slug_to_title_year(slug: str) -> tuple[str, int | None]:
+    """Convert an angelfin.media movie slug into (title, optional_year)."""
+    cleaned = slug.replace("-", " ").replace("_", " ").strip()
+    return sanitize_title_for_advisory(cleaned)
+
+
+def _norm_title_words(text: str) -> set[str]:
+    return {tok.casefold() for tok in _WORD_RE.findall(text) if tok}
+
+
+def _match_angelfin_title_year(
+    work: dict[str, object],
+    *,
+    target_words: set[str],
+    target_year: int | None,
+) -> tuple[int, int] | None:
+    item_words = _norm_title_words(str(work.get("title") or ""))
+    if not target_words or not item_words:
+        return None
+    if item_words == target_words:
+        title_score = 3
+    else:
+        union = len(item_words | target_words)
+        if len(target_words) >= 2 and union > 0 and (len(item_words & target_words) / union) >= 0.75:
+            title_score = 2
+        else:
+            return None
+    item_year = work.get("year")
+    valid_year = (
+        item_year
+        if isinstance(item_year, int) and not isinstance(item_year, bool)
+        else None
+    )
+    if target_year is None or valid_year is None:
+        return title_score, 0
+    if valid_year == target_year:
+        return title_score, 2
+    if abs(valid_year - target_year) <= 1:
+        return title_score, 1
+    return None
+
+
+def _score_angelfin_candidate(
+    item: object,
+    *,
+    target_words: set[str],
+    target_year: int | None,
+    exact_id_query: bool,
+    duration_ms: int | None,
+) -> tuple[int, int, int, int] | None:
+    if not isinstance(item, dict):
+        return None
+    filter_id = item.get("filterId")
+    if not isinstance(filter_id, str) or not _ANGELFIN_FILTER_ID_RE.fullmatch(filter_id):
+        return None
+    if str(item.get("mediaType") or "movie").casefold() != "movie":
+        return None
+    work = item.get("work") if isinstance(item.get("work"), dict) else {}
+    if exact_id_query:
+        title_score, year_bonus = 3, 0
+    else:
+        matched = _match_angelfin_title_year(
+            work, target_words=target_words, target_year=target_year
+        )
+        if matched is None:
+            return None
+        title_score, year_bonus = matched
+    edition = item.get("edition") if isinstance(item.get("edition"), dict) else {}
+    ed_rt = edition.get("runtimeMs")
+    rt_score = (
+        -abs(ed_rt - duration_ms)
+        if (
+            isinstance(duration_ms, int)
+            and duration_ms > 0
+            and isinstance(ed_rt, int)
+            and not isinstance(ed_rt, bool)
+            and ed_rt > 0
+        )
+        else 0
+    )
+    counts = item.get("counts") if isinstance(item.get("counts"), dict) else {}
+    skip_c = counts.get("skip") if isinstance(counts.get("skip"), int) else 0
+    mute_c = counts.get("mute") if isinstance(counts.get("mute"), int) else 0
+    return (title_score, year_bonus, rt_score, skip_c + mute_c)
+
+
+def _select_best_angelfin_item(
+    items: object,
+    *,
+    target_title: str,
+    target_year: int | None,
+    exact_id_query: bool,
+    duration_ms: int | None,
+) -> dict[str, object] | None:
+    if not isinstance(items, list):
+        return None
+    target_words = _norm_title_words(target_title)
+    best_item: dict[str, object] | None = None
+    best_key: tuple[int, int, int, int] | None = None
+    for item in items:
+        key = _score_angelfin_candidate(
+            item,
+            target_words=target_words,
+            target_year=target_year,
+            exact_id_query=exact_id_query,
+            duration_ms=duration_ms,
+        )
+        if key is not None and (best_key is None or key > best_key):
+            best_key = key
+            best_item = item  # type: ignore[assignment]
+    return best_item
+
+
+def _angelfin_search_param_candidates(
+    *,
+    safe_imdb: str,
+    tmdb_id: int | None,
+    safe_title: str,
+) -> list[tuple[dict[str, str], bool]]:
+    if _IMDB_ID_RE.fullmatch(safe_imdb):
+        return [({"imdbId": safe_imdb}, True)]
+    if isinstance(tmdb_id, int) and not isinstance(tmdb_id, bool) and tmdb_id > 0:
+        return [({"tmdbId": str(tmdb_id)}, True)]
+    if not safe_title:
+        return []
+    queries: list[str] = [safe_title]
+    words = safe_title.split()
+    if len(words) >= 3:
+        tail = " ".join(words[1:])
+        if len(tail) >= 4 and tail not in queries:
+            queries.append(tail)
+    if len(words) >= 2 and len(words[0]) >= 4 and words[0] not in queries:
+        queries.append(words[0])
+    return [({"q": q}, False) for q in queries]
+
+
+def _download_angelfin_filter(
+    filter_id: str,
+    *,
+    headers: dict[str, str],
+    get: Callable,
+    timeout: tuple[float, float],
+) -> tuple[dict[str, object], str]:
+    try:
+        resp = get(
+            f"{ANGELFIN_REGISTRY_BASE_URL}/filters/{filter_id}/download",
+            params={"format": "angelfin-json"},
+            headers=headers,
+            timeout=timeout,
+            allow_redirects=False,
+        )
+    except requests.RequestException as exc:
+        raise FamilyAdvisoryError("AngelFin filter download request failed") from exc
+    if resp.status_code != 200:
+        raise FamilyAdvisoryError(
+            f"AngelFin filter download failed (HTTP {resp.status_code})"
+        )
+    raw_text = getattr(resp, "text", None)
+    try:
+        doc = resp.json()
+    except ValueError as exc:
+        raise FamilyAdvisoryError("AngelFin filter JSON was malformed") from exc
+    if not isinstance(doc, dict):
+        raise FamilyAdvisoryError("AngelFin filter JSON must be an object")
+    entries = doc.get("entries")
+    segments = doc.get("segments")
+    if not isinstance(entries, list) and not isinstance(segments, list):
+        raise FamilyAdvisoryError("AngelFin filter JSON is missing entries")
+    if isinstance(raw_text, str) and raw_text.strip():
+        serialized = raw_text.strip()
+    else:
+        serialized = json.dumps(doc, ensure_ascii=False)
+    if len(serialized) > _ANGELFIN_MAX_DOC_CHARS:
+        raise FamilyAdvisoryError("AngelFin filter document exceeds size limit")
+    return doc, serialized
+
+
+def fetch_angelfin_filter_document(
+    *,
+    filter_id: str | None = None,
+    title: str | None = None,
+    year: int | None = None,
+    imdb_id: str | None = None,
+    tmdb_id: int | None = None,
+    duration_ms: int | None = None,
+    get: Callable = requests.get,
+    timeout: tuple[float, float] = (5.0, 20.0),
+) -> tuple[dict[str, object] | None, str | None]:
+    """Fetch a public CC-BY-4.0 AngelFin v1 filter document without credentials."""
+    headers = {"Accept": "application/json", "User-Agent": "RipWeaver/1.4"}
+    if filter_id and _ANGELFIN_FILTER_ID_RE.fullmatch(filter_id.strip()):
+        return _download_angelfin_filter(
+            filter_id.strip(), headers=headers, get=get, timeout=timeout
+        )
+    safe_imdb = imdb_id.strip() if isinstance(imdb_id, str) else ""
+    safe_title, inferred_year = (
+        sanitize_title_for_advisory(title) if isinstance(title, str) else ("", None)
+    )
+    effective_year = year if year is not None else inferred_year
+    candidates = _angelfin_search_param_candidates(
+        safe_imdb=safe_imdb, tmdb_id=tmdb_id, safe_title=safe_title
+    )
+    for params, exact_id_query in candidates:
+        try:
+            resp = get(
+                f"{ANGELFIN_REGISTRY_BASE_URL}/filters",
+                params=params,
+                headers=headers,
+                timeout=timeout,
+                allow_redirects=False,
+            )
+        except requests.RequestException as exc:
+            raise FamilyAdvisoryError("AngelFin registry search failed") from exc
+        if resp.status_code != 200:
+            raise FamilyAdvisoryError(
+                f"AngelFin registry search failed (HTTP {resp.status_code})"
+            )
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise FamilyAdvisoryError("AngelFin registry JSON was malformed") from exc
+        items = payload.get("items") if isinstance(payload, dict) else payload
+        best = _select_best_angelfin_item(
+            items,
+            target_title=safe_title,
+            target_year=effective_year,
+            exact_id_query=exact_id_query,
+            duration_ms=duration_ms,
+        )
+        if best is not None:
+            matched_id = str(best["filterId"])
+            return _download_angelfin_filter(
+                matched_id, headers=headers, get=get, timeout=timeout
+            )
+    return None, None
+
+
+def angelfin_document_to_advisory(
+    doc: dict[str, object],
+    *,
+    duration_ms: int | None = None,
+    base_pad_ms: int = 30_000,
+    max_runtime_delta_ms: int = 180_000,
+) -> tuple[MovieAdvisory, dict[str, object]]:
+    """Convert an AngelFin v1 document to (MovieAdvisory, metadata) with runtime guard."""
+    work = doc.get("work") if isinstance(doc.get("work"), dict) else {}
+    edition = doc.get("edition") if isinstance(doc.get("edition"), dict) else {}
+    meta = doc.get("meta") if isinstance(doc.get("meta"), dict) else {}
+    author_obj = meta.get("author") if isinstance(meta.get("author"), dict) else {}
+    raw_entries = doc.get("entries")
+    if not isinstance(raw_entries, list):
+        raw_entries = doc.get("segments") if isinstance(doc.get("segments"), list) else []
+
+    raw_ed_rt = edition.get("runtimeMs")
+    edition_runtime_ms = (
+        raw_ed_rt
+        if isinstance(raw_ed_rt, int) and not isinstance(raw_ed_rt, bool) and raw_ed_rt > 0
+        else None
+    )
+    runtime_delta_ms: int | None = None
+    runtime_mismatch = False
+    effective_pad_ms = max(0, base_pad_ms)
+    if edition_runtime_ms is not None and isinstance(duration_ms, int) and duration_ms > 0:
+        runtime_delta_ms = abs(edition_runtime_ms - duration_ms)
+        if runtime_delta_ms > max_runtime_delta_ms:
+            runtime_mismatch = True
+        else:
+            effective_pad_ms = min(120_000, max(0, base_pad_ms) + runtime_delta_ms)
+
+    windows, cues = _parse_angelfin_json(
+        doc, duration_ms=duration_ms, pad_ms=effective_pad_ms
+    )
+    if runtime_mismatch:
+        windows = []
+
+    raw_imdb = work.get("imdbId")
+    imdb_id = (
+        raw_imdb.strip()
+        if isinstance(raw_imdb, str) and _IMDB_ID_RE.fullmatch(raw_imdb.strip())
+        else None
+    )
+    raw_tmdb = work.get("tmdbId")
+    tmdb_id = (
+        raw_tmdb
+        if isinstance(raw_tmdb, int) and not isinstance(raw_tmdb, bool) and raw_tmdb > 0
+        else None
+    )
+    raw_year = work.get("year")
+    year = (
+        raw_year
+        if isinstance(raw_year, int) and not isinstance(raw_year, bool)
+        else None
+    )
+    metadata: dict[str, object] = {
+        "filter_id": str(doc.get("filterId") or "") or None,
+        "title": str(work.get("title") or "") or None,
+        "year": year,
+        "imdb_id": imdb_id,
+        "tmdb_id": tmdb_id,
+        "edition_name": str(edition.get("name") or "") or None,
+        "edition_runtime_ms": edition_runtime_ms,
+        "runtime_delta_ms": runtime_delta_ms,
+        "runtime_mismatch": runtime_mismatch,
+        "total_entries": len(raw_entries),
+        "kept_windows": len(windows),
+        "author": str(author_obj.get("displayName") or "") or None,
+        "license": str(meta.get("license") or "CC-BY-4.0"),
+    }
+    adv = MovieAdvisory(
+        sex_nudity_severity="moderate" if (windows or cues) else "unknown",
+        scene_cues=cues,
+        direct_windows=tuple(windows),
+        source="angelfin",
+    )
+    return adv, metadata
+
+
+def lookup_movie_advisory_angelfin(
+    title: str,
+    year: int | None = None,
+    *,
+    filter_id: str | None = None,
+    imdb_id: str | None = None,
+    tmdb_id: int | None = None,
+    duration_ms: int | None = None,
+    pad_ms: int = 30_000,
+    get: Callable = requests.get,
+    timeout: tuple[float, float] = (5.0, 20.0),
+) -> tuple[MovieAdvisory, tuple[str | None, int | None]]:
+    """Query AngelFin Community Registry v1 and return (MovieAdvisory, (imdb_id, tmdb_id))."""
+    doc, _raw = fetch_angelfin_filter_document(
+        filter_id=filter_id,
+        title=title,
+        year=year,
+        imdb_id=imdb_id,
+        tmdb_id=tmdb_id,
+        duration_ms=duration_ms,
+        get=get,
+        timeout=timeout,
+    )
+    if doc is None:
+        return MovieAdvisory(), (imdb_id, tmdb_id)
+    adv, meta = angelfin_document_to_advisory(
+        doc, duration_ms=duration_ms, base_pad_ms=pad_ms
+    )
+    resolved_imdb = str(meta["imdb_id"]) if meta.get("imdb_id") else imdb_id
+    resolved_tmdb = (
+        int(meta["tmdb_id"]) if isinstance(meta.get("tmdb_id"), int) else tmdb_id
+    )
+    return adv, (resolved_imdb, resolved_tmdb)
 
 
 def _hms_to_ms(hours: str | None, minutes: str, seconds: str) -> int:

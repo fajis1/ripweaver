@@ -114,7 +114,7 @@ const WhatsNewModal: React.FC<WhatsNewModalProps> = ({
                 rel="noopener noreferrer"
                 className="text-indigo-300 underline hover:text-white"
               >
-                AngelFin Filters ↗
+                AngelFin Filters (CC-BY-4.0, no key) ↗
               </a>
             </div>
           </div>
