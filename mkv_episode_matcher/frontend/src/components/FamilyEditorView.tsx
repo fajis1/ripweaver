@@ -2508,6 +2508,12 @@ function FamilyEditorView() {
               onPan={handlePan}
               onFitSelection={() => setViewWindow(windowAround(draftRange.start_ms, draftRange.end_ms, detail.session.duration_ms))}
               onSelectWord={handleSelectWord}
+              onSelectFinding={(fid) => {
+                const found = detail.findings.find((f) => f.finding_id === fid);
+                if (found) {
+                  focusRange(found.effective_start_ms, found.effective_end_ms, found.finding_id);
+                }
+              }}
             />
 
             {/* Unified Action Bar */}

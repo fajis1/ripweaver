@@ -42,6 +42,7 @@ interface FamilyTimelineProps {
   onPan: (deltaMs: number) => void;
   onFitSelection: () => void;
   onSelectWord: (wordIndex: number, shiftKey: boolean) => void;
+  onSelectFinding?: (findingId: string) => void;
 }
 
 type DragState =
@@ -88,6 +89,7 @@ function FamilyTimeline({
   onPan,
   onFitSelection,
   onSelectWord,
+  onSelectFinding,
 }: FamilyTimelineProps) {
   const trackRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -239,7 +241,7 @@ function FamilyTimeline({
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
         <div className="flex items-center gap-2">
           <span className="font-medium text-cyan-200">{draftLabel}</span>
-          <span>Drag cyan edges to trim, drag box to slide, click ruler/waveform to seek</span>
+          <span>Click any A/V bar to select it, drag cyan edges to trim, click waveform to seek</span>
         </div>
         <div className="flex items-center gap-1">
           <button type="button" className="px-2 py-0.5 rounded bg-[var(--bg-tertiary)] hover:bg-slate-600 text-white" onClick={() => onPan(-Math.round(spanMs * 0.4))}>← Pan</button>
@@ -337,15 +339,22 @@ function FamilyTimeline({
                     ? 'bg-sky-400/80 text-slate-950'
                     : 'bg-amber-400/85 text-slate-950';
               return (
-                <div
+                <button
                   key={item.finding_id}
+                  type="button"
+                  title={`${item.modality.toUpperCase()} (${formatTick(item.start_ms)}–${formatTick(item.end_ms)}) — click to select`}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSelectFinding?.(item.finding_id);
+                  }}
                   style={{ left: `${x0}px`, width: `${w}px` }}
-                  className={`pointer-events-none absolute top-0 h-3.5 rounded-b-sm flex items-center justify-center text-[9px] font-bold leading-none ${barClass} ${
-                    willSwallow ? 'ring-1 ring-white shadow' : ''
-                  }`}
+                  className={`absolute top-0 z-20 h-4 rounded-b-sm flex items-center justify-center text-[9px] font-bold leading-none transition hover:brightness-125 ${
+                    onSelectFinding ? 'cursor-pointer' : 'pointer-events-none'
+                  } ${barClass} ${willSwallow ? 'ring-1 ring-white shadow' : ''}`}
                 >
                   {w >= 16 ? (item.modality === 'video' ? 'V' : 'A') : null}
-                </div>
+                </button>
               );
             })}
 
@@ -354,21 +363,21 @@ function FamilyTimeline({
             <div
               style={{ left: `${draftX0}px`, width: `${draftW}px` }}
               onPointerDown={(e) => startHandleDrag(e, 'move')}
-              className={`absolute top-0 bottom-0 border-2 border-cyan-300 bg-cyan-400/15 ${
+              className={`absolute top-0 bottom-0 z-10 border-2 border-cyan-300 bg-cyan-400/15 ${
                 dragMode === 'move' ? 'cursor-grabbing' : 'cursor-grab'
               }`}
             >
               <div
                 onPointerDown={(e) => startHandleDrag(e, 'start')}
                 title="Drag left edge to trim start"
-                className="absolute -left-1.5 top-0 bottom-0 w-3 bg-cyan-300/90 hover:bg-white rounded-l cursor-ew-resize flex items-center justify-center"
+                className="absolute -left-1.5 top-0 bottom-0 z-30 w-3 bg-cyan-300/90 hover:bg-white rounded-l cursor-ew-resize flex items-center justify-center"
               >
                 <div className="w-0.5 h-6 bg-slate-900/70 rounded" />
               </div>
               <div
                 onPointerDown={(e) => startHandleDrag(e, 'end')}
                 title="Drag right edge to trim end"
-                className="absolute -right-1.5 top-0 bottom-0 w-3 bg-cyan-300/90 hover:bg-white rounded-r cursor-ew-resize flex items-center justify-center"
+                className="absolute -right-1.5 top-0 bottom-0 z-30 w-3 bg-cyan-300/90 hover:bg-white rounded-r cursor-ew-resize flex items-center justify-center"
               >
                 <div className="w-0.5 h-6 bg-slate-900/70 rounded" />
               </div>
