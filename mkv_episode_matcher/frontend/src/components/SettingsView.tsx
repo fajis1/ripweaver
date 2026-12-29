@@ -55,7 +55,7 @@ interface Config {
     family_timing_python?: string;
     family_crisper_snapshot?: string;
     family_audio_mute_mode?: 'full' | 'stem';
-    family_surround_mute_mode?: 'center_only' | 'full_mix';
+    family_surround_mute_mode?: 'front_lcr' | 'full_mix' | 'center_only';
     family_audio_fade_ms?: number;
     family_skip_transition?: 'cut' | 'dip_to_black' | 'dissolve';
     family_skip_transition_ms?: number;
@@ -1572,12 +1572,13 @@ const SettingsView: React.FC<SettingsViewProps> = ({
                                         <label className="block">
                                             <span className="text-xs text-[var(--text-muted)]">Surround Track Strategy</span>
                                             <select
-                                                value={config.family_surround_mute_mode || 'center_only'}
+                                                value={config.family_surround_mute_mode || 'front_lcr'}
                                                 onChange={(event) => handleChange('family_surround_mute_mode', event.target.value)}
                                                 className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
                                             >
-                                                <option value="center_only">Center channel only (fastest, preserves surrounds)</option>
-                                                <option value="full_mix">All non-LFE channels (if dialogue bleeds)</option>
+                                                <option value="front_lcr">Front L + Center + R (recommended — catches panned dialogue)</option>
+                                                <option value="full_mix">All non-LFE channels (safest if dialogue echoes in surrounds)</option>
+                                                <option value="center_only">Center channel only (fastest, misses L/R panned voices)</option>
                                             </select>
                                         </label>
                                         <label className="block">

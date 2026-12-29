@@ -194,7 +194,7 @@ class Config(BaseModel):
     external_speech_replace_url: str | None = None
     external_speech_replace_model: str = "f5-tts-v1"
     family_audio_mute_mode: Literal["full", "stem"] = "stem"
-    family_surround_mute_mode: Literal["center_only", "full_mix"] = "center_only"
+    family_surround_mute_mode: Literal["front_lcr", "full_mix", "center_only"] = "front_lcr"
     family_audio_fade_ms: int = Field(default=20, ge=10, le=50)
     family_skip_transition: Literal["cut", "dip_to_black", "dissolve"] = "cut"
     family_skip_transition_ms: int = Field(default=500, ge=100, le=2000)

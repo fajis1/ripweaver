@@ -26,7 +26,7 @@ from mkv_episode_matcher.core.external_ai import (
 from mkv_episode_matcher.media.family_filter import Edit, FamilyFilterError
 
 AudioMuteMode = Literal["full", "stem"]
-SurroundMuteMode = Literal["center_only", "full_mix"]
+SurroundMuteMode = Literal["front_lcr", "full_mix", "center_only"]
 MAX_STRETCH_RATIO = 1.15
 MIN_STRETCH_RATIO = 1.0 / MAX_STRETCH_RATIO
 DEFAULT_FADE_MS = 20
@@ -604,6 +604,8 @@ def _channel_groups_for_slice(
         return (tuple(range(layout.channels)),)
     if surround_mode == "center_only" and layout.fc_index is not None:
         return ((layout.fc_index,),)
+    if surround_mode == "front_lcr" and layout.fc_index is not None and layout.channels >= 3:
+        return ((0, 1), (layout.fc_index,))
     return layout.non_lfe_groups
 
 
@@ -621,12 +623,12 @@ def _separate_and_remix_slices(
     layout = resolve_layout_spec(channels, channel_layout)
     groups = _channel_groups_for_slice(layout, options.surround_mode)
     batch_inputs: list[tuple[np.ndarray, int]] = []
-    batch_meta: list[tuple[PaddedMuteWindow, tuple[int, ...]]] = []
-    for win in windows:
+    batch_meta: list[tuple[int, tuple[int, ...]]] = []
+    for win_idx, win in enumerate(windows):
         win_audio = raw_data[win.packed_offset : win.packed_end, :]
         for group in groups:
             batch_inputs.append((win_audio[:, list(group)], sample_rate))
-            batch_meta.append((win, group))
+            batch_meta.append((win_idx, group))
     if progress_callback is not None:
         progress_callback(
             f"Separating vocals ({len(batch_inputs)} slice(s), "
@@ -637,21 +639,33 @@ def _separate_and_remix_slices(
     if len(separated) != len(batch_meta):
         raise FamilyFilterError("Stem separator returned an unexpected batch count")
 
-    output_data = raw_data.copy()
-    for (voc_raw, inst_raw, stem_sr), (win, group) in zip(
+    # Assemble full-channel stems per window first so word_replacer runs ONCE per window.
+    window_stems: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    for win in windows:
+        win_orig = raw_data[win.packed_offset : win.packed_end, :]
+        window_stems.append((
+            win_orig,
+            np.zeros_like(win_orig, dtype=np.float32),
+            win_orig.copy().astype(np.float32, copy=True),
+        ))
+    for (voc_raw, inst_raw, stem_sr), (win_idx, group) in zip(
         separated, batch_meta, strict=True
     ):
-        orig_group = raw_data[win.packed_offset : win.packed_end, list(group)]
-        voc_fit = resample_and_fit(
+        win = windows[win_idx]
+        _, voc_buf, inst_buf = window_stems[win_idx]
+        voc_buf[:, list(group)] = resample_and_fit(
             voc_raw, stem_sr, sample_rate, win.length, target_channels=len(group)
         )
-        inst_fit = resample_and_fit(
+        inst_buf[:, list(group)] = resample_and_fit(
             inst_raw, stem_sr, sample_rate, win.length, target_channels=len(group)
         )
+
+    output_data = raw_data.copy()
+    for win, (win_orig, voc_buf, inst_buf) in zip(windows, window_stems, strict=True):
         mixed = apply_ramped_vocal_mute(
-            voc_fit,
-            inst_fit,
-            orig_group,
+            voc_buf,
+            inst_buf,
+            win_orig,
             list(win.mutes),
             sample_rate,
             fade_ms=options.fade_ms,
@@ -659,7 +673,7 @@ def _separate_and_remix_slices(
             word_replacer=options.word_replacer,
             window_start_sample=win.start_sample,
         )
-        output_data[win.packed_offset : win.packed_end, list(group)] = mixed
+        output_data[win.packed_offset : win.packed_end, :] = mixed
     return output_data
 
 

@@ -1188,12 +1188,27 @@ def _build_stem_options(cfg, *, revision=None, words=None, ffmpeg: Path | None =
 
     return StemAudioOptions(
         mode="stem",
-        surround_mode=getattr(cfg, "family_surround_mute_mode", "center_only"),
+        surround_mode=getattr(cfg, "family_surround_mute_mode", "front_lcr"),
         fade_ms=int(getattr(cfg, "family_audio_fade_ms", 20)),
         separator=build_default_separator(cfg),
         word_replacer=word_replacer,
         fallback_to_full_mute=True,
     )
+
+
+class UpdateSurroundModeRequest(BaseModel):
+    surround_mute_mode: Literal["front_lcr", "full_mix", "center_only"]
+
+
+@router.put("/settings/surround-mode")
+def update_surround_mute_mode(body: UpdateSurroundModeRequest) -> dict[str, str]:
+    manager = get_config_manager()
+    cfg = manager.load()
+    updated = cfg.model_copy(
+        update={"family_surround_mute_mode": body.surround_mute_mode}
+    )
+    manager.save(updated)
+    return {"surround_mute_mode": body.surround_mute_mode}
 
 
 @router.post("/sessions/{session_id}/suggest-replacements")

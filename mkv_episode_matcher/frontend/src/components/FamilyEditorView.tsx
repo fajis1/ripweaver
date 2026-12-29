@@ -32,6 +32,7 @@ interface FamilySessionSummary {
   archived?: boolean;
   default_skip_transition?: 'cut' | 'dip_to_black' | 'dissolve';
   default_skip_transition_ms?: number;
+  surround_mute_mode?: 'front_lcr' | 'full_mix' | 'center_only';
 }
 
 interface FamilyQueueItem {
@@ -2533,9 +2534,34 @@ function FamilyEditorView() {
     return state;
   };
 
+  const handleSurroundModeChange = async (nextMode: 'front_lcr' | 'full_mix' | 'center_only') => {
+    try {
+      const res = await fetch('/family/settings/surround-mode', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ surround_mute_mode: nextMode }),
+      });
+      if (!res.ok) throw new Error('Could not update surround mute mode.');
+      setDetail((prev) =>
+        prev
+          ? { ...prev, session: { ...prev.session, surround_mute_mode: nextMode } }
+          : prev,
+      );
+      const label =
+        nextMode === 'front_lcr'
+          ? 'Front L+C+R'
+          : nextMode === 'full_mix'
+            ? 'All Non-LFE'
+            : 'Center Only';
+      setStatusNote(`Switched surround mute to ${label} — refreshing preview…`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not update surround mute mode.');
+    }
+  };
+
   const previewUrl =
     detail && detail.session.has_source_preview && previewWindow
-      ? `/family/sessions/${encodeURIComponent(detail.session.session_id)}/preview?start_ms=${previewWindow.start_ms}&end_ms=${previewWindow.end_ms}&mode=${previewMode}&rev=${previewMode === 'edited' ? `${detail.session.revision_sha256.slice(0, 8)}-${detail.session.default_skip_transition ?? 'cut'}-${detail.session.default_skip_transition_ms ?? 500}` : 'orig'}`
+      ? `/family/sessions/${encodeURIComponent(detail.session.session_id)}/preview?start_ms=${previewWindow.start_ms}&end_ms=${previewWindow.end_ms}&mode=${previewMode}&rev=${previewMode === 'edited' ? `${detail.session.revision_sha256.slice(0, 8)}-${detail.session.default_skip_transition ?? 'cut'}-${detail.session.default_skip_transition_ms ?? 500}-${detail.session.surround_mute_mode ?? 'front_lcr'}` : 'orig'}`
       : null;
 
   useEffect(() => {
@@ -3831,10 +3857,27 @@ function FamilyEditorView() {
                       {activeSuggestions.original_syllables} syl · {activeSuggestions.duration_ms} ms · {activeSuggestions.inferred_role}
                     </span>
                   )}
+                  <label className="ml-auto inline-flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                    <span>Surround:</span>
+                    <select
+                      value={detail?.session.surround_mute_mode ?? 'front_lcr'}
+                      onChange={(e) =>
+                        void handleSurroundModeChange(
+                          e.target.value as 'front_lcr' | 'full_mix' | 'center_only',
+                        )
+                      }
+                      title="Which surround channels to run vocal-stem muting on (Front L+C+R stops voices panned into L/R)"
+                      className="rounded bg-[var(--bg-primary)] border border-[var(--border-color)] px-1.5 py-0.5 text-[11px] text-white"
+                    >
+                      <option value="front_lcr">Front L+C+R</option>
+                      <option value="full_mix">All Non-LFE</option>
+                      <option value="center_only">Center Only</option>
+                    </select>
+                  </label>
                   <button
                     type="button"
                     disabled={replaceBusy}
-                    className="ml-auto px-2 py-0.5 rounded bg-[var(--bg-tertiary)] text-cyan-200 hover:bg-slate-600 disabled:opacity-50"
+                    className="px-2 py-0.5 rounded bg-[var(--bg-tertiary)] text-cyan-200 hover:bg-slate-600 disabled:opacity-50"
                     onClick={() => void fetchSuggestions(activeId, draftRange.start_ms, draftRange.end_ms, true)}
                   >
                     {replaceBusy ? 'Thinking…' : 'More AI ideas'}

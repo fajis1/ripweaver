@@ -1641,9 +1641,13 @@ class FamilyReviewStore:
             summary["default_skip_transition_ms"] = int(
                 getattr(cfg, "family_skip_transition_ms", 500)
             )
+            summary["surround_mute_mode"] = str(
+                getattr(cfg, "family_surround_mute_mode", "front_lcr")
+            )
         except Exception:
             summary["default_skip_transition"] = "cut"
             summary["default_skip_transition_ms"] = 500
+            summary["surround_mute_mode"] = "front_lcr"
         return {
             "session": summary,
             "words": words_out,
@@ -2697,9 +2701,20 @@ class FamilyReviewStore:
                     "detail": detail[:240] or "Fell back to vocal-stem mute",
                     "outcomes": list(outcomes),
                 }
+            surround_mode = (
+                str(getattr(stem_options, "surround_mode", "front_lcr"))
+                if stem_options is not None
+                else "front_lcr"
+            )
+            if surround_mode == "center_only":
+                mode_detail = "Vocal-stem mute (Center only — switch to Front L+C+R if voice bleeds)"
+            elif surround_mode == "full_mix":
+                mode_detail = "Vocal-stem mute (All non-LFE, music & SFX kept)"
+            else:
+                mode_detail = "Vocal-stem mute (Front L+C+R, music & SFX kept)"
             return {
                 "audio_mode": "stem_mute",
-                "detail": "Vocal-stem mute (music & SFX kept)",
+                "detail": mode_detail,
                 "outcomes": [],
             }
         if has_mute:

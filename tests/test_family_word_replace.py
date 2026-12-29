@@ -1049,3 +1049,104 @@ def test_configured_word_replacer_explicit_voice_ref_and_preview_cache_key(tmp_p
         "s1", digest="a" * 64, start_ms=4000, end_ms=6000, mode="edited", edits=edits, stem_options=opts_b
     )
     assert key_a != key_b
+
+
+def test_six_channel_word_replace_collapses_mono_24k_caps_10s_and_pans():
+    sr = 48_000
+    n = sr * 14  # 14s window (> 10s cap)
+    t = np.arange(n, dtype=np.float32) / sr
+    # Speech panned across FR (ch1) and FC (ch2); FL/LFE/SL/SR silent.
+    voc = np.zeros((n, 6), dtype=np.float32)
+    voc[:, 1] = 0.20 * np.sin(2 * np.pi * 220 * t)
+    voc[:, 2] = 0.20 * np.sin(2 * np.pi * 220 * t)
+    inst = np.zeros((n, 6), dtype=np.float32)
+    inst[:, 0] = 0.05 * np.sin(2 * np.pi * 880 * t)
+    orig = voc + inst
+
+    captured_wav: list[tuple[int, int]] = []
+
+    def _fake_remote(_url, wav_bytes, **_kw):
+        arr, got_sr = sf.read(io.BytesIO(wav_bytes), dtype="float32", always_2d=True)
+        captured_wav.append((arr.shape[1], got_sr))
+        assert arr.shape[0] <= 10 * 24_000 + 2
+        # Return shorter natural word (0.68x of 200ms = 136ms)
+        synth = (0.25 * np.sin(2 * np.pi * 440 * np.arange(int(0.136 * 24_000)) / 24_000))[:, None]
+        return _wav_bytes(synth, 24_000)
+
+    spec = SpanReplacementSpec(
+        start_ms=7000, end_ms=7200, replacement_text="tail", ref_text="hello world"
+    )
+    replacer = ConfiguredWordReplacer(
+        [spec], remote_url="http://127.0.0.1:11444", remote_fn=_fake_remote
+    )
+    mutes = [(7 * sr, int(7.2 * sr))]
+    mixed = apply_ramped_vocal_mute(voc, inst, orig, mutes, sr, word_replacer=replacer)
+
+    assert captured_wav == [(1, 24_000)]
+    assert replacer.last_outcomes[0]["used_replacement"] is True
+    assert "natural fit 0.68×" in str(replacer.last_outcomes[0]["reason"])
+    # Check spatial panning: FR (ch1) and FC (ch2) both carry replacement energy, FL (ch0) only has inst.
+    mid_s, mid_e = int(7.08 * sr), int(7.12 * sr)
+    rms_ch0 = float(np.sqrt(np.mean(np.square(mixed[mid_s:mid_e, 0]))))
+    rms_ch1 = float(np.sqrt(np.mean(np.square(mixed[mid_s:mid_e, 1]))))
+    rms_ch2 = float(np.sqrt(np.mean(np.square(mixed[mid_s:mid_e, 2]))))
+    assert rms_ch0 < 0.05
+    assert rms_ch1 > 0.10 and rms_ch2 > 0.10
+    assert abs(rms_ch1 - rms_ch2) < 0.03
+
+
+def test_word_replace_rejects_too_short_and_surfaces_remote_error():
+    from mkv_episode_matcher.core.external_ai import ExternalAIError
+
+    sr = 16_000
+    n = sr * 6
+    t = np.arange(n, dtype=np.float32) / sr
+    voc = (0.3 * np.sin(2 * np.pi * 220 * t))[:, None]
+    inst = np.zeros_like(voc)
+    spec = SpanReplacementSpec(
+        start_ms=2500, end_ms=3000, replacement_text="tail", ref_text="hello world"
+    )
+    mutes = [(int(2.5 * sr), int(3.0 * sr))]
+
+    # Too short (< 0.40x) falls back
+    tiny = (0.3 * np.sin(2 * np.pi * 440 * np.arange(int(0.15 * sr)) / sr))[:, None]
+    tiny_rep = ConfiguredWordReplacer(
+        [spec],
+        remote_url="http://127.0.0.1:11444",
+        remote_fn=lambda *_a, **_kw: _wav_bytes(tiny, sr),
+    )
+    apply_ramped_vocal_mute(voc, inst, voc.copy(), mutes, sr, word_replacer=tiny_rep)
+    assert tiny_rep.last_outcomes[0]["used_replacement"] is False
+    assert "0.40–1.15×" in str(tiny_rep.last_outcomes[0]["reason"])
+
+    # ExternalAIError detail surfaces in reason
+    def _http_422(*_a, **_kw):
+        raise ExternalAIError("External server returned HTTP 422")
+
+    err_rep = ConfiguredWordReplacer(
+        [spec], remote_url="http://127.0.0.1:11444", remote_fn=_http_422
+    )
+    apply_ramped_vocal_mute(voc, inst, voc.copy(), mutes, sr, word_replacer=err_rep)
+    assert err_rep.last_outcomes[0]["used_replacement"] is False
+    assert "HTTP 422" in str(err_rep.last_outcomes[0]["reason"])
+
+
+def test_update_surround_mute_mode_route():
+    from mkv_episode_matcher.core.models import Config
+
+    cfg = Config()
+    saved: list[Config] = []
+
+    class _FakeMgr:
+        def load(self):
+            return cfg
+
+        def save(self, updated):
+            saved.append(updated)
+
+    with patch.object(family_router, "get_config_manager", return_value=_FakeMgr()):
+        resp = family_router.update_surround_mute_mode(
+            family_router.UpdateSurroundModeRequest(surround_mute_mode="front_lcr")
+        )
+    assert resp == {"surround_mute_mode": "front_lcr"}
+    assert saved and saved[0].family_surround_mute_mode == "front_lcr"

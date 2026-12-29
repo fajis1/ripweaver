@@ -720,3 +720,77 @@ def test_pick_stems_prefers_parenthetical_tags_over_model_name(tmp_path):
     got_voc, got_inst = _pick_stems([inst.name, voc.name], tmp_path)
     assert got_voc == voc
     assert got_inst == inst
+
+
+def test_front_lcr_groups_and_runs_word_replacer_once_per_window():
+    from mkv_episode_matcher.media.family_audio_stem import (
+        PaddedMuteWindow,
+        _channel_groups_for_slice,
+        _separate_and_remix_slices,
+        resolve_layout_spec,
+    )
+
+    layout_51 = resolve_layout_spec(6, "5.1(side)")
+    assert _channel_groups_for_slice(layout_51, "front_lcr") == ((0, 1), (2,))
+    assert _channel_groups_for_slice(layout_51, "center_only") == ((2,),)
+    assert _channel_groups_for_slice(layout_51, "full_mix") == ((0, 1), (2,), (4, 5))
+
+    layout_71 = resolve_layout_spec(8, "7.1")
+    assert _channel_groups_for_slice(layout_71, "front_lcr") == ((0, 1), (2,))
+
+    sr = 48_000
+    n = sr * 2
+    t = np.arange(n, dtype=np.float32) / sr
+    raw = np.zeros((n, 6), dtype=np.float32)
+    raw[:, 0] = 0.2 * np.sin(2.0 * math.pi * 1000.0 * t)
+    raw[:, 1] = 0.3 * np.sin(2.0 * math.pi * 1000.0 * t) + 0.2 * np.sin(
+        2.0 * math.pi * 250.0 * t
+    )
+    raw[:, 2] = 0.35 * np.sin(2.0 * math.pi * 1000.0 * t) + 0.2 * np.sin(
+        2.0 * math.pi * 250.0 * t
+    )
+    raw[:, 3] = 0.2 * np.sin(2.0 * math.pi * 60.0 * t)  # LFE untouched
+    raw[:, 4] = 0.2 * np.sin(2.0 * math.pi * 700.0 * t)  # SL untouched
+    raw[:, 5] = 0.2 * np.sin(2.0 * math.pi * 800.0 * t)  # SR untouched
+
+    calls: list[tuple[int, int]] = []
+
+    class _CountingReplacer:
+        def replace_span(self, ctx):
+            calls.append((ctx.vocals.shape[1], ctx.mute_end - ctx.mute_start))
+            return None
+
+    win = PaddedMuteWindow(
+        start_sample=0,
+        end_sample=n,
+        mutes=((round(0.8 * sr), round(1.2 * sr)),),
+        packed_offset=0,
+    )
+    out = _separate_and_remix_slices(
+        raw,
+        [win],
+        sample_rate=sr,
+        channels=6,
+        channel_layout="5.1(side)",
+        options=StemAudioOptions(
+            mode="stem",
+            surround_mode="front_lcr",
+            separator=_BandSplitSeparator(),
+            word_replacer=_CountingReplacer(),
+        ),
+        progress_callback=None,
+    )
+    # Called exactly ONCE per window with full 6-channel vocals array.
+    assert len(calls) == 1
+    assert calls[0][0] == 6
+    s0, s1 = round(0.9 * sr), round(1.1 * sr)
+    # FL, FR, FC all muted in vocal band while music stays intact.
+    assert _tone_band_rms(out[s0:s1, 0], sr, 1000.0) < 0.02
+    assert _tone_band_rms(out[s0:s1, 1], sr, 1000.0) < 0.02
+    assert _tone_band_rms(out[s0:s1, 2], sr, 1000.0) < 0.02
+    assert _tone_band_rms(out[s0:s1, 1], sr, 250.0) > 0.16
+    assert _tone_band_rms(out[s0:s1, 2], sr, 250.0) > 0.16
+    # LFE & surrounds untouched.
+    assert _tone_band_rms(out[s0:s1, 3], sr, 60.0) > 0.17
+    assert _tone_band_rms(out[s0:s1, 4], sr, 700.0) > 0.17
+    assert _tone_band_rms(out[s0:s1, 5], sr, 800.0) > 0.17

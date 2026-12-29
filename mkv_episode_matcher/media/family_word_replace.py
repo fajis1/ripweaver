@@ -40,6 +40,9 @@ FitLabel = Literal["great", "tight", "stretch_risk"]
 
 MIN_REFERENCE_SPEECH_SEC = 1.5
 MIN_EXPLICIT_REFERENCE_SPEECH_SEC = 0.6
+MAX_REFERENCE_SPEECH_SEC = 10.0
+REMOTE_REF_SAMPLE_RATE = 24_000
+MIN_FIT_RATIO = 0.40
 _TOKEN_RE = re.compile(r"[A-Za-z']+")
 _VOWEL_GROUP_RE = re.compile(r"[aeiouy]+", re.IGNORECASE)
 _BAD_SUGGESTION_RE = re.compile(r'[\\/:*?"<>|\r\n\x00-\x1f\x7f]')
@@ -621,14 +624,93 @@ def _concat_with_short_fade(
     return np.concatenate(shaped, axis=0)
 
 
-def _select_explicit_reference(
+def _collapse_active_vocal_mono(vocals: np.ndarray) -> np.ndarray:
+    """Collapse active channels of a vocal stem to (N, 1) without silent-channel dilution."""
+    arr = np.asarray(vocals, dtype=np.float32)
+    if arr.ndim == 1:
+        return arr[:, None]
+    if arr.shape[1] == 1:
+        return arr
+    ch_rms = np.array([_rms(arr[:, ch]) for ch in range(arr.shape[1])], dtype=np.float64)
+    active = np.where(ch_rms > 1e-5)[0]
+    if active.size == 0:
+        return np.zeros((arr.shape[0], 1), dtype=np.float32)
+    summed = np.sum(arr[:, active], axis=1, keepdims=True, dtype=np.float64)
+    vec_rms = float(np.sqrt(np.sum(np.square(ch_rms[active]))))
+    sum_rms = _rms(summed)
+    if sum_rms > 1e-6:
+        mono = summed * (vec_rms / sum_rms)
+    else:
+        mono = summed / float(np.sqrt(float(active.size)))
+    return np.clip(mono, -1.0, 1.0).astype(np.float32)
+
+
+def _cap_reference_duration(
+    ref: np.ndarray,
+    sample_rate: int,
+    *,
+    take_end: bool = False,
+    max_sec: float = MAX_REFERENCE_SPEECH_SEC,
+) -> np.ndarray:
+    max_samples = max(1, round(max_sec * sample_rate))
+    if ref.shape[0] <= max_samples:
+        return ref
+    return ref[-max_samples:] if take_end else ref[:max_samples]
+
+
+def _project_mono_to_channels(
+    mono: np.ndarray,
     vocals: np.ndarray,
+    mute_start: int,
+    mute_end: int,
+) -> np.ndarray:
+    """Project a mono replacement back into multi-channel space matching original L/C/R panning."""
+    n_channels = vocals.shape[1]
+    if n_channels == 1:
+        return mono
+    span_rms = np.array(
+        [_rms(vocals[mute_start:mute_end, ch]) for ch in range(n_channels)],
+        dtype=np.float64,
+    )
+    if float(np.max(span_rms)) < 1e-5:
+        span_rms = np.array(
+            [_rms(vocals[:, ch]) for ch in range(n_channels)], dtype=np.float64
+        )
+    total = float(np.sqrt(np.sum(np.square(span_rms))))
+    if total < 1e-5:
+        weights = np.zeros(n_channels, dtype=np.float32)
+        weights[0] = 1.0
+    else:
+        weights = (span_rms / total).astype(np.float32)
+    return np.clip(mono * weights[None, :], -1.0, 1.0).astype(np.float32)
+
+
+def _center_place_with_fade(
+    audio: np.ndarray, target_len: int, sample_rate: int, fade_ms: int = 10
+) -> np.ndarray:
+    clip = np.asarray(audio, dtype=np.float32).copy()
+    if clip.ndim == 1:
+        clip = clip[:, None]
+    edge = min(max(1, round(fade_ms * sample_rate / 1000)), clip.shape[0] // 2)
+    if edge > 0:
+        clip[:edge] *= np.linspace(0.0, 1.0, edge, dtype=np.float32)[:, None]
+        clip[-edge:] *= np.linspace(1.0, 0.0, edge, dtype=np.float32)[:, None]
+    out = np.zeros((target_len, clip.shape[1]), dtype=np.float32)
+    if clip.shape[0] >= target_len:
+        return clip[:target_len, :]
+    offset = (target_len - clip.shape[0]) // 2
+    out[offset : offset + clip.shape[0], :] = clip
+    return out
+
+
+def _select_explicit_reference(
+    mono_vocals: np.ndarray,
     mute_start: int,
     mute_end: int,
     sample_rate: int,
     explicit_ranges: Sequence[tuple[int, int]],
 ) -> tuple[np.ndarray | None, str | None]:
-    n_samples = vocals.shape[0]
+    n_samples = mono_vocals.shape[0]
     pieces: list[np.ndarray] = []
     for raw_s, raw_e in sorted(explicit_ranges):
         s = max(0, min(n_samples, raw_s))
@@ -636,12 +718,12 @@ def _select_explicit_reference(
         if e <= s:
             continue
         if e <= mute_start or s >= mute_end:
-            pieces.append(vocals[s:e])
+            pieces.append(mono_vocals[s:e])
         else:
             if s < mute_start:
-                pieces.append(vocals[s:mute_start])
+                pieces.append(mono_vocals[s:mute_start])
             if e > mute_end:
-                pieces.append(vocals[mute_end:e])
+                pieces.append(mono_vocals[mute_end:e])
     if not pieces:
         return (
             None,
@@ -654,7 +736,7 @@ def _select_explicit_reference(
             None,
             f"selected actor voice has only {secs:.1f}s clean speech (need ≥{MIN_EXPLICIT_REFERENCE_SPEECH_SEC:.1f}s)",
         )
-    return combined, None
+    return _cap_reference_duration(combined, sample_rate, take_end=False), None
 
 
 def _select_clean_reference(
@@ -665,21 +747,23 @@ def _select_clean_reference(
     *,
     explicit_ranges: Sequence[tuple[int, int]] | None = None,
 ) -> tuple[np.ndarray | None, str | None]:
+    mono = _collapse_active_vocal_mono(vocals)
     if explicit_ranges:
         return _select_explicit_reference(
-            vocals, mute_start, mute_end, sample_rate, explicit_ranges
+            mono, mute_start, mute_end, sample_rate, explicit_ranges
         )
 
-    before = vocals[:mute_start]
-    after = vocals[mute_end:]
+    before = mono[:mute_start]
+    after = mono[mute_end:]
     before_sec = _active_speech_seconds(before, sample_rate)
     after_sec = _active_speech_seconds(after, sample_rate)
     if before_sec >= MIN_REFERENCE_SPEECH_SEC or after_sec >= MIN_REFERENCE_SPEECH_SEC:
-        chosen = before if before_sec >= after_sec else after
-        return chosen, None
+        take_before = before_sec >= after_sec
+        chosen = before if take_before else after
+        return _cap_reference_duration(chosen, sample_rate, take_end=take_before), None
     combined = _concat_with_short_fade([before, after], sample_rate)
     if _active_speech_seconds(combined, sample_rate) >= MIN_REFERENCE_SPEECH_SEC:
-        return combined, None
+        return _cap_reference_duration(combined, sample_rate, take_end=False), None
     return None, f"need ≥{MIN_REFERENCE_SPEECH_SEC:.1f}s clean speech nearby"
 
 
@@ -819,6 +903,7 @@ class ConfiguredWordReplacer:
         self.remote_fn = remote_fn
         self.local_fn = local_fn
         self.last_outcomes: list[dict[str, object]] = []
+        self._last_synth_error: str | None = None
 
     def clear_outcomes(self) -> None:
         self.last_outcomes.clear()
@@ -855,11 +940,22 @@ class ConfiguredWordReplacer:
         spec: SpanReplacementSpec,
         target_ms: int,
     ) -> tuple[np.ndarray, int] | None:
+        self._last_synth_error = None
         if self.remote_url:
             try:
+                remote_len = max(
+                    1, round(ref.shape[0] * REMOTE_REF_SAMPLE_RATE / max(1, sample_rate))
+                )
+                ref_24k = resample_and_fit(
+                    ref,
+                    sample_rate,
+                    REMOTE_REF_SAMPLE_RATE,
+                    remote_len,
+                    target_channels=1,
+                )
                 wav_bytes = self.remote_fn(
                     self.remote_url,
-                    _encode_wav_f32_bytes(ref, sample_rate),
+                    _encode_wav_f32_bytes(ref_24k, REMOTE_REF_SAMPLE_RATE),
                     ref_text=spec.ref_text,
                     replacement_text=spec.replacement_text,
                     target_duration_ms=target_ms,
@@ -871,8 +967,11 @@ class ConfiguredWordReplacer:
                 )
                 if synth.size > 0 and np.all(np.isfinite(synth)):
                     return np.asarray(synth, dtype=np.float32), int(synth_sr)
-            except Exception:
-                pass
+                self._last_synth_error = "F5-TTS returned empty audio"
+            except ExternalAIError as exc:
+                self._last_synth_error = f"F5-TTS: {exc}"
+            except Exception as exc:
+                self._last_synth_error = f"F5-TTS {type(exc).__name__}"
         if self.local_python is not None:
             try:
                 synth, synth_sr = self.local_fn(
@@ -885,8 +984,11 @@ class ConfiguredWordReplacer:
                 )
                 if synth.size > 0 and np.all(np.isfinite(synth)):
                     return np.asarray(synth, dtype=np.float32), int(synth_sr)
-            except Exception:
-                pass
+                if not self._last_synth_error:
+                    self._last_synth_error = "Local F5-TTS returned empty audio"
+            except Exception as exc:
+                if not self._last_synth_error:
+                    self._last_synth_error = f"Local F5-TTS {type(exc).__name__}"
         return None
 
     def _fit_and_normalize_clip(
@@ -896,51 +998,55 @@ class ConfiguredWordReplacer:
         ref: np.ndarray,
         target_len: int,
         sample_rate: int,
-        channels: int,
         *,
         label: str = "",
-    ) -> tuple[np.ndarray, float] | None:
-        synth_native = resample_and_fit(
+    ) -> tuple[np.ndarray, float, float] | None:
+        synth_mono = resample_and_fit(
             synth,
             synth_sr,
             sample_rate,
             max(1, round(synth.shape[0] * sample_rate / max(1, synth_sr))),
-            target_channels=channels,
+            target_channels=1,
         )
-        ratio = synth_native.shape[0] / max(1, target_len)
-        if not (MIN_STRETCH_RATIO <= ratio <= MAX_STRETCH_RATIO):
+        ratio = synth_mono.shape[0] / max(1, target_len)
+        if not (MIN_FIT_RATIO <= ratio <= MAX_STRETCH_RATIO):
             self._record_outcome(
                 label=label,
                 used_replacement=False,
                 stretch_ratio=ratio,
                 reason=(
                     f'"{label}" fell back to stem mute '
-                    f"(timing {ratio:.2f}× outside {MIN_STRETCH_RATIO:.2f}–{MAX_STRETCH_RATIO:.2f}×; try Nyra alignment)"
+                    f"(timing {ratio:.2f}× outside {MIN_FIT_RATIO:.2f}–{MAX_STRETCH_RATIO:.2f}×; try Nyra alignment)"
                 ),
             )
             return None
-        if self.ffmpeg is not None and abs(ratio - 1.0) > 0.02:
-            try:
-                synth_native = _time_stretch_ffmpeg(
-                    self.ffmpeg, synth_native, sample_rate, ratio
-                )
-            except Exception:
-                self._record_outcome(
-                    label=label,
-                    used_replacement=False,
-                    stretch_ratio=ratio,
-                    reason=f'"{label}" fell back to stem mute (audio time-stretch failed)',
-                )
-                return None
-        fitted = resample_and_fit(
-            synth_native,
-            sample_rate,
-            sample_rate,
-            target_len,
-            target_channels=channels,
-        )
+        if ratio < MIN_STRETCH_RATIO:
+            fitted = _center_place_with_fade(synth_mono, target_len, sample_rate)
+            effective_stretch = 1.0
+        else:
+            if self.ffmpeg is not None and abs(ratio - 1.0) > 0.02:
+                try:
+                    synth_mono = _time_stretch_ffmpeg(
+                        self.ffmpeg, synth_mono, sample_rate, ratio
+                    )
+                except Exception:
+                    self._record_outcome(
+                        label=label,
+                        used_replacement=False,
+                        stretch_ratio=ratio,
+                        reason=f'"{label}" fell back to stem mute (audio time-stretch failed)',
+                    )
+                    return None
+            fitted = resample_and_fit(
+                synth_mono,
+                sample_rate,
+                sample_rate,
+                target_len,
+                target_channels=1,
+            )
+            effective_stretch = ratio
         ref_rms = _rms(ref)
-        gen_rms = _rms(fitted)
+        gen_rms = _rms(fitted if ratio >= MIN_STRETCH_RATIO else synth_mono)
         if ref_rms > 1e-4 and gen_rms > 1e-4:
             gain = min(3.0, max(0.3, ref_rms / gen_rms))
             fitted = np.clip(fitted * gain, -1.0, 1.0).astype(np.float32)
@@ -952,7 +1058,7 @@ class ConfiguredWordReplacer:
                 reason=f'"{label}" fell back to stem mute (audio time-stretch failed)',
             )
             return None
-        return fitted, ratio
+        return fitted, effective_stretch, ratio
 
     def replace_span(self, ctx: ReplacementContext) -> ReplacementResult | None:
         if (not self.remote_url and self.local_python is None) or not self.specs:
@@ -994,13 +1100,11 @@ class ConfiguredWordReplacer:
         target_ms = max(1, round(target_len * 1000 / ctx.sample_rate))
         synthesized = self._synthesize_candidate(ref, ctx.sample_rate, spec, target_ms)
         if synthesized is None:
+            err_detail = self._last_synth_error or "F5-TTS synthesis unavailable"
             self._record_outcome(
                 label=spec.replacement_text,
                 used_replacement=False,
-                reason=(
-                    f'"{spec.replacement_text}" fell back to stem mute '
-                    "(F5-TTS synthesis unavailable)"
-                ),
+                reason=f'"{spec.replacement_text}" fell back to stem mute ({err_detail})',
             )
             return None
         synth, synth_sr = synthesized
@@ -1010,21 +1114,28 @@ class ConfiguredWordReplacer:
             ref,
             target_len,
             ctx.sample_rate,
-            ctx.vocals.shape[1],
             label=spec.replacement_text,
         )
         if prepared is None:
             return None
-        fitted, ratio = prepared
+        fitted_mono, effective_stretch, display_ratio = prepared
+        spatialized = _project_mono_to_channels(
+            fitted_mono, ctx.vocals, ctx.mute_start, ctx.mute_end
+        )
+        fit_note = (
+            f"natural fit {display_ratio:.2f}×"
+            if display_ratio < MIN_STRETCH_RATIO
+            else f"{display_ratio:.2f}×"
+        )
         self._record_outcome(
             label=spec.replacement_text,
             used_replacement=True,
-            stretch_ratio=ratio,
-            reason=f'F5-TTS replaced "{spec.replacement_text}" ({ratio:.2f}×)',
+            stretch_ratio=display_ratio,
+            reason=f'F5-TTS replaced "{spec.replacement_text}" ({fit_note})',
         )
         return ReplacementResult(
-            audio=fitted,
+            audio=spatialized,
             sample_rate=ctx.sample_rate,
-            stretch_ratio=ratio,
+            stretch_ratio=effective_stretch,
             label=spec.replacement_text,
         )
