@@ -719,8 +719,8 @@ function FamilyEditorView() {
     return () => window.clearTimeout(timer);
   }, [viewWindow]);
 
-  const applyRevision = useCallback(async (body: Record<string, unknown>, note?: string) => {
-    if (!activeId) return;
+  const applyRevision = useCallback(async (body: Record<string, unknown>, note?: string): Promise<SessionDetail | null> => {
+    if (!activeId) return null;
     setBusy(true);
     setError(null);
     setStatusNote(null);
@@ -746,8 +746,10 @@ function FamilyEditorView() {
           : '';
       if (note) setStatusNote(`${note}${swallowSuffix}`);
       else if (swallowSuffix) setStatusNote(`Updated${swallowSuffix}.`);
+      return payload as SessionDetail;
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Edit failed.');
+      return null;
     } finally {
       setBusy(false);
     }
@@ -1900,7 +1902,18 @@ function FamilyEditorView() {
       void applyRevision(
         { op: 'group_findings', finding_ids: ids, action },
         `Grouped ${ids.length} item${ids.length === 1 ? '' : 's'} into 1 ${action.toUpperCase()} (Ctrl+Z to undo).`,
-      );
+      ).then((updated) => {
+        if (!updated) return;
+        const created = updated.findings.find(
+          (row) => row.finding_id.startsWith('manual-') && row.effective_action === action && !detail.findings.some((old) => old.finding_id === row.finding_id),
+        );
+        if (created) {
+          spacePlayModeRef.current = 'selection';
+          setActiveFindingId(created.finding_id);
+          setDraftRange({ start_ms: created.effective_start_ms, end_ms: created.effective_end_ms });
+          setPlayheadMs(created.effective_start_ms);
+        }
+      });
     },
     [applyRevision, busy, detail],
   );
@@ -3563,28 +3576,73 @@ function FamilyEditorView() {
           >
             Set selection End here ]
           </button>
-          <button
-            type="button"
-            disabled={busy}
-            className="text-left px-2 py-1.5 rounded hover:bg-amber-500/25 text-amber-200 disabled:opacity-40"
-            onClick={() => {
-              const w = wordMenu.word;
-              setWordMenu(null);
-              void applyRevision(
-                {
-                  op: 'add_manual',
-                  category: 'profanity',
-                  action: 'mute',
-                  start_ms: w.start_ms,
-                  end_ms: Math.max(w.start_ms + 20, w.end_ms),
-                  uncertain: false,
-                },
-                `Added MUTE for "${w.text}".`,
-              );
-            }}
-          >
-            Mute just this word
-          </button>
+          {(() => {
+            const w = wordMenu.word;
+            const endMs = Math.max(w.start_ms + 20, w.end_ms);
+            const overlappingAudio = (detail?.findings ?? []).filter(
+              (f) =>
+                getModality(f) === 'audio' &&
+                f.decision !== 'restore' &&
+                f.decision !== 'disabled' &&
+                f.effective_end_ms > w.start_ms &&
+                f.effective_start_ms < endMs,
+            );
+            return (
+              <button
+                type="button"
+                disabled={busy}
+                className="text-left px-2 py-1.5 rounded hover:bg-amber-500/25 text-amber-200 disabled:opacity-40"
+                onClick={() => {
+                  setWordMenu(null);
+                  const opBody =
+                    overlappingAudio.length > 0
+                      ? {
+                          op: 'group_findings',
+                          finding_ids: overlappingAudio.map((f) => f.finding_id),
+                          action: 'mute',
+                          start_ms: w.start_ms,
+                          end_ms: endMs,
+                        }
+                      : {
+                          op: 'add_manual',
+                          category: 'profanity',
+                          action: 'mute',
+                          start_ms: w.start_ms,
+                          end_ms: endMs,
+                          uncertain: false,
+                        };
+                  const note =
+                    overlappingAudio.length > 0
+                      ? `Collapsed ${overlappingAudio.length} flag${overlappingAudio.length === 1 ? '' : 's'} down to MUTE "${w.text}" (Ctrl+Z to undo).`
+                      : `Added MUTE for "${w.text}".`;
+                  void applyRevision(opBody, note).then((updated) => {
+                    if (!updated) return;
+                    const created =
+                      updated.findings.find(
+                        (row) =>
+                          row.finding_id.startsWith('manual-') &&
+                          row.effective_start_ms === w.start_ms &&
+                          row.effective_end_ms === endMs,
+                      ) ??
+                      updated.findings.find(
+                        (row) => row.effective_start_ms === w.start_ms && row.effective_end_ms === endMs,
+                      );
+                    if (created) {
+                      spacePlayModeRef.current = 'selection';
+                      setSelectedFindingIds([]);
+                      setActiveFindingId(created.finding_id);
+                      setDraftRange({ start_ms: w.start_ms, end_ms: endMs });
+                      setPlayheadMs(w.start_ms);
+                    }
+                  });
+                }}
+              >
+                {overlappingAudio.length > 0
+                  ? 'Mute just this word (replaces wider flag)'
+                  : 'Mute just this word'}
+              </button>
+            );
+          })()}
         </div>
       )}
     </div>
