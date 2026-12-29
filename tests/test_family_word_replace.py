@@ -729,3 +729,323 @@ def test_preview_meta_persisted_and_served_without_rerender(tmp_path: Path):
     )
     assert fb_meta["audio_mode"] == "stem_mute_fallback"
     assert "1.62×" in str(fb_meta["detail"])
+
+
+def test_voice_ref_spans_validation_and_effective_edits():
+    from pydantic import ValidationError
+
+    # Rejected on skip or restore
+    with pytest.raises(ValidationError):
+        Override(
+            decision="skip",
+            finding_id="f1",
+            voice_ref_spans=(Span(start_ms=0, end_ms=500),),
+        )
+    with pytest.raises(ValidationError):
+        Override(
+            decision="restore",
+            finding_id="f1",
+            voice_ref_spans=(Span(start_ms=0, end_ms=500),),
+        )
+
+    # Cleared automatically when replacement_text is None
+    cleared = Override(
+        decision="mute",
+        finding_id="f1",
+        replacement_text=None,
+        voice_ref_spans=(Span(start_ms=0, end_ms=500),),
+    )
+    assert cleared.voice_ref_spans == ()
+
+    # Rejected if span exceeds movie duration
+    ev = _evidence(
+        Finding(
+            finding_id="f1",
+            category="profanity",
+            start_ms=2000,
+            end_ms=2500,
+            uncertain=False,
+        ),
+        duration_ms=10_000,
+    )
+    with pytest.raises(ValidationError):
+        FamilyRevision(
+            evidence=ev,
+            include_profanity=True,
+            overrides=(
+                Override(
+                    decision="mute",
+                    finding_id="f1",
+                    replacement_text="tail",
+                    voice_ref_spans=(Span(start_ms=9000, end_ms=11_000),),
+                ),
+            ),
+        )
+
+    # Preserved on untouched edit, cleared when clipped by skip
+    ev2 = _evidence(
+        Finding(
+            finding_id="f1",
+            category="profanity",
+            start_ms=2000,
+            end_ms=2500,
+            uncertain=False,
+        ),
+        Finding(
+            finding_id="f2",
+            category="profanity",
+            start_ms=5000,
+            end_ms=6000,
+            uncertain=False,
+        ),
+        Finding(
+            finding_id="s1",
+            category="sexual_scene",
+            start_ms=5500,
+            end_ms=7000,
+            uncertain=False,
+        ),
+        duration_ms=10_000,
+    )
+    rev = FamilyRevision(
+        evidence=ev2,
+        include_profanity=True,
+        overrides=(
+            Override(
+                decision="mute",
+                finding_id="f1",
+                replacement_text="tail",
+                voice_ref_spans=(Span(start_ms=500, end_ms=1500),),
+            ),
+            Override(
+                decision="mute",
+                finding_id="f2",
+                replacement_text="heck",
+                voice_ref_spans=(Span(start_ms=4000, end_ms=4900),),
+            ),
+        ),
+    )
+    mutes = [e for e in effective_edits(rev) if e.action == "mute"]
+    assert mutes[0].voice_ref_spans == (Span(start_ms=500, end_ms=1500),)
+    assert mutes[1].replacement_text is None
+    assert mutes[1].voice_ref_spans == ()
+
+
+def test_select_clean_reference_combines_sides_and_explicit_ranges():
+    from mkv_episode_matcher.media.family_word_replace import _select_clean_reference
+
+    sr = 16_000
+    # 1.0s before + 0.3s mute + 1.0s after = 2.0s combined (neither side alone >= 1.5s)
+    total = int(2.3 * sr)
+    t = np.arange(total, dtype=np.float32) / sr
+    voc = (0.3 * np.sin(2 * np.pi * 220 * t))[:, None]
+    mute_s, mute_e = int(1.0 * sr), int(1.3 * sr)
+    chosen, err = _select_clean_reference(voc, mute_s, mute_e, sr)
+    assert err is None and chosen is not None
+    assert chosen.shape[0] >= int(1.9 * sr)
+
+    # Explicit ranges exclude mute span and allow >= 0.6s clean speech
+    exp, exp_err = _select_clean_reference(
+        voc, mute_s, mute_e, sr, explicit_ranges=[(int(0.2 * sr), int(1.2 * sr))]
+    )
+    assert exp_err is None and exp is not None
+    # Clamped at mute_s (1.0s) - 0.2s = 0.8s
+    assert abs(exp.shape[0] - int(0.8 * sr)) <= 5
+
+    # Explicit range too short (< 0.6s) fails with clear message
+    short, short_err = _select_clean_reference(
+        voc, mute_s, mute_e, sr, explicit_ranges=[(int(0.2 * sr), int(0.5 * sr))]
+    )
+    assert short is None and short_err is not None
+    assert "selected actor voice" in short_err
+
+
+def test_build_specs_and_plan_windows_with_voice_ref_spans():
+    from mkv_episode_matcher.media.family_audio_stem import plan_padded_mute_windows
+
+    ref_spans = (Span(start_ms=10_000, end_ms=11_500),)
+    edit = Edit(
+        start_ms=20_000,
+        end_ms=20_200,
+        action="mute",
+        replacement_text="tail",
+        voice_ref_spans=ref_spans,
+    )
+    words = [
+        {"text": "ActorA", "start_ms": 10_000, "end_ms": 10_600},
+        {"text": "line", "start_ms": 10_700, "end_ms": 11_400},
+        {"text": "ActorB", "start_ms": 18_000, "end_ms": 18_800},
+        {"text": "ass", "start_ms": 20_000, "end_ms": 20_200},
+        {"text": "kicking", "start_ms": 20_300, "end_ms": 20_800},
+    ]
+    specs = build_span_replacement_specs([edit], words)
+    assert specs[0].ref_text == "ActorA line"
+    assert specs[0].voice_ref_spans == ((10_000, 11_500),)
+
+    windows = plan_padded_mute_windows([edit], duration_ms=60_000, sample_rate=1000, pad_ms=5000)
+    assert len(windows) == 1
+    # Expanded to cover 10_000 - 500 = 9500 while keeping mute strictly at 20_000..20_200
+    assert windows[0].start_sample == 9500
+    assert windows[0].end_sample == 25_200
+    assert windows[0].mutes == ((20_000 - 9500, 20_200 - 9500),)
+
+
+def test_build_stem_preview_audio_pads_and_trims_exact_clip(tmp_path: Path):
+    sr = 16_000
+    total_ms = 20_000
+    # Zoomed clip: 10.0s .. 12.0s (2.0s), replacement word at 10.8s .. 11.0s
+    start_ms, end_ms = 10_000, 12_000
+    # Explicit actor voice reference far left at 5.0s..6.0s
+    spec = SpanReplacementSpec(
+        start_ms=10_800,
+        end_ms=11_000,
+        replacement_text="tail",
+        ref_text="Actor speaks",
+        voice_ref_spans=((5_000, 6_000),),
+    )
+    synth_clip = (0.25 * np.sin(2 * np.pi * 440 * np.arange(int(0.2 * sr)) / sr))[:, None]
+    replacer = ConfiguredWordReplacer(
+        [spec],
+        remote_url="http://127.0.0.1:11444",
+        remote_fn=lambda *_a, **_kw: _wav_bytes(synth_clip, sr),
+    )
+    stem_opts = SimpleNamespace(
+        separator=SimpleNamespace(model_filename="bs-roformer-v1"),
+        surround_mode="center_only",
+        fade_ms=20,
+        word_replacer=replacer,
+    )
+    seen_bounds: list[tuple[int, int]] = []
+
+    def _fake_load(*, start_ms: int, duration_ms: int, **_kw):
+        seen_bounds.append((start_ms, start_ms + duration_ms))
+        n = round(duration_ms * sr / 1000)
+        t = np.arange(n, dtype=np.float32) / sr
+        voc = (0.3 * np.sin(2 * np.pi * 220 * t))[:, None]
+        inst = (0.05 * np.sin(2 * np.pi * 880 * t))[:, None]
+        return voc + inst, voc, inst, sr
+
+    store = FamilyReviewStore(tmp_path / "reviews")
+    edits = (Edit(start_ms=10_800, end_ms=11_000, action="mute", replacement_text="tail"),)
+    with patch.object(store, "_load_or_separate_preview_stems", side_effect=_fake_load):
+        out_wav = store._build_stem_preview_audio(
+            session_id="s1",
+            source=tmp_path / "movie.mkv",
+            start_ms=start_ms,
+            end_ms=end_ms,
+            audio_index=1,
+            edits=edits,
+            ffmpeg=Path("ffmpeg"),
+            ffprobe=None,
+            stem_options=stem_opts,
+            movie_duration_ms=total_ms,
+        )
+    assert out_wav is not None and out_wav.is_file()
+    # Padded ±6s around 10_000..12_000 -> 4_000..18_000 (also covers 5_000..6_000 ±500ms)
+    assert seen_bounds == [(4_000, 18_000)]
+    data, got_sr = sf.read(out_wav, dtype="float32", always_2d=True)
+    assert got_sr == sr
+    assert data.shape[0] == round((end_ms - start_ms) * sr / 1000)
+    assert any(o.get("used_replacement") is True for o in replacer.last_outcomes)
+
+
+def test_render_audio_snippet_validates_and_caches(tmp_path: Path):
+    src = tmp_path / "sample.mkv"
+    src.write_bytes(b"mkv")
+    words_path = tmp_path / "words.json"
+    words_path.write_text(
+        json.dumps({
+            "mode": "family-filter-words",
+            "schema_version": 1,
+            "source_sha256": "a" * 64,
+            "duration_ms": 20_000,
+            "audio_stream_index": 1,
+            "words": [],
+        }),
+        encoding="utf-8",
+    )
+    ev_path = tmp_path / "evidence.json"
+    ev_path.write_text(_evidence(duration_ms=20_000).model_dump_json(), encoding="utf-8")
+    store = FamilyReviewStore(tmp_path / "reviews")
+    opened = store.open_local_session(
+        label="Snippet Test",
+        words_path=words_path,
+        evidence_path=ev_path,
+        source_path=src,
+    )
+    sid = opened["session_id"]
+
+    with pytest.raises(Exception, match="1ms and 15 seconds"):
+        store.render_audio_snippet(sid, start_ms=0, end_ms=16_000, ffmpeg=Path("ffmpeg"))
+
+    calls = 0
+
+    def _fake_run(cmd, **_kw):
+        nonlocal calls
+        calls += 1
+        Path(cmd[-1]).write_bytes(b"RIFFfakewav")
+        return SimpleNamespace(returncode=0)
+
+    with patch("mkv_episode_matcher.backend.family_review_store.subprocess.run", side_effect=_fake_run):
+        first = store.render_audio_snippet(sid, start_ms=1000, end_ms=2500, ffmpeg=Path("ffmpeg"))
+        second = store.render_audio_snippet(sid, start_ms=1000, end_ms=2500, ffmpeg=Path("ffmpeg"))
+    assert first == second and first.is_file()
+    assert calls == 1
+
+
+def test_configured_word_replacer_explicit_voice_ref_and_preview_cache_key(tmp_path: Path):
+    sr = 16_000
+    n = sr * 8
+    voc = np.zeros((n, 1), dtype=np.float32)
+    # Only put loud speech inside 1.0s..2.0s (other actor / silence around 5.0s..5.3s)
+    t_ref = np.arange(sr, dtype=np.float32) / sr
+    voc[sr : 2 * sr, 0] = 0.3 * np.sin(2 * np.pi * 220 * t_ref)
+    inst = np.zeros((n, 1), dtype=np.float32)
+    spec = SpanReplacementSpec(
+        start_ms=5000,
+        end_ms=5300,
+        replacement_text="tail",
+        ref_text="Actor line",
+        voice_ref_spans=((1000, 2000),),
+    )
+    synth_clip = (0.25 * np.sin(2 * np.pi * 440 * np.arange(int(0.3 * sr)) / sr))[:, None]
+    replacer = ConfiguredWordReplacer(
+        [spec],
+        remote_url="http://127.0.0.1:11444",
+        remote_fn=lambda *_a, **_kw: _wav_bytes(synth_clip, sr),
+    )
+    mixed = apply_ramped_vocal_mute(
+        voc, inst, voc + inst, [(5 * sr, int(5.3 * sr))], sr, word_replacer=replacer
+    )
+    assert float(np.sqrt(np.mean(np.square(mixed[int(5.05 * sr) : int(5.25 * sr)])))) > 0.15
+    assert replacer.last_outcomes[0]["used_replacement"] is True
+
+    # Changing voice_ref_spans must change stem_key in _preview_cache_keys.
+    store = FamilyReviewStore(tmp_path / "reviews")
+    edits = (Edit(start_ms=5000, end_ms=5300, action="mute", replacement_text="tail"),)
+    opts_a = SimpleNamespace(
+        separator=SimpleNamespace(model_filename="bs-roformer-v1"),
+        surround_mode="center_only",
+        fade_ms=20,
+        word_replacer=SimpleNamespace(specs=(spec,)),
+    )
+    spec_b = SpanReplacementSpec(
+        start_ms=5000,
+        end_ms=5300,
+        replacement_text="tail",
+        ref_text="Other line",
+        voice_ref_spans=((2000, 3000),),
+    )
+    opts_b = SimpleNamespace(
+        separator=SimpleNamespace(model_filename="bs-roformer-v1"),
+        surround_mode="center_only",
+        fade_ms=20,
+        word_replacer=SimpleNamespace(specs=(spec_b,)),
+    )
+    _, key_a, _, _ = store._preview_cache_keys(
+        "s1", digest="a" * 64, start_ms=4000, end_ms=6000, mode="edited", edits=edits, stem_options=opts_a
+    )
+    _, key_b, _, _ = store._preview_cache_keys(
+        "s1", digest="a" * 64, start_ms=4000, end_ms=6000, mode="edited", edits=edits, stem_options=opts_b
+    )
+    assert key_a != key_b

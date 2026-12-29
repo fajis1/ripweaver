@@ -13,6 +13,7 @@ export interface TimelineEdit {
   end_ms: number;
   action: 'mute' | 'skip';
   replacement_text?: string | null;
+  voice_ref_spans?: Array<{ start_ms: number; end_ms: number }>;
   transition?: 'cut' | 'dip_to_black' | 'dissolve' | null;
   transition_ms?: number | null;
 }

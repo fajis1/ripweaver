@@ -82,6 +82,11 @@ class BatchManualItem(BaseModel):
     replacement_text: str | None = Field(default=None, max_length=60)
 
 
+class VoiceRefSpan(BaseModel):
+    start_ms: int = Field(ge=0, le=43_200_000)
+    end_ms: int = Field(ge=1, le=43_200_000)
+
+
 class ReviseSessionRequest(BaseModel):
     op: Literal[
         "override",
@@ -108,6 +113,7 @@ class ReviseSessionRequest(BaseModel):
     enabled: bool | None = None
     absorb_encompassed: bool = True
     replacement_text: str | None = Field(default=None, max_length=60)
+    voice_ref_spans: list[VoiceRefSpan] | None = Field(default=None, max_length=20)
     transition: Literal["cut", "dip_to_black", "dissolve"] | None = None
     transition_ms: int | None = Field(default=None, ge=100, le=2000)
 
@@ -934,6 +940,31 @@ def session_transcribe_status(session_id: str, store: StoreDep) -> dict:
         return store.get_transcribe_status(session_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="Session not found") from None
+
+
+@router.get("/sessions/{session_id}/audio-snippet")
+def audio_snippet(
+    session_id: str,
+    store: StoreDep,
+    start_ms: Annotated[int, Query(ge=0, le=43_200_000)],
+    end_ms: Annotated[int, Query(ge=1, le=43_200_000)],
+) -> FileResponse:
+    try:
+        ffmpeg = resolve_ffmpeg_path(None)
+        wav = store.render_audio_snippet(
+            session_id,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            ffmpeg=ffmpeg,
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Session not found") from None
+    except (FamilyFilterError, TranscriptBatchError) as exc:
+        detail = (
+            str(exc) if isinstance(exc, FamilyFilterError) else "FFmpeg unavailable"
+        )
+        raise HTTPException(status_code=400, detail=detail) from None
+    return FileResponse(wav, media_type="audio/wav")
 
 
 @router.get("/sessions/{session_id}/waveform")

@@ -39,6 +39,7 @@ RoleHint = Literal["noun", "verb", "adj", "interj", "general"]
 FitLabel = Literal["great", "tight", "stretch_risk"]
 
 MIN_REFERENCE_SPEECH_SEC = 1.5
+MIN_EXPLICIT_REFERENCE_SPEECH_SEC = 0.6
 _TOKEN_RE = re.compile(r"[A-Za-z']+")
 _VOWEL_GROUP_RE = re.compile(r"[aeiouy]+", re.IGNORECASE)
 _BAD_SUGGESTION_RE = re.compile(r'[\\/:*?"<>|\r\n\x00-\x1f\x7f]')
@@ -524,6 +525,7 @@ class SpanReplacementSpec:
     end_ms: int
     replacement_text: str
     ref_text: str = ""
+    voice_ref_spans: tuple[tuple[int, int], ...] = ()
 
 
 def _word_ms_bounds(word: dict) -> tuple[int, int, str]:
@@ -537,7 +539,7 @@ def build_span_replacement_specs(
     edits: Sequence[Edit],
     words: Sequence[dict] | None,
     *,
-    context_pad_ms: int = 5000,
+    context_pad_ms: int = 6000,
 ) -> tuple[SpanReplacementSpec, ...]:
     """Build per-span replacement specs for mute edits carrying replacement_text."""
     specs: list[SpanReplacementSpec] = []
@@ -545,20 +547,33 @@ def build_span_replacement_specs(
     for edit in edits:
         if edit.action != "mute" or not edit.replacement_text:
             continue
-        ref_parts = [
-            text
-            for s_ms, e_ms, text in word_rows
-            if text
-            and s_ms >= edit.start_ms - context_pad_ms
-            and e_ms <= edit.end_ms + context_pad_ms
-            and (e_ms <= edit.start_ms or s_ms >= edit.end_ms)
-        ]
+        explicit_spans = tuple(
+            (s.start_ms, s.end_ms) for s in getattr(edit, "voice_ref_spans", ())
+        )
+        if explicit_spans:
+            ref_parts = [
+                text
+                for s_ms, e_ms, text in word_rows
+                if text
+                and (e_ms <= edit.start_ms or s_ms >= edit.end_ms)
+                and any(e_ms > r_s and s_ms < r_e for r_s, r_e in explicit_spans)
+            ]
+        else:
+            ref_parts = [
+                text
+                for s_ms, e_ms, text in word_rows
+                if text
+                and s_ms >= edit.start_ms - context_pad_ms
+                and e_ms <= edit.end_ms + context_pad_ms
+                and (e_ms <= edit.start_ms or s_ms >= edit.end_ms)
+            ]
         specs.append(
             SpanReplacementSpec(
                 start_ms=edit.start_ms,
                 end_ms=edit.end_ms,
                 replacement_text=edit.replacement_text,
                 ref_text=" ".join(ref_parts)[:240],
+                voice_ref_spans=explicit_spans,
             )
         )
     return tuple(specs)
@@ -570,22 +585,102 @@ def _rms(audio: np.ndarray) -> float:
     return float(np.sqrt(np.mean(np.square(audio.astype(np.float64)))))
 
 
-def _select_clean_reference(
-    vocals: np.ndarray, mute_start: int, mute_end: int, sample_rate: int
-) -> np.ndarray | None:
-    before = vocals[:mute_start]
-    after = vocals[mute_end:]
-    chosen = before if before.shape[0] >= after.shape[0] else after
+def _active_speech_seconds(audio: np.ndarray, sample_rate: int) -> float:
+    if audio.size == 0 or sample_rate <= 0:
+        return 0.0
     thresh = 10.0 ** (-42.0 / 20.0)
     frame = max(1, round(0.02 * sample_rate))
     active_frames = sum(
         1
-        for off in range(0, chosen.shape[0], frame)
-        if _rms(chosen[off : off + frame]) >= thresh
+        for off in range(0, audio.shape[0], frame)
+        if _rms(audio[off : off + frame]) >= thresh
     )
-    if active_frames * 0.02 < MIN_REFERENCE_SPEECH_SEC:
-        return None
-    return chosen
+    return active_frames * 0.02
+
+
+def _concat_with_short_fade(
+    chunks: Sequence[np.ndarray], sample_rate: int, fade_ms: int = 10
+) -> np.ndarray:
+    non_empty = [c.astype(np.float32, copy=True) for c in chunks if c.shape[0] > 0]
+    if not non_empty:
+        return np.zeros((0, 1), dtype=np.float32)
+    if len(non_empty) == 1:
+        return non_empty[0]
+    fade = max(1, round(fade_ms * sample_rate / 1000))
+    shaped: list[np.ndarray] = []
+    for idx, chunk in enumerate(non_empty):
+        edge = min(fade, chunk.shape[0] // 2)
+        if edge > 0:
+            if idx > 0:
+                ramp_in = np.linspace(0.0, 1.0, edge, dtype=np.float32)[:, None]
+                chunk[:edge] *= ramp_in
+            if idx < len(non_empty) - 1:
+                ramp_out = np.linspace(1.0, 0.0, edge, dtype=np.float32)[:, None]
+                chunk[-edge:] *= ramp_out
+        shaped.append(chunk)
+    return np.concatenate(shaped, axis=0)
+
+
+def _select_explicit_reference(
+    vocals: np.ndarray,
+    mute_start: int,
+    mute_end: int,
+    sample_rate: int,
+    explicit_ranges: Sequence[tuple[int, int]],
+) -> tuple[np.ndarray | None, str | None]:
+    n_samples = vocals.shape[0]
+    pieces: list[np.ndarray] = []
+    for raw_s, raw_e in sorted(explicit_ranges):
+        s = max(0, min(n_samples, raw_s))
+        e = max(s, min(n_samples, raw_e))
+        if e <= s:
+            continue
+        if e <= mute_start or s >= mute_end:
+            pieces.append(vocals[s:e])
+        else:
+            if s < mute_start:
+                pieces.append(vocals[s:mute_start])
+            if e > mute_end:
+                pieces.append(vocals[mute_end:e])
+    if not pieces:
+        return (
+            None,
+            f"selected actor voice has 0.0s audio in window (need ≥{MIN_EXPLICIT_REFERENCE_SPEECH_SEC:.1f}s)",
+        )
+    combined = _concat_with_short_fade(pieces, sample_rate)
+    secs = _active_speech_seconds(combined, sample_rate)
+    if secs < MIN_EXPLICIT_REFERENCE_SPEECH_SEC:
+        return (
+            None,
+            f"selected actor voice has only {secs:.1f}s clean speech (need ≥{MIN_EXPLICIT_REFERENCE_SPEECH_SEC:.1f}s)",
+        )
+    return combined, None
+
+
+def _select_clean_reference(
+    vocals: np.ndarray,
+    mute_start: int,
+    mute_end: int,
+    sample_rate: int,
+    *,
+    explicit_ranges: Sequence[tuple[int, int]] | None = None,
+) -> tuple[np.ndarray | None, str | None]:
+    if explicit_ranges:
+        return _select_explicit_reference(
+            vocals, mute_start, mute_end, sample_rate, explicit_ranges
+        )
+
+    before = vocals[:mute_start]
+    after = vocals[mute_end:]
+    before_sec = _active_speech_seconds(before, sample_rate)
+    after_sec = _active_speech_seconds(after, sample_rate)
+    if before_sec >= MIN_REFERENCE_SPEECH_SEC or after_sec >= MIN_REFERENCE_SPEECH_SEC:
+        chosen = before if before_sec >= after_sec else after
+        return chosen, None
+    combined = _concat_with_short_fade([before, after], sample_rate)
+    if _active_speech_seconds(combined, sample_rate) >= MIN_REFERENCE_SPEECH_SEC:
+        return combined, None
+    return None, f"need ≥{MIN_REFERENCE_SPEECH_SEC:.1f}s clean speech nearby"
 
 
 def _time_stretch_ffmpeg(
@@ -867,8 +962,23 @@ class ConfiguredWordReplacer:
         spec = self._find_spec(abs_start_ms, abs_end_ms)
         if spec is None:
             return None
-        ref = _select_clean_reference(
-            ctx.vocals, ctx.mute_start, ctx.mute_end, ctx.sample_rate
+        explicit_ranges = (
+            [
+                (
+                    round(s_ms * ctx.sample_rate / 1000) - ctx.window_start_sample,
+                    round(e_ms * ctx.sample_rate / 1000) - ctx.window_start_sample,
+                )
+                for s_ms, e_ms in spec.voice_ref_spans
+            ]
+            if spec.voice_ref_spans
+            else None
+        )
+        ref, ref_err = _select_clean_reference(
+            ctx.vocals,
+            ctx.mute_start,
+            ctx.mute_end,
+            ctx.sample_rate,
+            explicit_ranges=explicit_ranges,
         )
         if ref is None:
             self._record_outcome(
@@ -876,7 +986,7 @@ class ConfiguredWordReplacer:
                 used_replacement=False,
                 reason=(
                     f'"{spec.replacement_text}" fell back to stem mute '
-                    f"(need ≥{MIN_REFERENCE_SPEECH_SEC:.1f}s clean speech nearby)"
+                    f"({ref_err or f'need ≥{MIN_REFERENCE_SPEECH_SEC:.1f}s clean speech nearby'})"
                 ),
             )
             return None

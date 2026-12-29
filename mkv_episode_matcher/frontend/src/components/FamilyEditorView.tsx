@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import FamilyLanguageAudit, { countLeftInLanguageHits } from './FamilyLanguageAudit';
 import FamilyTimeline, { type TimelineEdit, type TimelineWord } from './FamilyTimeline';
+import FamilyVoiceRefModal, { type VoiceRefSpan } from './FamilyVoiceRefModal';
 
 interface FamilySessionSummary {
   session_id: string;
@@ -100,6 +101,7 @@ interface FindingItem {
   effective_end_ms: number;
   effective_action: 'mute' | 'skip' | null;
   replacement_text?: string | null;
+  voice_ref_spans?: VoiceRefSpan[];
   transition?: 'cut' | 'dip_to_black' | 'dissolve' | null;
   transition_ms?: number | null;
   flagged_text?: string | null;
@@ -427,6 +429,7 @@ function FamilyEditorView() {
   const [selAnchor, setSelAnchor] = useState<number | null>(null);
   const [wordMenu, setWordMenu] = useState<{ word: TimelineWord; x: number; y: number } | null>(null);
   const [selectedFindingIds, setSelectedFindingIds] = useState<string[]>([]);
+  const [voiceModalOpen, setVoiceModalOpen] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement>(null);
 
@@ -1844,6 +1847,7 @@ function FamilyEditorView() {
     action: 'mute' | 'skip' | 'restore',
     replacementText?: string | null,
     transitionOverride?: { mode?: SkipTransition | null; ms?: number | null },
+    voiceRefSpansOverride?: VoiceRefSpan[],
   ) => {
     if (!draftRange) return;
     if (action === 'restore') {
@@ -1870,6 +1874,7 @@ function FamilyEditorView() {
     const trMode = hasTr ? (transitionOverride?.mode ?? null) : undefined;
     const trMs = hasTr && trMode !== 'cut' ? (transitionOverride?.ms ?? null) : null;
     if (activeFindingId) {
+      const existingFinding = detail?.findings.find((f) => f.finding_id === activeFindingId);
       const payload: Record<string, unknown> = {
         op: 'override',
         finding_id: activeFindingId,
@@ -1879,6 +1884,17 @@ function FamilyEditorView() {
       };
       if (cleanReplacement !== undefined) {
         payload.replacement_text = cleanReplacement;
+        if (cleanReplacement) {
+          payload.voice_ref_spans =
+            voiceRefSpansOverride !== undefined
+              ? voiceRefSpansOverride
+              : (existingFinding?.voice_ref_spans ?? []);
+        } else {
+          payload.voice_ref_spans = [];
+        }
+      } else if (action === 'mute' && voiceRefSpansOverride !== undefined && existingFinding?.replacement_text) {
+        payload.replacement_text = existingFinding.replacement_text;
+        payload.voice_ref_spans = voiceRefSpansOverride;
       }
       if (hasTr) {
         payload.transition = trMode;
@@ -1889,9 +1905,16 @@ function FamilyEditorView() {
           ? `Set skip transition to ${formatTransitionBadge(trMode, trMs)}.`
           : 'Reset skip transition to default.'
         : null;
+      const voiceNote =
+        voiceRefSpansOverride !== undefined
+          ? voiceRefSpansOverride.length > 0
+            ? `Saved custom actor voice (${voiceRefSpansOverride.length} span${voiceRefSpansOverride.length === 1 ? '' : 's'}).`
+            : 'Reset actor voice to Auto (±6s).'
+          : null;
       void applyRevision(
         payload,
-        trNote ??
+        voiceNote ??
+          trNote ??
           (cleanReplacement
             ? `Set replacement "${cleanReplacement}" (${formatMs(draftRange.start_ms)}–${formatMs(draftRange.end_ms)}).`
             : `Updated to ${action.toUpperCase()} (${formatMs(draftRange.start_ms)}–${formatMs(draftRange.end_ms)}).`),
@@ -1908,6 +1931,9 @@ function FamilyEditorView() {
     };
     if (cleanReplacement) {
       payload.replacement_text = cleanReplacement;
+      if (voiceRefSpansOverride && voiceRefSpansOverride.length > 0) {
+        payload.voice_ref_spans = voiceRefSpansOverride;
+      }
     }
     if (hasTr && trMode) {
       payload.transition = trMode;
@@ -2010,6 +2036,7 @@ function FamilyEditorView() {
       };
       if (found.decision === 'mute' && found.replacement_text) {
         payload.replacement_text = found.replacement_text;
+        payload.voice_ref_spans = found.voice_ref_spans ?? [];
       }
       if (found.decision === 'skip' && found.transition) {
         payload.transition = found.transition;
@@ -2662,6 +2689,19 @@ function FamilyEditorView() {
             edit.end_ms === draftRange.end_ms,
         )?.replacement_text ?? null
       : null);
+  const activeVoiceRefSpans: VoiceRefSpan[] =
+    activeFinding?.voice_ref_spans ??
+    (draftRange
+      ? detail?.effective_edits.find(
+          (edit) =>
+            edit.action === 'mute' &&
+            Boolean(edit.replacement_text) &&
+            edit.start_ms === draftRange.start_ms &&
+            edit.end_ms === draftRange.end_ms,
+        )?.voice_ref_spans ?? []
+      : []);
+  const activeVoiceRefSec =
+    activeVoiceRefSpans.reduce((acc, s) => acc + Math.max(0, s.end_ms - s.start_ms), 0) / 1000;
   const draftHasUnalignedWords = useMemo(
     () =>
       Boolean(
@@ -3527,24 +3567,38 @@ function FamilyEditorView() {
                   </span>
                 )}
                 {previewMode === 'edited' && previewLoadState === 'ready' && previewMeta && (
-                  <span
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-medium max-w-[360px] truncate ${
-                      previewMeta.audio_mode === 'word_replace'
-                        ? 'bg-violet-500/25 border-violet-400/50 text-violet-100'
+                  <div className="inline-flex items-center gap-1.5 flex-wrap">
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-medium max-w-[360px] truncate ${
+                        previewMeta.audio_mode === 'word_replace'
+                          ? 'bg-violet-500/25 border-violet-400/50 text-violet-100'
+                          : previewMeta.audio_mode === 'stem_mute_fallback'
+                            ? 'bg-amber-500/20 border-amber-400/50 text-amber-100'
+                            : previewMeta.audio_mode === 'stem_mute'
+                              ? 'bg-emerald-500/20 border-emerald-400/45 text-emerald-100'
+                              : 'bg-slate-700/60 border-slate-500/40 text-slate-200'
+                      }`}
+                      title={previewMeta.detail}
+                    >
+                      {previewMeta.audio_mode === 'word_replace' || previewMeta.audio_mode === 'stem_mute'
+                        ? `✓ ${previewMeta.detail}`
                         : previewMeta.audio_mode === 'stem_mute_fallback'
-                          ? 'bg-amber-500/20 border-amber-400/50 text-amber-100'
-                          : previewMeta.audio_mode === 'stem_mute'
-                            ? 'bg-emerald-500/20 border-emerald-400/45 text-emerald-100'
-                            : 'bg-slate-700/60 border-slate-500/40 text-slate-200'
-                    }`}
-                    title={previewMeta.detail}
-                  >
-                    {previewMeta.audio_mode === 'word_replace' || previewMeta.audio_mode === 'stem_mute'
-                      ? `✓ ${previewMeta.detail}`
-                      : previewMeta.audio_mode === 'stem_mute_fallback'
-                        ? `⚠ ${previewMeta.detail}`
-                        : previewMeta.detail}
-                  </span>
+                          ? `⚠ ${previewMeta.detail}`
+                          : previewMeta.detail}
+                    </span>
+                    {previewMeta.audio_mode === 'stem_mute_fallback' &&
+                      activeIsAudioEdit &&
+                      activeReplacementText &&
+                      /clean speech|actor voice/i.test(previewMeta.detail) && (
+                        <button
+                          type="button"
+                          className="px-2 py-0.5 rounded-full bg-violet-500/25 border border-violet-400/50 hover:bg-violet-500/40 text-violet-100 text-[11px] font-medium"
+                          onClick={() => setVoiceModalOpen(true)}
+                        >
+                          Pick Actor Voice…
+                        </button>
+                      )}
+                  </div>
                 )}
               </div>
             </div>
@@ -3832,6 +3886,21 @@ function FamilyEditorView() {
                   >
                     {busy && <span className="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />}
                     {busy ? 'Applying…' : 'Apply Replace'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy || !(activeReplacementText || replaceDraft.trim())}
+                    title="Pick specific nearby words spoken by this actor to clone their voice accurately"
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border font-medium disabled:opacity-40 ${
+                      activeVoiceRefSpans.length > 0
+                        ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-100 hover:bg-emerald-500/30'
+                        : 'bg-slate-800 border-violet-400/45 text-violet-100 hover:bg-violet-500/20'
+                    }`}
+                    onClick={() => setVoiceModalOpen(true)}
+                  >
+                    {activeVoiceRefSpans.length > 0
+                      ? `Actor Voice: ${activeVoiceRefSec.toFixed(1)}s (${activeVoiceRefSpans.length})`
+                      : 'Pick Actor Voice…'}
                   </button>
                   <button
                     type="button"
@@ -4404,6 +4473,27 @@ function FamilyEditorView() {
             );
           })()}
         </div>
+      )}
+      {voiceModalOpen && detail && draftRange && (
+        <FamilyVoiceRefModal
+          sessionId={detail.session.session_id}
+          durationMs={detail.session.duration_ms}
+          hasSourcePreview={Boolean(detail.session.has_source_preview)}
+          words={detail.words}
+          targetStartMs={draftRange.start_ms}
+          targetEndMs={draftRange.end_ms}
+          targetText={activeSuggestions?.flagged_text || activeFinding?.flagged_text || ''}
+          replacementText={activeReplacementText || replaceDraft.trim()}
+          initialSpans={activeVoiceRefSpans}
+          busy={busy}
+          onClose={() => setVoiceModalOpen(false)}
+          onSave={(spans) => {
+            const targetWord = activeReplacementText || replaceDraft.trim();
+            setVoiceModalOpen(false);
+            if (!targetWord) return;
+            commitDraftAction('mute', targetWord, undefined, spans);
+          }}
+        />
       )}
     </div>
   );

@@ -1612,6 +1612,11 @@ class FamilyReviewStore:
                     if (resolved is not None and eff_action == "mute")
                     else None
                 ),
+                "voice_ref_spans": (
+                    [{"start_ms": s.start_ms, "end_ms": s.end_ms} for s in resolved.voice_ref_spans]
+                    if (resolved is not None and eff_action == "mute" and resolved.replacement_text)
+                    else []
+                ),
                 "transition": (
                     resolved.transition
                     if (resolved is not None and eff_action == "skip")
@@ -1649,6 +1654,10 @@ class FamilyReviewStore:
                     "end_ms": e.end_ms,
                     "action": e.action,
                     "replacement_text": e.replacement_text,
+                    "voice_ref_spans": [
+                        {"start_ms": s.start_ms, "end_ms": s.end_ms}
+                        for s in e.voice_ref_spans
+                    ],
                     "transition": e.transition,
                     "transition_ms": e.transition_ms,
                 }
@@ -1736,6 +1745,21 @@ class FamilyReviewStore:
             sorted(swallowed_ids),
         )
 
+    @staticmethod
+    def _parse_voice_ref_spans(raw: object) -> tuple[Span, ...]:
+        if not raw or not isinstance(raw, list | tuple):
+            return ()
+        spans: list[Span] = []
+        for item in raw[:20]:
+            if isinstance(item, Span):
+                spans.append(item)
+            elif isinstance(item, dict) and "start_ms" in item and "end_ms" in item:
+                spans.append(
+                    Span(start_ms=int(item["start_ms"]), end_ms=int(item["end_ms"]))
+                )
+        spans.sort(key=lambda s: (s.start_ms, s.end_ms))
+        return tuple(spans)
+
     def _apply_override_action(
         self, revision: FamilyRevision, action: dict
     ) -> tuple[FamilyRevision, list[str]]:
@@ -1748,6 +1772,11 @@ class FamilyReviewStore:
         )
         rep_raw = action.get("replacement_text")
         rep_text = str(rep_raw) if (decision == "mute" and rep_raw) else None
+        voice_refs = (
+            self._parse_voice_ref_spans(action.get("voice_ref_spans"))
+            if (decision == "mute" and rep_text is not None)
+            else ()
+        )
         tr_raw = action.get("transition") if decision == "skip" else None
         tr_val = tr_raw if tr_raw in ("cut", "dip_to_black", "dissolve") else None
         tr_ms_raw = action.get("transition_ms") if decision == "skip" else None
@@ -1760,6 +1789,7 @@ class FamilyReviewStore:
                 finding_id=finding_id,
                 span=span,
                 replacement_text=rep_text,
+                voice_ref_spans=voice_refs,
                 transition=tr_val,
                 transition_ms=tr_ms_val,
             )
@@ -1960,6 +1990,11 @@ class FamilyReviewStore:
         overrides = list(revision.overrides)
         rep_raw = action.get("replacement_text")
         rep_text = str(rep_raw) if (edit_action == "mute" and rep_raw) else None
+        voice_refs = (
+            self._parse_voice_ref_spans(action.get("voice_ref_spans"))
+            if (edit_action == "mute" and rep_text is not None)
+            else ()
+        )
         tr_raw = action.get("transition") if edit_action == "skip" else None
         tr_val = tr_raw if tr_raw in ("cut", "dip_to_black", "dissolve") else None
         tr_ms_raw = action.get("transition_ms") if edit_action == "skip" else None
@@ -1981,6 +2016,7 @@ class FamilyReviewStore:
                     finding_id=finding_id,
                     span=None,
                     replacement_text=rep_text,
+                    voice_ref_spans=voice_refs,
                     transition=tr_val,
                     transition_ms=tr_ms_val,
                 )
@@ -2452,6 +2488,34 @@ class FamilyReviewStore:
         tmp_inst.replace(inst_wav)
         return orig, voc, inst, sr
 
+    @staticmethod
+    def _preview_stem_bounds(
+        start_ms: int,
+        end_ms: int,
+        stem_options,
+        *,
+        movie_duration_ms: int | None = None,
+        pad_ms: int = 6000,
+    ) -> tuple[int, int]:
+        specs = (
+            getattr(stem_options.word_replacer, "specs", ())
+            if stem_options is not None and stem_options.word_replacer is not None
+            else ()
+        )
+        overlapping = [s for s in specs if s.end_ms > start_ms and s.start_ms < end_ms]
+        if not overlapping:
+            return start_ms, end_ms
+        cap = movie_duration_ms if movie_duration_ms is not None else end_ms + 35_000
+        pad_start = max(0, start_ms - pad_ms)
+        pad_end = min(cap, end_ms + pad_ms)
+        for spec in overlapping:
+            for r_start, r_end in getattr(spec, "voice_ref_spans", ()):
+                lo = max(0, max(spec.start_ms - 35_000, r_start - 500))
+                hi = min(cap, min(spec.end_ms + 35_000, r_end + 500))
+                pad_start = min(pad_start, lo)
+                pad_end = max(pad_end, hi)
+        return pad_start, max(pad_start + 1, pad_end)
+
     def _build_stem_preview_audio(
         self,
         *,
@@ -2464,14 +2528,19 @@ class FamilyReviewStore:
         ffmpeg: Path,
         ffprobe: Path | None,
         stem_options,
+        movie_duration_ms: int | None = None,
     ) -> Path | None:
         if stem_options is None or stem_options.separator is None:
             return None
-        duration_ms = end_ms - start_ms
         mutes_ms = _clip_relative_mutes_ms(edits, start_ms, end_ms)
         if not mutes_ms:
             return None
+        pad_start_ms, pad_end_ms = self._preview_stem_bounds(
+            start_ms, end_ms, stem_options, movie_duration_ms=movie_duration_ms
+        )
+        pad_duration_ms = pad_end_ms - pad_start_ms
         try:
+            import numpy as np
             import soundfile as sf
 
             from mkv_episode_matcher.core.external_ai import ExternalAIError
@@ -2486,14 +2555,14 @@ class FamilyReviewStore:
                 or type(stem_options.separator).__name__
             )
             window_key = hashlib.sha256(
-                f"{session_id}:{start_ms}:{end_ms}:{audio_index}:"
+                f"{session_id}:{pad_start_ms}:{pad_end_ms}:{audio_index}:"
                 f"{stem_options.surround_mode}:{sep_tag}".encode()
             ).hexdigest()[:24]
             loaded = self._load_or_separate_preview_stems(
                 stem_dir=self.preview_cache / "stems" / window_key,
                 source=source,
-                start_ms=start_ms,
-                duration_ms=duration_ms,
+                start_ms=pad_start_ms,
+                duration_ms=pad_duration_ms,
                 audio_index=audio_index,
                 ffmpeg=ffmpeg,
                 ffprobe=ffprobe,
@@ -2502,10 +2571,13 @@ class FamilyReviewStore:
             if loaded is None:
                 return None
             orig, voc, inst, sr = loaded
+            shift_ms = start_ms - pad_start_ms
+            offset_samples = max(0, round(shift_ms * sr / 1000))
+            clip_len = max(1, round((end_ms - start_ms) * sr / 1000))
             mutes_samples = [
                 (
-                    max(0, round(s_ms * sr / 1000)),
-                    min(orig.shape[0], round(e_ms * sr / 1000)),
+                    max(0, round((shift_ms + s_ms) * sr / 1000)),
+                    min(orig.shape[0], round((shift_ms + e_ms) * sr / 1000)),
                 )
                 for s_ms, e_ms in mutes_ms
             ]
@@ -2522,10 +2594,15 @@ class FamilyReviewStore:
                 fade_ms=stem_options.fade_ms,
                 boundary_fade_ms=0,
                 word_replacer=stem_options.word_replacer,
-                window_start_sample=round(start_ms * sr / 1000),
+                window_start_sample=round(pad_start_ms * sr / 1000),
             )
+            trimmed = mixed[offset_samples : offset_samples + clip_len]
+            if trimmed.shape[0] < clip_len:
+                pad_rows = clip_len - trimmed.shape[0]
+                trimmed = np.pad(trimmed, ((0, pad_rows), (0, 0)), mode="constant")
+            self.preview_cache.mkdir(parents=True, exist_ok=True)
             out_wav = self.preview_cache / f"preview-audio-{uuid4().hex[:8]}.wav"
-            sf.write(out_wav, mixed, sr, format="WAV", subtype="FLOAT")
+            sf.write(out_wav, trimmed, sr, format="WAV", subtype="FLOAT")
             return out_wav
         except (
             FamilyFilterError,
@@ -2576,7 +2653,9 @@ class FamilyReviewStore:
             else ()
         )
         rep_sig = "|".join(
-            f"{s.start_ms}-{s.end_ms}:{s.replacement_text}" for s in replacer_specs
+            f"{s.start_ms}-{s.end_ms}:{s.replacement_text}:"
+            f"{','.join(f'{a}-{b}' for a, b in getattr(s, 'voice_ref_spans', ()))}"
+            for s in replacer_specs
         )
         stem_key = (
             hashlib.sha256(
@@ -2745,6 +2824,7 @@ class FamilyReviewStore:
                 ffmpeg=ffmpeg,
                 ffprobe=ffprobe,
                 stem_options=stem_options,
+                movie_duration_ms=duration,
             )
             if want_stem
             else None
@@ -2911,6 +2991,73 @@ class FamilyReviewStore:
         temp.write_text(json.dumps(payload), encoding="utf-8")
         temp.replace(cached)
         return payload
+
+    def render_audio_snippet(
+        self,
+        session_id: str,
+        *,
+        start_ms: int,
+        end_ms: int,
+        ffmpeg: Path,
+    ) -> Path:
+        entry = self._entry(session_id)
+        source = _require_source_mkv(entry)
+        revision, _ = self._load_revision(entry)
+        duration = revision.evidence.duration_ms
+        if not 0 <= start_ms < end_ms <= duration or end_ms - start_ms > 15_000:
+            raise FamilyFilterError("Audio snippet must be between 1ms and 15 seconds")
+        snippet_dir = self.preview_cache / "snippets"
+        snippet_dir.mkdir(parents=True, exist_ok=True)
+        cache_key = hashlib.sha256(
+            f"{session_id}:{start_ms}:{end_ms}:{revision.evidence.audio_stream_index}".encode()
+        ).hexdigest()[:24]
+        cached = snippet_dir / f"snip-{cache_key}.wav"
+        if cached.is_file() and cached.stat().st_size > 0:
+            return cached
+        partial = snippet_dir / f"snip-{cache_key}-{uuid4().hex[:6]}.partial.wav"
+        command = [
+            str(ffmpeg),
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-ss",
+            _fmt_sec(start_ms),
+            "-t",
+            _fmt_sec(end_ms - start_ms),
+            "-i",
+            str(source),
+            "-map",
+            f"0:{revision.evidence.audio_stream_index}",
+            "-vn",
+            "-sn",
+            "-dn",
+            "-ac",
+            "1",
+            "-ar",
+            "24000",
+            "-c:a",
+            "pcm_s16le",
+            str(partial),
+        ]
+        try:
+            proc = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            partial.unlink(missing_ok=True)
+            raise FamilyFilterError("Could not extract audio snippet") from exc
+        if proc.returncode != 0 or not partial.is_file() or partial.stat().st_size == 0:
+            partial.unlink(missing_ok=True)
+            raise FamilyFilterError("FFmpeg failed to extract audio snippet")
+        partial.replace(cached)
+        return cached
 
     def align_window(
         self,

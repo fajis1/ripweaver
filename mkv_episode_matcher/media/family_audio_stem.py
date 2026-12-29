@@ -421,6 +421,31 @@ def apply_ramped_vocal_mute(
     )
 
 
+def _expanded_window_bounds(
+    edit: Edit,
+    s_start: int,
+    s_end: int,
+    *,
+    sample_rate: int,
+    pad_samples: int,
+    ref_pad_samples: int,
+    max_ref_reach_samples: int,
+    total_samples: int,
+) -> tuple[int, int]:
+    w_start = max(0, s_start - pad_samples)
+    w_end = min(total_samples, s_end + pad_samples)
+    for ref in getattr(edit, "voice_ref_spans", ()):
+        r_start = max(0, ref.start_ms * sample_rate // 1000 - ref_pad_samples)
+        r_end = min(
+            total_samples, (ref.end_ms * sample_rate + 999) // 1000 + ref_pad_samples
+        )
+        r_start = max(0, max(s_start - max_ref_reach_samples, r_start))
+        r_end = min(total_samples, min(s_end + max_ref_reach_samples, r_end))
+        w_start = min(w_start, r_start)
+        w_end = max(w_end, r_end)
+    return w_start, w_end
+
+
 def plan_padded_mute_windows(
     mutes: list[Edit],
     duration_ms: int,
@@ -433,20 +458,30 @@ def plan_padded_mute_windows(
         return []
     total_samples = round(duration_ms * sample_rate / 1000)
     pad_samples = max(0, round(pad_ms * sample_rate / 1000))
-    raw_spans = sorted(
-        (
-            max(0, edit.start_ms * sample_rate // 1000),
-            min(total_samples, (edit.end_ms * sample_rate + 999) // 1000),
-        )
-        for edit in mutes
-        if edit.end_ms > edit.start_ms
-    )
-    groups: list[tuple[int, int, list[tuple[int, int]]]] = []
-    for s_start, s_end in raw_spans:
+    ref_pad_samples = max(0, round(500 * sample_rate / 1000))
+    max_ref_reach_samples = round(35_000 * sample_rate / 1000)
+    raw_spans: list[tuple[int, int, int, int]] = []
+    for edit in mutes:
+        if edit.end_ms <= edit.start_ms:
+            continue
+        s_start = max(0, edit.start_ms * sample_rate // 1000)
+        s_end = min(total_samples, (edit.end_ms * sample_rate + 999) // 1000)
         if s_end <= s_start:
             continue
-        w_start = max(0, s_start - pad_samples)
-        w_end = min(total_samples, s_end + pad_samples)
+        w_start, w_end = _expanded_window_bounds(
+            edit,
+            s_start,
+            s_end,
+            sample_rate=sample_rate,
+            pad_samples=pad_samples,
+            ref_pad_samples=ref_pad_samples,
+            max_ref_reach_samples=max_ref_reach_samples,
+            total_samples=total_samples,
+        )
+        raw_spans.append((w_start, w_end, s_start, s_end))
+    raw_spans.sort(key=lambda item: (item[0], item[2], item[3]))
+    groups: list[tuple[int, int, list[tuple[int, int]]]] = []
+    for w_start, w_end, s_start, s_end in raw_spans:
         if groups and w_start <= groups[-1][1]:
             prev_s, prev_e, prev_mutes = groups[-1]
             prev_mutes.append((s_start, s_end))
@@ -457,6 +492,7 @@ def plan_padded_mute_windows(
     windows: list[PaddedMuteWindow] = []
     packed_cursor = 0
     for w_start, w_end, abs_mutes in groups:
+        abs_mutes.sort()
         local_mutes = tuple((s - w_start, e - w_start) for s, e in abs_mutes)
         win = PaddedMuteWindow(
             start_sample=w_start,
