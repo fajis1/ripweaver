@@ -353,3 +353,101 @@ def test_review_store_revise_and_suggest_replacements_route(tmp_path: Path):
         assert opts.word_replacer.specs[0].ref_text == "What the was that"
         # Unused Span import check
         assert Span(start_ms=0, end_ms=1).end_ms == 1
+
+
+def test_local_word_replacer_and_remote_fallback(tmp_path: Path):
+    sr = 16_000
+    n = sr * 6
+    t = np.arange(n, dtype=np.float32) / sr
+    voc = (0.3 * np.sin(2 * np.pi * 220 * t))[:, None]
+    inst = (0.1 * np.sin(2 * np.pi * 880 * t))[:, None]
+    orig = voc + inst
+    fake_py = tmp_path / "python.exe"
+    fake_py.write_bytes(b"")
+    synth_clip = (0.3 * np.sin(2 * np.pi * 440 * np.arange(int(0.5 * sr)) / sr))[:, None]
+    spec = SpanReplacementSpec(
+        start_ms=2500, end_ms=3000, replacement_text="shoot", ref_text="hello world"
+    )
+    mutes = [(int(2.5 * sr), int(3.0 * sr))]
+
+    # 1. Local-only (no remote URL configured)
+    local_calls: list[str] = []
+
+    def _fake_local(_py, _ref, _sr, *, ref_text, replacement_text, mode):
+        local_calls.append(f"{mode}:{replacement_text}")
+        return synth_clip, sr
+
+    local_only = ConfiguredWordReplacer(
+        [spec], remote_url=None, local_python=fake_py, local_fn=_fake_local
+    )
+    mixed = apply_ramped_vocal_mute(voc, inst, orig, mutes, sr, word_replacer=local_only)
+    assert local_calls == ["inpaint:shoot"]
+    assert float(np.sqrt(np.mean(np.square(mixed[int(2.6 * sr) : int(2.9 * sr)])))) > 0.18
+
+    # 2. Remote failure falls back cleanly to local worker
+    local_calls.clear()
+    remote_fallback = ConfiguredWordReplacer(
+        [spec],
+        remote_url="http://127.0.0.1:11444",
+        local_python=fake_py,
+        remote_fn=lambda *_a, **_kw: (_ for _ in ()).throw(OSError("offline")),
+        local_fn=_fake_local,
+    )
+    fb_mix = apply_ramped_vocal_mute(
+        voc, inst, orig, mutes, sr, word_replacer=remote_fallback
+    )
+    assert local_calls == ["inpaint:shoot"]
+    assert float(np.sqrt(np.mean(np.square(fb_mix[int(2.6 * sr) : int(2.9 * sr)])))) > 0.18
+
+
+def test_tool_catalog_includes_local_speech_replace_and_wiring(tmp_path: Path):
+    from mkv_episode_matcher.backend.tool_installer import (
+        TOOL_CATALOG,
+        ToolInstallManager,
+    )
+
+    ids = {spec.tool_id for spec in TOOL_CATALOG}
+    assert "family_speech_replace_cpu" in ids
+    assert "family_speech_replace_cuda" in ids
+    catalog = ToolInstallManager().get_catalog({})
+    assert "speech_replace_installed" in catalog["family_runtimes"]
+
+    fake_py = tmp_path / "python.exe"
+    fake_py.write_bytes(b"")
+    ev = _evidence(
+        Finding(
+            finding_id="f1",
+            category="profanity",
+            start_ms=1000,
+            end_ms=1400,
+            uncertain=False,
+        ),
+        duration_ms=10_000,
+    )
+    rev = FamilyRevision(
+        evidence=ev,
+        include_profanity=True,
+        overrides=(
+            Override(decision="mute", finding_id="f1", replacement_text="heck"),
+        ),
+    )
+    cfg = SimpleNamespace(
+        family_audio_mute_mode="stem",
+        family_surround_mute_mode="center_only",
+        family_audio_fade_ms=20,
+        family_word_replace_enabled=True,
+        family_word_replace_mode="clone",
+        family_speech_replace_python=fake_py,
+        external_ai_enabled=False,
+        external_ai_fallback_local=True,
+        external_speech_replace_url=None,
+        external_speech_replace_model="f5-tts-v1",
+        external_audio_sep_url=None,
+        family_audio_sep_python=None,
+        family_audio_sep_backend="auto",
+    )
+    opts = family_router._build_stem_options(cfg, revision=rev, words=[])
+    assert opts is not None and opts.word_replacer is not None
+    assert opts.word_replacer.remote_url is None
+    assert opts.word_replacer.local_python == fake_py
+    assert opts.word_replacer.mode == "clone"

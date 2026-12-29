@@ -406,6 +406,7 @@ def refresh_gemini_models():
 def get_family_setup():
     from mkv_episode_matcher.media.family_setup import (
         detected_separator_tools,
+        detected_speech_replace_tools,
         detected_timing_tools,
     )
     from mkv_episode_matcher.media.family_vision import VISION_MODEL
@@ -423,6 +424,7 @@ def get_family_setup():
         "timing_install_command": f"{launcher} family-filter install-timing --confirm-install",
         "vision_install_command": f"ollama pull {VISION_MODEL}",
         "separator_detected": detected_separator_tools(),
+        "speech_replace_detected": detected_speech_replace_tools(),
         "separator_install_commands": {
             "cpu": f"{launcher} family-filter install-separator --backend cpu --confirm-install",
             "directml": f"{launcher} family-filter install-separator --backend directml --confirm-install",

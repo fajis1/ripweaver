@@ -302,6 +302,7 @@ const SettingsView: React.FC<SettingsViewProps> = ({
         timing_install_command: string;
         vision_install_command: string;
         separator_detected?: Array<{ label: string; python: string; model_dir: string | null }>;
+        speech_replace_detected?: Array<{ label: string; python: string }>;
         separator_install_commands?: {
             cpu: string;
             directml: string;
@@ -333,6 +334,7 @@ const SettingsView: React.FC<SettingsViewProps> = ({
             timing_installed: boolean;
             separator_installed: boolean;
             vision_scout_installed?: boolean;
+            speech_replace_installed?: boolean;
             uv_installed: boolean;
             ollama_installed: boolean;
         };
@@ -1716,6 +1718,78 @@ const SettingsView: React.FC<SettingsViewProps> = ({
                                             <option value="clone">Zero-shot word clone + time-stretch</option>
                                         </select>
                                     </label>
+                                    {(() => {
+                                        const remoteReady = Boolean(config.external_ai_enabled && config.external_speech_replace_url);
+                                        const localReady = Boolean(toolsCatalog?.family_runtimes?.speech_replace_installed || config.family_speech_replace_python);
+                                        return (
+                                            <div className="flex flex-wrap items-center gap-2 text-xs">
+                                                <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                                    remoteReady
+                                                        ? 'bg-cyan-500/20 text-cyan-200'
+                                                        : localReady
+                                                            ? 'bg-emerald-500/20 text-emerald-200'
+                                                            : 'bg-zinc-600/30 text-zinc-300'
+                                                }`}>
+                                                    {remoteReady
+                                                        ? 'Remote CT 101 configured'
+                                                        : localReady
+                                                            ? 'Local F5-TTS installed'
+                                                            : 'Not installed — uses vocal-stem mute fallback'}
+                                                </span>
+                                                <span className="text-[var(--text-muted)]">
+                                                    ~1–3s/word on GPU · ~15–45s/word on CPU (isolated venv, strict fp32).
+                                                </span>
+                                            </div>
+                                        );
+                                    })()}
+                                    {familySetup?.speech_replace_detected?.map((tool) => (
+                                        <button
+                                            key={tool.python}
+                                            type="button"
+                                            className="btn btn-secondary mr-2 text-xs py-1 px-2.5"
+                                            onClick={() => {
+                                                setConfig({ ...config, family_speech_replace_python: tool.python });
+                                                setFamilySetupNotice('Local Word Replace runtime selected. Save Settings to apply.');
+                                            }}
+                                        >
+                                            Use {tool.label}
+                                        </button>
+                                    ))}
+                                    <label className="block">
+                                        <span className="text-xs text-[var(--text-muted)]">Local Word Replace Python executable (optional — no remote GPU needed)</span>
+                                        <input
+                                            type="text"
+                                            value={config.family_speech_replace_python || ''}
+                                            onChange={(event) => handleChange('family_speech_replace_python', event.target.value)}
+                                            className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                        />
+                                    </label>
+                                    <div className="flex flex-wrap gap-2">
+                                        <button
+                                            type="button"
+                                            className="btn btn-secondary text-xs py-1 px-2.5"
+                                            disabled={installStatus?.status === 'running'}
+                                            onClick={() => void triggerToolInstall(
+                                                'family_speech_replace_cpu',
+                                                'Local Word Replace (F5-TTS CPU)',
+                                                'Installs F5-TTS + PyTorch CPU in an isolated Python venv (~15–45s per replaced word).',
+                                            )}
+                                        >
+                                            Install Local (CPU)
+                                        </button>
+                                        <button
+                                            type="button"
+                                            className="btn btn-secondary text-xs py-1 px-2.5"
+                                            disabled={installStatus?.status === 'running'}
+                                            onClick={() => void triggerToolInstall(
+                                                'family_speech_replace_cuda',
+                                                'Local Word Replace (F5-TTS NVIDIA CUDA fp32)',
+                                                'Installs F5-TTS + torch==2.5.1+cu124 (strict fp32, no bf16) in an isolated venv.',
+                                            )}
+                                        >
+                                            Install Local (NVIDIA CUDA fp32)
+                                        </button>
+                                    </div>
                                 </div>
                                 <button type="button" className="btn btn-secondary" disabled={checkingFamilySetup} onClick={() => void checkFamilySetup()}>
                                     {checkingFamilySetup ? 'Checking…' : 'Check Family setup'}

@@ -16,15 +16,19 @@ from typing import Any, Literal
 from mkv_episode_matcher.media.family_filter import FamilyFilterError
 from mkv_episode_matcher.media.family_setup import (
     check_separator_runtime,
+    check_speech_replace_runtime,
     check_timing_runtime,
     check_vision_scout_runtime,
     default_runtime,
     default_separator_runtime,
+    default_speech_replace_runtime,
     default_vision_scout_runtime,
     detected_separator_tools,
+    detected_speech_replace_tools,
     detected_timing_tools,
     detected_vision_scout_tools,
     install_separator_runtime,
+    install_speech_replace_runtime,
     install_timing_runtime,
     install_vision_scout_runtime,
     runtime_python,
@@ -189,6 +193,20 @@ TOOL_CATALOG: tuple[ToolInstallSpec, ...] = (
         required=False,
         description="Lightweight CPU pre-filter (~25 MB) that flags explicit/revealing frames before Qwen Vision.",
         official_url="https://github.com/notAI-tech/NudeNet",
+    ),
+    ToolInstallSpec(
+        tool_id="family_speech_replace_cpu",
+        label="Local Word Replace (F5-TTS CPU)",
+        kind="family",
+        required=False,
+        description="Isolated CPU F5-TTS word replacement (~15–45s per replaced word).",
+    ),
+    ToolInstallSpec(
+        tool_id="family_speech_replace_cuda",
+        label="Local Word Replace (F5-TTS NVIDIA CUDA fp32)",
+        kind="family",
+        required=False,
+        description="Isolated strict-fp32 CUDA F5-TTS word replacement (~1–3s/word, no bf16).",
     ),
     ToolInstallSpec(
         tool_id="core_bundle",
@@ -369,6 +387,7 @@ class ToolInstallManager:
                 "timing_installed": timing_found,
                 "separator_installed": sep_found,
                 "vision_scout_installed": bool(detected_vision_scout_tools()),
+                "speech_replace_installed": bool(detected_speech_replace_tools()),
                 "uv_installed": bool(extras.get("uv")),
                 "ollama_installed": bool(extras.get("ollama")),
             },
@@ -572,28 +591,57 @@ class ToolInstallManager:
             )
             return
         if spec.tool_id == "family_vision_scout_cpu":
-            target = default_vision_scout_runtime()
-            existing = runtime_python(target)
-            if existing.is_file():
-                check_vision_scout_runtime(existing)
-                self._set_status(
-                    status="completed",
-                    tool_id=spec.tool_id,
-                    label=spec.label,
-                    message="Local Vision Scout (NudeNet CPU) runtime is already installed.",
-                    installed_path=str(existing),
-                )
-                return
-            python_path = install_vision_scout_runtime(target)
+            self._install_vision_scout(spec)
+            return
+        if spec.tool_id in {"family_speech_replace_cpu", "family_speech_replace_cuda"}:
+            self._install_speech_replace(spec)
+            return
+        raise FamilyFilterError(f"Unsupported Family runtime tool: {spec.tool_id}")
+
+    def _install_vision_scout(self, spec: ToolInstallSpec) -> None:
+        target = default_vision_scout_runtime()
+        existing = runtime_python(target)
+        if existing.is_file():
+            check_vision_scout_runtime(existing)
             self._set_status(
                 status="completed",
                 tool_id=spec.tool_id,
                 label=spec.label,
-                message="Local Vision Scout (NudeNet ONNX CPU) installed.",
-                installed_path=str(python_path),
+                message="Local Vision Scout (NudeNet CPU) runtime is already installed.",
+                installed_path=str(existing),
             )
             return
-        raise FamilyFilterError(f"Unsupported Family runtime tool: {spec.tool_id}")
+        python_path = install_vision_scout_runtime(target)
+        self._set_status(
+            status="completed",
+            tool_id=spec.tool_id,
+            label=spec.label,
+            message="Local Vision Scout (NudeNet ONNX CPU) installed.",
+            installed_path=str(python_path),
+        )
+
+    def _install_speech_replace(self, spec: ToolInstallSpec) -> None:
+        backend = "cuda" if spec.tool_id.endswith("_cuda") else "cpu"
+        target = default_speech_replace_runtime()
+        existing = runtime_python(target)
+        if existing.is_file():
+            check_speech_replace_runtime(existing)
+            self._set_status(
+                status="completed",
+                tool_id=spec.tool_id,
+                label=spec.label,
+                message="Local Word Replace (F5-TTS) runtime is already installed.",
+                installed_path=str(existing),
+            )
+            return
+        python_path = install_speech_replace_runtime(target, backend=backend)
+        self._set_status(
+            status="completed",
+            tool_id=spec.tool_id,
+            label=spec.label,
+            message=f"Local Word Replace (F5-TTS {backend}) installed.",
+            installed_path=str(python_path),
+        )
 
 
 _INSTALL_MANAGER = ToolInstallManager()

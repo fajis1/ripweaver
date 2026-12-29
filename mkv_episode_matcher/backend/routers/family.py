@@ -782,6 +782,7 @@ def _build_stem_options(cfg, *, revision=None, words=None, ffmpeg: Path | None =
         from mkv_episode_matcher.media.family_word_replace import (
             ConfiguredWordReplacer,
             build_span_replacement_specs,
+            resolve_local_speech_replace_python,
         )
 
         specs = build_span_replacement_specs(effective_edits(revision), words)
@@ -790,12 +791,18 @@ def _build_stem_options(cfg, *, revision=None, words=None, ffmpeg: Path | None =
             if getattr(cfg, "external_ai_enabled", False)
             else None
         )
-        if specs and (
+        local_python = (
+            resolve_local_speech_replace_python(cfg)
+            if (not remote_url or getattr(cfg, "external_ai_fallback_local", True))
+            else None
+        )
+        if specs and (remote_url or local_python) and (
             getattr(cfg, "family_word_replace_enabled", False) or remote_url
         ):
             word_replacer = ConfiguredWordReplacer(
                 specs,
                 remote_url=remote_url,
+                local_python=local_python,
                 model=str(getattr(cfg, "external_speech_replace_model", "f5-tts-v1")),
                 mode=getattr(cfg, "family_word_replace_mode", "inpaint"),
                 ffmpeg=ffmpeg,

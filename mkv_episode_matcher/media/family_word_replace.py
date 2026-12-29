@@ -629,25 +629,100 @@ def _encode_wav_f32_bytes(audio: np.ndarray, sample_rate: int) -> bytes:
     return buf.getvalue()
 
 
+def resolve_local_speech_replace_python(config) -> Path | None:
+    """Return configured or auto-detected isolated local F5-TTS Python executable."""
+    configured = getattr(config, "family_speech_replace_python", None) if config else None
+    if configured:
+        candidate = Path(configured)
+        if candidate.is_file():
+            return candidate
+    from mkv_episode_matcher.media.family_setup import detected_speech_replace_tools
+
+    for tool in detected_speech_replace_tools():
+        candidate = Path(tool["python"])
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _synthesize_local_worker(
+    python_exe: Path,
+    ref_audio: np.ndarray,
+    sample_rate: int,
+    *,
+    ref_text: str,
+    replacement_text: str,
+    mode: str,
+    timeout: float = 180.0,
+) -> tuple[np.ndarray, int]:
+    from mkv_episode_matcher.media.family_setup import speech_replace_worker_script
+
+    worker = speech_replace_worker_script()
+    if not python_exe.is_file() or not worker.is_file():
+        raise RuntimeError("Local Speech Replace worker is unavailable")
+    with TemporaryDirectory(prefix="rw-replace-") as tmp:
+        root = Path(tmp)
+        ref_wav = root / "ref.wav"
+        out_wav = root / "out.wav"
+        manifest = root / "manifest.json"
+        sf.write(ref_wav, np.asarray(ref_audio, dtype=np.float32), sample_rate, subtype="FLOAT")
+        manifest.write_text(
+            json.dumps({
+                "ref_wav": str(ref_wav),
+                "out_wav": str(out_wav),
+                "ref_text": ref_text[:240],
+                "replacement_text": replacement_text[:60],
+                "mode": mode,
+            }),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [
+                str(python_exe),
+                "-I",
+                "-X",
+                "utf8",
+                "-B",
+                str(worker),
+                "--replace-manifest",
+                str(manifest),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode != 0 or not out_wav.is_file():
+            raise RuntimeError("Local Speech Replace synthesis failed")
+        synth, synth_sr = sf.read(out_wav, dtype="float32", always_2d=True)
+        return np.asarray(synth, dtype=np.float32), int(synth_sr)
+
+
 class ConfiguredWordReplacer:
-    """Production Phase 2 WordReplacer backed by a trusted remote fp32 TTS endpoint."""
+    """Production Phase 2 WordReplacer supporting remote CT 101 and/or local fp32 F5-TTS."""
 
     def __init__(
         self,
         specs: Sequence[SpanReplacementSpec],
         *,
         remote_url: str | None = None,
+        local_python: Path | None = None,
         model: str = "f5-tts-v1",
         mode: Literal["inpaint", "clone"] = "inpaint",
         ffmpeg: Path | None = None,
         remote_fn: Callable[..., bytes] = replace_remote_word_audio,
+        local_fn: Callable[..., tuple[np.ndarray, int]] = _synthesize_local_worker,
     ) -> None:
         self.specs = tuple(specs)
         self.remote_url = remote_url
+        self.local_python = local_python
         self.model = model
         self.mode = mode
         self.ffmpeg = ffmpeg
         self.remote_fn = remote_fn
+        self.local_fn = local_fn
 
     def _find_spec(
         self, abs_start_ms: int, abs_end_ms: int
@@ -655,6 +730,47 @@ class ConfiguredWordReplacer:
         for spec in self.specs:
             if abs_end_ms > spec.start_ms and abs_start_ms < spec.end_ms:
                 return spec
+        return None
+
+    def _synthesize_candidate(
+        self,
+        ref: np.ndarray,
+        sample_rate: int,
+        spec: SpanReplacementSpec,
+        target_ms: int,
+    ) -> tuple[np.ndarray, int] | None:
+        if self.remote_url:
+            try:
+                wav_bytes = self.remote_fn(
+                    self.remote_url,
+                    _encode_wav_f32_bytes(ref, sample_rate),
+                    ref_text=spec.ref_text,
+                    replacement_text=spec.replacement_text,
+                    target_duration_ms=target_ms,
+                    mode=self.mode,
+                    model=self.model,
+                )
+                synth, synth_sr = sf.read(
+                    io.BytesIO(wav_bytes), dtype="float32", always_2d=True
+                )
+                if synth.size > 0 and np.all(np.isfinite(synth)):
+                    return np.asarray(synth, dtype=np.float32), int(synth_sr)
+            except Exception:
+                pass
+        if self.local_python is not None:
+            try:
+                synth, synth_sr = self.local_fn(
+                    self.local_python,
+                    ref,
+                    sample_rate,
+                    ref_text=spec.ref_text,
+                    replacement_text=spec.replacement_text,
+                    mode=self.mode,
+                )
+                if synth.size > 0 and np.all(np.isfinite(synth)):
+                    return np.asarray(synth, dtype=np.float32), int(synth_sr)
+            except Exception:
+                pass
         return None
 
     def _fit_and_normalize_clip(
@@ -700,7 +816,7 @@ class ConfiguredWordReplacer:
         return fitted, ratio
 
     def replace_span(self, ctx: ReplacementContext) -> ReplacementResult | None:
-        if not self.remote_url or not self.specs:
+        if (not self.remote_url and self.local_python is None) or not self.specs:
             return None
         abs_start_ms = round((ctx.window_start_sample + ctx.mute_start) * 1000 / ctx.sample_rate)
         abs_end_ms = round((ctx.window_start_sample + ctx.mute_end) * 1000 / ctx.sample_rate)
@@ -714,25 +830,12 @@ class ConfiguredWordReplacer:
             return None
         target_len = ctx.mute_end - ctx.mute_start
         target_ms = max(1, round(target_len * 1000 / ctx.sample_rate))
-        try:
-            wav_bytes = self.remote_fn(
-                self.remote_url,
-                _encode_wav_f32_bytes(ref, ctx.sample_rate),
-                ref_text=spec.ref_text,
-                replacement_text=spec.replacement_text,
-                target_duration_ms=target_ms,
-                mode=self.mode,
-                model=self.model,
-            )
-            synth, synth_sr = sf.read(
-                io.BytesIO(wav_bytes), dtype="float32", always_2d=True
-            )
-        except Exception:
+        synthesized = self._synthesize_candidate(ref, ctx.sample_rate, spec, target_ms)
+        if synthesized is None:
             return None
-        if synth.size == 0 or not np.all(np.isfinite(synth)):
-            return None
+        synth, synth_sr = synthesized
         prepared = self._fit_and_normalize_clip(
-            synth, int(synth_sr), ref, target_len, ctx.sample_rate, ctx.vocals.shape[1]
+            synth, synth_sr, ref, target_len, ctx.sample_rate, ctx.vocals.shape[1]
         )
         if prepared is None:
             return None
