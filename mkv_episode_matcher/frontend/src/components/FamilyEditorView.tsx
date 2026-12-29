@@ -284,6 +284,19 @@ function FamilyEditorView() {
   const selectionPlayEndRef = useRef<number | null>(null);
   const pendingSelectionPlayRef = useRef<{ startMs: number; endMs: number | null } | null>(null);
   const spacePlayModeRef = useRef<'selection' | 'playhead'>('selection');
+  const lastNavIndexRef = useRef<number | null>(null);
+  const filteredFindingsRef = useRef<FindingItem[]>([]);
+
+  useEffect(() => {
+    lastNavIndexRef.current = null;
+  }, [activeId]);
+
+  const rememberIndexBeforeDelete = useCallback((findingId: string) => {
+    const idx = filteredFindingsRef.current.findIndex((f) => f.finding_id === findingId);
+    if (idx >= 0) {
+      lastNavIndexRef.current = idx;
+    }
+  }, []);
   const [showMerge, setShowMerge] = useState(false);
   const [mergePath, setMergePath] = useState('');
   const [showRender, setShowRender] = useState(false);
@@ -1536,6 +1549,7 @@ function FamilyEditorView() {
     if (action === 'restore') {
       if (activeFindingId) {
         const fid = activeFindingId;
+        rememberIndexBeforeDelete(fid);
         setActiveFindingId(null);
         void applyRevision({ op: 'override', finding_id: fid, decision: 'restore' }, 'Removed from timeline (Ctrl+Z to undo).');
       } else {
@@ -1893,6 +1907,7 @@ function FamilyEditorView() {
         if (found && found.decision !== 'restore' && found.decision !== 'disabled') {
           event.preventDefault();
           const fid = activeFindingId;
+          rememberIndexBeforeDelete(fid);
           setActiveFindingId(null);
           void applyRevision(
             { op: 'override', finding_id: fid, decision: 'restore' },
@@ -1916,7 +1931,7 @@ function FamilyEditorView() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeFindingId, applyRevision, autoCommitActiveRange, busy, detail?.findings, detail?.session.can_undo, draftRange, playFromPlayhead, playSelectionRange, playheadMs]);
+  }, [activeFindingId, applyRevision, autoCommitActiveRange, busy, detail?.findings, detail?.session.can_undo, draftRange, playFromPlayhead, playSelectionRange, playheadMs, rememberIndexBeforeDelete]);
 
   const { videoCount, audioCount, ignoredCount, activeUncertainCount } = useMemo(() => {
     if (!detail) return { videoCount: 0, audioCount: 0, ignoredCount: 0, activeUncertainCount: 0 };
@@ -1981,22 +1996,53 @@ function FamilyEditorView() {
     });
   }, [detail, filterMode, sortMode]);
 
+  useEffect(() => {
+    filteredFindingsRef.current = filteredFindings;
+  }, [filteredFindings]);
+
   const navigateFinding = (direction: 'prev' | 'next' | 'next-uncertain') => {
     if (filteredFindings.length === 0) return;
     const currentIndex = filteredFindings.findIndex((f) => f.finding_id === activeFindingId);
     let target: FindingItem | undefined;
-    if (direction === 'prev') {
-      target = filteredFindings[currentIndex <= 0 ? filteredFindings.length - 1 : currentIndex - 1];
+    if (currentIndex >= 0) {
+      lastNavIndexRef.current = currentIndex;
+      if (direction === 'prev') {
+        target = filteredFindings[currentIndex === 0 ? filteredFindings.length - 1 : currentIndex - 1];
+      } else if (direction === 'next') {
+        target = filteredFindings[currentIndex >= filteredFindings.length - 1 ? 0 : currentIndex + 1];
+      } else {
+        const ordered = [
+          ...filteredFindings.slice(currentIndex + 1),
+          ...filteredFindings.slice(0, currentIndex + 1),
+        ];
+        target = ordered.find((f) => f.uncertain);
+      }
+    } else if (lastNavIndexRef.current !== null) {
+      const slot = lastNavIndexRef.current;
+      if (direction === 'prev') {
+        target = filteredFindings[slot > 0 ? Math.min(slot - 1, filteredFindings.length - 1) : filteredFindings.length - 1];
+      } else if (direction === 'next') {
+        target = filteredFindings[slot < filteredFindings.length ? slot : 0];
+      } else {
+        const start = Math.min(Math.max(0, slot), filteredFindings.length);
+        const ordered = [
+          ...filteredFindings.slice(start),
+          ...filteredFindings.slice(0, start),
+        ];
+        target = ordered.find((f) => f.uncertain);
+      }
+    } else if (direction === 'prev') {
+      target = filteredFindings[filteredFindings.length - 1];
     } else if (direction === 'next') {
-      target = filteredFindings[currentIndex < 0 || currentIndex >= filteredFindings.length - 1 ? 0 : currentIndex + 1];
+      target = filteredFindings[0];
     } else {
-      const ordered = [
-        ...filteredFindings.slice(Math.max(0, currentIndex + 1)),
-        ...filteredFindings.slice(0, Math.max(0, currentIndex + 1)),
-      ];
-      target = ordered.find((f) => f.uncertain);
+      target = filteredFindings.find((f) => f.uncertain);
     }
-    if (target) focusRange(target.effective_start_ms, target.effective_end_ms, target.finding_id);
+    if (target) {
+      const nextIdx = filteredFindings.findIndex((f) => f.finding_id === target!.finding_id);
+      if (nextIdx >= 0) lastNavIndexRef.current = nextIdx;
+      focusRange(target.effective_start_ms, target.effective_end_ms, target.finding_id);
+    }
   };
 
   const visibleWords = useMemo(() => {
@@ -3245,7 +3291,10 @@ function FamilyEditorView() {
                           type="button"
                           disabled={busy}
                           onClick={() => {
-                            if (activeFindingId === row.finding_id) setActiveFindingId(null);
+                            if (activeFindingId === row.finding_id) {
+                              rememberIndexBeforeDelete(row.finding_id);
+                              setActiveFindingId(null);
+                            }
                             void applyRevision({ op: 'override', finding_id: row.finding_id, decision: 'restore' }, 'Moved to Ignored (Ctrl+Z to undo).');
                           }}
                           className={`px-2.5 py-0.5 rounded transition ${
