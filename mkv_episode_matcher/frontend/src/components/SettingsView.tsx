@@ -1317,14 +1317,32 @@ const SettingsView: React.FC<SettingsViewProps> = ({
                                         className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-1.5 text-xs text-white"
                                     />
                                 </label>
-                                <a
-                                    href="https://www.doesthedogdie.com/profile"
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="inline-block text-xs text-indigo-300 underline hover:text-white"
-                                >
-                                    Get free DoesTheDogDie API key (doesthedogdie.com/profile) →
-                                </a>
+                                <div className="flex flex-wrap items-center gap-3 text-xs">
+                                    <a
+                                        href="https://www.doesthedogdie.com/api/3.0#quick-start"
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="text-indigo-300 underline hover:text-white"
+                                    >
+                                        DoesTheDogDie API 3.0 Quick Start →
+                                    </a>
+                                    <a
+                                        href="https://www.doesthedogdie.com/profile"
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="text-[var(--text-muted)] underline hover:text-white"
+                                    >
+                                        Profile page
+                                    </a>
+                                    <a
+                                        href="https://www.doesthedogdie.com"
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="text-amber-200 underline hover:text-white"
+                                    >
+                                        Powered by DoesTheDogDie.com
+                                    </a>
+                                </div>
                             </div>
                             <div className="space-y-2 border-t border-[var(--border-color)] pt-2.5">
                                 <label className="block">

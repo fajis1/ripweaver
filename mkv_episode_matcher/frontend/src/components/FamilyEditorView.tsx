@@ -58,6 +58,7 @@ interface FamilyQueueWorkerStatus {
   automatic_family_scan: boolean;
   default_scan_mode?: 'guided_vision' | 'coarse_to_fine' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
   advisory_search_enabled?: boolean;
+  dtdd_enabled?: boolean;
   coarse_step_seconds?: number;
   automatic_processing_enabled: boolean;
   queue_paused: boolean;
@@ -1007,6 +1008,16 @@ function FamilyEditorView() {
                 <span className="h-1.5 w-1.5 rounded-full bg-sky-300 animate-pulse" />
                 Live
               </span>
+            )}
+            {queueWorker?.dtdd_enabled && (
+              <a
+                href="https://www.doesthedogdie.com"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[11px] text-amber-200 underline hover:text-white"
+              >
+                Powered by DoesTheDogDie.com
+              </a>
             )}
           </div>
           <div className="flex items-center gap-2">

@@ -200,6 +200,7 @@ def list_family_queue(store: StoreDep) -> dict[str, object]:
             "advisory_search_enabled": bool(
                 getattr(cfg, "family_advisory_search_enabled", False)
             ),
+            "dtdd_enabled": bool(getattr(cfg, "family_dtdd_enabled", False)),
             "coarse_step_seconds": int(getattr(cfg, "family_coarse_step_seconds", 12)),
             "automatic_processing_enabled": bool(cfg.automatic_processing_enabled),
             "queue_paused": bool(pipeline.is_paused()),

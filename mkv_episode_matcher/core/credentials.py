@@ -87,7 +87,7 @@ CREDENTIAL_SPECS: dict[CredentialName, CredentialSpec] = {
         name="doesthedogdie",
         display_name="DoesTheDogDie API key",
         environment_variable="DOESTHEDOGDIE_API_KEY",
-        management_url="https://www.doesthedogdie.com/profile",
+        management_url="https://www.doesthedogdie.com/api/3.0#quick-start",
     ),
 }
 

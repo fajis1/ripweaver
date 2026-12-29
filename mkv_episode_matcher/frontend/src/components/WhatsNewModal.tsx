@@ -93,12 +93,20 @@ const WhatsNewModal: React.FC<WhatsNewModalProps> = ({
                 Free Gemini Key ↗
               </a>
               <a
-                href="https://www.doesthedogdie.com/profile"
+                href="https://www.doesthedogdie.com/api/3.0#quick-start"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="text-indigo-300 underline hover:text-white"
               >
-                Free DoesTheDogDie Key ↗
+                DoesTheDogDie API Quick Start ↗
+              </a>
+              <a
+                href="https://www.doesthedogdie.com"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-amber-200 underline hover:text-white"
+              >
+                Powered by DoesTheDogDie.com
               </a>
               <a
                 href="https://angelfin.media"

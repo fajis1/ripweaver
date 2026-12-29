@@ -149,9 +149,11 @@ If the user wants automated profanity/scene review:
    - **Gemini Parents Guide lookup (title & year only):** Get a free API key at
      <https://aistudio.google.com/app/apikey> and enable inside **Settings →
      Family Planning**. No video, transcript, or local path is sent.
-   - **DoesTheDogDie community triggers (title & year only):** Get a free API
-     key at <https://www.doesthedogdie.com/profile> and save it in **Settings →
-     Family Planning** (stored only in local `.env`).
+   - **DoesTheDogDie community triggers (title & year only):** See the
+     [API 3.0 Quick Start](https://www.doesthedogdie.com/api/3.0#quick-start)
+     (or legacy profile key at <https://www.doesthedogdie.com/profile>) and
+     save the key in **Settings → Family Planning** (stored only in local
+     `.env`). Powered by [DoesTheDogDie.com](https://www.doesthedogdie.com).
    - **AngelFin community filters (offline import):** Download filter JSONs from
      <https://angelfin.media> (plugin home: <https://angelfin.app>) and import
      them per movie inside **Family Review → Queue → Scene hints**.
