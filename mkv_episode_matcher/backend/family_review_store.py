@@ -1536,6 +1536,13 @@ class FamilyReviewStore:
                     resolved.end_ms,
                     resolved.action,
                 )
+            flagged_words = [
+                str(w["text"]).strip()
+                for w in words_out
+                if str(w["text"]).strip()
+                and w["end_ms"] > eff_start
+                and w["start_ms"] < eff_end
+            ]
             findings_out.append({
                 "finding_id": row.finding_id,
                 "category": row.category,
@@ -1554,6 +1561,12 @@ class FamilyReviewStore:
                 "effective_start_ms": eff_start,
                 "effective_end_ms": eff_end,
                 "effective_action": eff_action,
+                "replacement_text": (
+                    resolved.replacement_text
+                    if (resolved is not None and eff_action == "mute")
+                    else None
+                ),
+                "flagged_text": " ".join(flagged_words)[:120] or None,
                 "overridden": override is not None,
                 "manual": row.finding_id.startswith("manual-"),
             })
@@ -1564,7 +1577,12 @@ class FamilyReviewStore:
             "words": words_out,
             "findings": findings_out,
             "effective_edits": [
-                {"start_ms": e.start_ms, "end_ms": e.end_ms, "action": e.action}
+                {
+                    "start_ms": e.start_ms,
+                    "end_ms": e.end_ms,
+                    "action": e.action,
+                    "replacement_text": e.replacement_text,
+                }
                 for e in effective_edits(revision)
             ],
         }
@@ -1662,11 +1680,14 @@ class FamilyReviewStore:
                 or action.get("end_ms") is not None
                 else None
             )
+            rep_raw = action.get("replacement_text")
+            rep_text = str(rep_raw) if (decision == "mute" and rep_raw) else None
             updated = revision.revise(
                 Override(
                     decision=decision,
                     finding_id=finding_id,
                     span=span,
+                    replacement_text=rep_text,
                 )
             )
             if (
@@ -1746,10 +1767,17 @@ class FamilyReviewStore:
         )
         include_profanity = revision.include_profanity or category == "profanity"
         overrides = list(revision.overrides)
+        rep_raw = action.get("replacement_text")
+        rep_text = str(rep_raw) if (edit_action == "mute" and rep_raw) else None
         default_action = "skip" if uncertain or category == "sexual_scene" else "mute"
-        if edit_action != default_action:
+        if edit_action != default_action or rep_text is not None:
             overrides.append(
-                Override(decision=edit_action, finding_id=finding_id, span=None)
+                Override(
+                    decision=edit_action,
+                    finding_id=finding_id,
+                    span=None,
+                    replacement_text=rep_text,
+                )
             )
         return (
             FamilyRevision(
@@ -2003,6 +2031,8 @@ class FamilyReviewStore:
                 sr,
                 fade_ms=stem_options.fade_ms,
                 boundary_fade_ms=0,
+                word_replacer=stem_options.word_replacer,
+                window_start_sample=round(start_ms * sr / 1000),
             )
             out_wav = self.preview_cache / f"preview-audio-{uuid4().hex[:8]}.wav"
             sf.write(out_wav, mixed, sr, format="WAV", subtype="FLOAT")
@@ -2045,10 +2075,18 @@ class FamilyReviewStore:
         full_key = hashlib.sha256(
             f"{session_id}:{digest}:{start_ms}:{end_ms}:{mode}:full".encode()
         ).hexdigest()[:24]
+        replacer_specs = (
+            getattr(stem_options.word_replacer, "specs", ())
+            if want_stem and stem_options.word_replacer is not None
+            else ()
+        )
+        rep_sig = "|".join(
+            f"{s.start_ms}-{s.end_ms}:{s.replacement_text}" for s in replacer_specs
+        )
         stem_key = (
             hashlib.sha256(
                 f"{session_id}:{digest}:{start_ms}:{end_ms}:{mode}:stem:"
-                f"{stem_options.surround_mode}:{stem_options.fade_ms}".encode()
+                f"{stem_options.surround_mode}:{stem_options.fade_ms}:{rep_sig}".encode()
             ).hexdigest()[:24]
             if want_stem
             else full_key
@@ -2926,3 +2964,82 @@ class FamilyReviewStore:
 
         threading.Thread(target=_worker, daemon=True).start()
         return initial_snapshot
+
+    def load_session_revision_and_words(
+        self, session_id: str
+    ) -> tuple[FamilyRevision, list[dict]]:
+        entry = self._entry(session_id)
+        revision, _ = self._load_revision(entry)
+        words_out: list[dict] = []
+        words_path = Path(entry["words_path"]) if entry.get("words_path") else None
+        if words_path is not None and words_path.is_file():
+            timeline, _ = load_record(words_path, WordTimeline)
+            words_out = [
+                {
+                    "text": word.text,
+                    "start_ms": round(word.start * 1000),
+                    "end_ms": round(word.end * 1000),
+                }
+                for word in timeline.words
+            ]
+        return revision, words_out
+
+    def suggest_replacements_for_span(
+        self,
+        session_id: str,
+        *,
+        start_ms: int,
+        end_ms: int,
+        use_llm: bool = False,
+        config=None,
+    ) -> dict:
+        from mkv_episode_matcher.media.family_word_replace import (
+            suggest_word_replacements,
+            suggest_word_replacements_llm,
+        )
+
+        if end_ms <= start_ms:
+            raise FamilyFilterError("Span end must be greater than start")
+        _rev, words = self.load_session_revision_and_words(session_id)
+        flagged: list[str] = []
+        before: list[str] = []
+        after: list[str] = []
+        for word in words:
+            text = str(word["text"]).strip()
+            if not text:
+                continue
+            ws, we = int(word["start_ms"]), int(word["end_ms"])
+            if we > start_ms and ws < end_ms:
+                flagged.append(text)
+            elif we <= start_ms:
+                before.append(text)
+            elif ws >= end_ms and len(after) < 8:
+                after.append(text)
+        before_text = " ".join(before[-8:])
+        after_text = " ".join(after)
+        flagged_text = " ".join(flagged)
+        result = suggest_word_replacements(
+            flagged_text,
+            before_text=before_text,
+            after_text=after_text,
+            duration_ms=end_ms - start_ms,
+        )
+        if use_llm:
+            llm_rows = suggest_word_replacements_llm(
+                flagged_text,
+                before_text=before_text,
+                after_text=after_text,
+                duration_ms=end_ms - start_ms,
+                config=config,
+            )
+            seen = {
+                str(r["word"]).casefold() for r in result["suggestions"]  # type: ignore[index]
+            }
+            merged = list(result["suggestions"])  # type: ignore[arg-type]
+            for row in llm_rows:
+                key = str(row["word"]).casefold()
+                if key not in seen:
+                    seen.add(key)
+                    merged.append(row)
+            result["suggestions"] = merged[:12]
+        return result

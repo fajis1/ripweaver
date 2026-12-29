@@ -93,6 +93,13 @@ class ReviseSessionRequest(BaseModel):
     tier: str | None = Field(default=None, max_length=64)
     enabled: bool | None = None
     absorb_encompassed: bool = True
+    replacement_text: str | None = Field(default=None, max_length=60)
+
+
+class SuggestReplacementsRequest(BaseModel):
+    start_ms: int = Field(ge=0, le=43_200_000)
+    end_ms: int = Field(ge=1, le=43_200_000)
+    use_llm: bool = False
 
 
 class OpenDiscoveredRequest(BaseModel):
@@ -481,7 +488,10 @@ def preview_clip(
         if mode == "edited":
             cfg = get_config_manager().load()
             if getattr(cfg, "family_preview_stem_mute", True):
-                stem_options = _build_stem_options(cfg)
+                revision, words = store.load_session_revision_and_words(session_id)
+                stem_options = _build_stem_options(
+                    cfg, revision=revision, words=words, ffmpeg=ffmpeg
+                )
             try:
                 ffprobe = resolve_ffprobe_path(None)
             except FFprobeError:
@@ -758,7 +768,7 @@ def _record_plan_after_render(
         pass
 
 
-def _build_stem_options(cfg):
+def _build_stem_options(cfg, *, revision=None, words=None, ffmpeg: Path | None = None):
     if getattr(cfg, "family_audio_mute_mode", "full") != "stem":
         return None
     from mkv_episode_matcher.media.family_audio_stem import (
@@ -766,13 +776,60 @@ def _build_stem_options(cfg):
         build_default_separator,
     )
 
+    word_replacer = None
+    if revision is not None:
+        from mkv_episode_matcher.media.family_filter import effective_edits
+        from mkv_episode_matcher.media.family_word_replace import (
+            ConfiguredWordReplacer,
+            build_span_replacement_specs,
+        )
+
+        specs = build_span_replacement_specs(effective_edits(revision), words)
+        remote_url = (
+            getattr(cfg, "external_speech_replace_url", None)
+            if getattr(cfg, "external_ai_enabled", False)
+            else None
+        )
+        if specs and (
+            getattr(cfg, "family_word_replace_enabled", False) or remote_url
+        ):
+            word_replacer = ConfiguredWordReplacer(
+                specs,
+                remote_url=remote_url,
+                model=str(getattr(cfg, "external_speech_replace_model", "f5-tts-v1")),
+                mode=getattr(cfg, "family_word_replace_mode", "inpaint"),
+                ffmpeg=ffmpeg,
+            )
+
     return StemAudioOptions(
         mode="stem",
         surround_mode=getattr(cfg, "family_surround_mute_mode", "center_only"),
         fade_ms=int(getattr(cfg, "family_audio_fade_ms", 20)),
         separator=build_default_separator(cfg),
+        word_replacer=word_replacer,
         fallback_to_full_mute=True,
     )
+
+
+@router.post("/sessions/{session_id}/suggest-replacements")
+def suggest_replacements(
+    session_id: str,
+    body: SuggestReplacementsRequest,
+    store: StoreDep,
+) -> dict:
+    try:
+        cfg = get_config_manager().load() if body.use_llm else None
+        return store.suggest_replacements_for_span(
+            session_id,
+            start_ms=body.start_ms,
+            end_ms=body.end_ms,
+            use_llm=body.use_llm,
+            config=cfg,
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Session not found") from None
+    except FamilyFilterError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
 @router.post("/sessions/{session_id}/render")
@@ -815,7 +872,10 @@ def start_render(session_id: str, body: RenderRequest, store: StoreDep) -> dict:
             if not body.destination_path or not body.destination_path.strip():
                 raise FamilyFilterError("Enter a destination MKV path")
             custom_dest = Path(body.destination_path)
-        stem_options = _build_stem_options(cfg)
+        revision, words = store.load_session_revision_and_words(session_id)
+        stem_options = _build_stem_options(
+            cfg, revision=revision, words=words, ffmpeg=ffmpeg
+        )
         result = store.start_render(
             session_id,
             revision_sha256=body.revision_sha256,

@@ -61,6 +61,9 @@ interface Config {
     family_audio_sep_backend?: 'auto' | 'remote' | 'local_onnx_cpu' | 'local_directml' | 'local_cuda' | 'local_demucs';
     family_audio_sep_model?: string;
     family_preview_stem_mute?: boolean;
+    family_word_replace_enabled?: boolean;
+    family_word_replace_mode?: 'inpaint' | 'clone';
+    family_speech_replace_python?: string;
     external_ai_enabled?: boolean;
     external_ai_fallback_local?: boolean;
     external_asr_url?: string;
@@ -73,6 +76,8 @@ interface Config {
     external_audio_sep_url?: string;
     external_audio_sep_model?: string;
     external_vision_scout_url?: string;
+    external_speech_replace_url?: string;
+    external_speech_replace_model?: string;
     automatic_gemini_ambiguity_fallback: boolean;
     automatic_ai_extra_titles: boolean;
     automatic_organization_enabled: boolean;
@@ -371,6 +376,7 @@ const SettingsView: React.FC<SettingsViewProps> = ({
         llm?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
         audio_sep?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
         vision_scout?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
+        speech_replace?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
     } | null>(null);
     const [externalAIError, setExternalAIError] = useState('');
 
@@ -389,6 +395,7 @@ const SettingsView: React.FC<SettingsViewProps> = ({
                     external_llm_url: config.external_llm_url || null,
                     external_audio_sep_url: config.external_audio_sep_url || null,
                     external_vision_scout_url: config.external_vision_scout_url || null,
+                    external_speech_replace_url: config.external_speech_replace_url || null,
                 }),
             });
             const payload = await response.json();
@@ -1684,6 +1691,32 @@ const SettingsView: React.FC<SettingsViewProps> = ({
                                         </details>
                                     )}
                                 </div>
+                                <div className="space-y-2 border-t border-[var(--border-color)] pt-3">
+                                    <h4 className="font-medium">Local Word Replacement (Phase 2 — Optional)</h4>
+                                    <p className="text-xs text-[var(--text-muted)]">
+                                        Replace chosen muted words with a timing- and context-matched clean word using the actor&rsquo;s voice from the same scene window. Always falls back automatically to Phase 1 vocal-stem muting if the replacement server is offline, the clean reference is shorter than 1.5 s, or the word needs more than 1.15× time-stretch.
+                                    </p>
+                                    <label className="block">
+                                        <input
+                                            type="checkbox"
+                                            className="mr-3"
+                                            checked={Boolean(config.family_word_replace_enabled)}
+                                            onChange={(event) => handleChange('family_word_replace_enabled', event.target.checked)}
+                                        />
+                                        Enable word replacement for findings where a replacement word is chosen
+                                    </label>
+                                    <label className="block max-w-sm">
+                                        <span className="text-xs text-[var(--text-muted)]">Synthesis Mode</span>
+                                        <select
+                                            value={config.family_word_replace_mode || 'inpaint'}
+                                            onChange={(event) => handleChange('family_word_replace_mode', event.target.value)}
+                                            className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                        >
+                                            <option value="inpaint">Inpaint with surrounding scene words (most natural)</option>
+                                            <option value="clone">Zero-shot word clone + time-stretch</option>
+                                        </select>
+                                    </label>
+                                </div>
                                 <button type="button" className="btn btn-secondary" disabled={checkingFamilySetup} onClick={() => void checkFamilySetup()}>
                                     {checkingFamilySetup ? 'Checking…' : 'Check Family setup'}
                                 </button>
@@ -1851,6 +1884,27 @@ const SettingsView: React.FC<SettingsViewProps> = ({
                                 />
                                 <span className="mt-1 block text-xs text-[var(--text-muted)]">NudeNet + SigLIP fast pre-filter on CT 101 · cuts Qwen 8B vision time by ~90%.</span>
                             </label>
+                            <label className="block">
+                                <span className="text-xs text-[var(--text-muted)]">External Speech Replace URL (optional)</span>
+                                <input
+                                    type="url"
+                                    placeholder="http://127.0.0.1:11444"
+                                    value={config.external_speech_replace_url || ''}
+                                    onChange={(event) => handleChange('external_speech_replace_url', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                />
+                                <span className="mt-1 block text-xs text-[var(--text-muted)]">fp32 F5-TTS / Chatterbox word-replacement endpoint on CT 101.</span>
+                            </label>
+                            <label className="block">
+                                <span className="text-xs text-[var(--text-muted)]">Speech Replace Model ID</span>
+                                <input
+                                    type="text"
+                                    placeholder="f5-tts-v1"
+                                    value={config.external_speech_replace_model || 'f5-tts-v1'}
+                                    onChange={(event) => handleChange('external_speech_replace_model', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                />
+                            </label>
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
                             <button
@@ -1866,7 +1920,7 @@ const SettingsView: React.FC<SettingsViewProps> = ({
                         {externalAIError && <p className="text-xs text-red-300">{externalAIError}</p>}
                         {externalAIStatus && (
                             <div className="space-y-1 rounded-lg border border-[var(--border-color)] bg-black/20 p-2.5 text-xs">
-                                {(['asr', 'ollama', 'llm', 'audio_sep', 'vision_scout'] as const).map((key) => {
+                                {(['asr', 'ollama', 'llm', 'audio_sep', 'vision_scout', 'speech_replace'] as const).map((key) => {
                                     const entry = externalAIStatus[key];
                                     if (!entry) return null;
                                     const label =
@@ -1878,7 +1932,9 @@ const SettingsView: React.FC<SettingsViewProps> = ({
                                                 ? 'LLM'
                                                 : key === 'audio_sep'
                                                   ? 'Audio Sep'
-                                                  : 'Vision Scout';
+                                                  : key === 'vision_scout'
+                                                    ? 'Vision Scout'
+                                                    : 'Speech Replace';
                                     return (
                                         <div key={key} className={entry.reachable ? 'text-emerald-200' : 'text-amber-200'}>
                                             <strong>{label}:</strong>{' '}

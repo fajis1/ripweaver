@@ -93,8 +93,29 @@ interface FindingItem {
   effective_start_ms: number;
   effective_end_ms: number;
   effective_action: 'mute' | 'skip' | null;
+  replacement_text?: string | null;
+  flagged_text?: string | null;
   overridden: boolean;
   manual: boolean;
+}
+
+interface ReplacementSuggestion {
+  word: string;
+  syllables: number;
+  estimated_ratio: number;
+  fit: 'great' | 'tight' | 'stretch_risk';
+  reason: string;
+  source: 'dictionary' | 'local_llm';
+}
+
+interface ReplacementSuggestionPayload {
+  flagged_text: string;
+  before_text: string;
+  after_text: string;
+  duration_ms: number;
+  original_syllables: number;
+  inferred_role: string;
+  suggestions: ReplacementSuggestion[];
 }
 
 function getModality(row: Pick<FindingItem, 'category' | 'modality'>): 'video' | 'audio' {
@@ -257,6 +278,9 @@ function FamilyEditorView() {
   const [queueScopeByItem, setQueueScopeByItem] = useState<Record<string, 'video' | 'disc'>>({});
   const [hintsOpenByItem, setHintsOpenByItem] = useState<Record<string, boolean>>({});
   const [hintsDraftByItem, setHintsDraftByItem] = useState<Record<string, string>>({});
+  const [replaceDraft, setReplaceDraft] = useState('');
+  const [replaceCache, setReplaceCache] = useState<Record<string, ReplacementSuggestionPayload>>({});
+  const [replaceBusy, setReplaceBusy] = useState(false);
   const [showMerge, setShowMerge] = useState(false);
   const [mergePath, setMergePath] = useState('');
   const [showRender, setShowRender] = useState(false);
@@ -1484,7 +1508,7 @@ function FamilyEditorView() {
     }
   };
 
-  const commitDraftAction = (action: 'mute' | 'skip' | 'restore') => {
+  const commitDraftAction = (action: 'mute' | 'skip' | 'restore', replacementText?: string | null) => {
     if (!draftRange) return;
     if (action === 'restore') {
       if (activeFindingId) {
@@ -1497,31 +1521,81 @@ function FamilyEditorView() {
       }
       return;
     }
+    const cleanReplacement =
+      action === 'mute' && typeof replacementText === 'string'
+        ? replacementText.trim() || null
+        : action === 'mute' && replacementText === null
+          ? null
+          : undefined;
     if (activeFindingId) {
+      const payload: Record<string, unknown> = {
+        op: 'override',
+        finding_id: activeFindingId,
+        decision: action,
+        start_ms: draftRange.start_ms,
+        end_ms: draftRange.end_ms,
+      };
+      if (cleanReplacement !== undefined) {
+        payload.replacement_text = cleanReplacement;
+      }
       void applyRevision(
-        {
-          op: 'override',
-          finding_id: activeFindingId,
-          decision: action,
-          start_ms: draftRange.start_ms,
-          end_ms: draftRange.end_ms,
-        },
-        `Updated to ${action.toUpperCase()} (${formatMs(draftRange.start_ms)}–${formatMs(draftRange.end_ms)}).`,
+        payload,
+        cleanReplacement
+          ? `Set replacement "${cleanReplacement}" (${formatMs(draftRange.start_ms)}–${formatMs(draftRange.end_ms)}).`
+          : `Updated to ${action.toUpperCase()} (${formatMs(draftRange.start_ms)}–${formatMs(draftRange.end_ms)}).`,
       );
       return;
     }
+    const payload: Record<string, unknown> = {
+      op: 'add_manual',
+      category: draftCategory,
+      action,
+      start_ms: draftRange.start_ms,
+      end_ms: draftRange.end_ms,
+      uncertain: false,
+    };
+    if (cleanReplacement) {
+      payload.replacement_text = cleanReplacement;
+    }
     void applyRevision(
-      {
-        op: 'add_manual',
-        category: draftCategory,
-        action,
-        start_ms: draftRange.start_ms,
-        end_ms: draftRange.end_ms,
-        uncertain: false,
-      },
-      `Added ${action.toUpperCase()} (${formatMs(draftRange.start_ms)}–${formatMs(draftRange.end_ms)}).`,
+      payload,
+      cleanReplacement
+        ? `Added REPLACE "${cleanReplacement}" (${formatMs(draftRange.start_ms)}–${formatMs(draftRange.end_ms)}).`
+        : `Added ${action.toUpperCase()} (${formatMs(draftRange.start_ms)}–${formatMs(draftRange.end_ms)}).`,
     );
   };
+
+  const fetchSuggestions = useCallback(
+    async (sessionId: string, startMs: number, endMs: number, useLlm: boolean) => {
+      const spanKey = `${sessionId}:${startMs}:${endMs}`;
+      setReplaceBusy(true);
+      try {
+        const res = await fetch(
+          `/family/sessions/${encodeURIComponent(sessionId)}/suggest-replacements`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ start_ms: startMs, end_ms: endMs, use_llm: useLlm }),
+          },
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as ReplacementSuggestionPayload;
+        setReplaceCache((prev) => ({ ...prev, [spanKey]: data }));
+      } finally {
+        setReplaceBusy(false);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!activeId || !draftRange || !activeFindingId) return;
+    const found = detail?.findings.find((f) => f.finding_id === activeFindingId) ?? null;
+    if (found && getModality(found) !== 'audio') return;
+    const spanKey = `${activeId}:${draftRange.start_ms}:${draftRange.end_ms}`;
+    if (replaceCache[spanKey]) return;
+    void fetchSuggestions(activeId, draftRange.start_ms, draftRange.end_ms, false);
+  }, [activeId, activeFindingId, detail?.findings, draftRange, fetchSuggestions, replaceCache]);
 
   const handleAlignWindow = async () => {
     if (!activeId || !draftRange) return;
@@ -1845,6 +1919,17 @@ function FamilyEditorView() {
   const completedSessions = useMemo(() => sessions.filter((s) => Boolean(s.archived)), [sessions]);
 
   const activeFinding = detail?.findings.find((f) => f.finding_id === activeFindingId) ?? null;
+  const activeIsAudioEdit = activeFinding
+    ? getModality(activeFinding) === 'audio'
+    : draftCategory !== 'sexual_scene';
+  const replaceSpanKey = activeId && draftRange && activeIsAudioEdit
+    ? `${activeId}:${draftRange.start_ms}:${draftRange.end_ms}`
+    : null;
+  const activeSuggestions = replaceSpanKey ? replaceCache[replaceSpanKey] ?? null : null;
+
+  useEffect(() => {
+    setReplaceDraft(activeFinding?.replacement_text ?? '');
+  }, [activeFinding?.finding_id, activeFinding?.replacement_text]);
 
   return (
     <div className="h-full flex flex-col gap-3 overflow-hidden">
@@ -2705,6 +2790,90 @@ function FamilyEditorView() {
               )}
             </div>
 
+            {activeIsAudioEdit && draftRange && activeId && (
+              <div className="rounded-lg border border-violet-500/30 bg-violet-500/5 px-3 py-2 flex flex-col gap-1.5 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-violet-200">Word Replace (optional):</span>
+                  {(activeSuggestions?.flagged_text || activeFinding?.flagged_text) && (
+                    <span className="font-mono text-rose-200 bg-rose-500/15 px-1.5 py-0.5 rounded">
+                      &ldquo;{activeSuggestions?.flagged_text || activeFinding?.flagged_text}&rdquo;
+                    </span>
+                  )}
+                  {activeSuggestions && (
+                    <span className="text-[var(--text-muted)]">
+                      {activeSuggestions.original_syllables} syl · {activeSuggestions.duration_ms} ms · {activeSuggestions.inferred_role}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    disabled={replaceBusy}
+                    className="ml-auto px-2 py-0.5 rounded bg-[var(--bg-tertiary)] text-cyan-200 hover:bg-slate-600 disabled:opacity-50"
+                    onClick={() => void fetchSuggestions(activeId, draftRange.start_ms, draftRange.end_ms, true)}
+                  >
+                    {replaceBusy ? 'Thinking…' : 'More AI ideas'}
+                  </button>
+                </div>
+                {activeSuggestions && activeSuggestions.suggestions.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {activeSuggestions.suggestions.map((sug) => {
+                      const fitStyle =
+                        sug.fit === 'great'
+                          ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-100 hover:bg-emerald-500/25'
+                          : sug.fit === 'tight'
+                            ? 'border-amber-400/50 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25'
+                            : 'border-slate-500/50 bg-slate-700/40 text-slate-200 hover:bg-slate-600/50';
+                      return (
+                        <button
+                          key={`${sug.source}-${sug.word}`}
+                          type="button"
+                          title={`${sug.reason} (${sug.estimated_ratio.toFixed(2)}× est. timing · ${sug.source})`}
+                          className={`px-2 py-0.5 rounded border text-[11px] transition ${fitStyle}`}
+                          onClick={() => {
+                            setReplaceDraft(sug.word);
+                            commitDraftAction('mute', sug.word);
+                          }}
+                        >
+                          {sug.word}{' '}
+                          <span className="opacity-70 font-mono text-[10px]">
+                            {sug.syllables}s · {sug.estimated_ratio.toFixed(2)}×
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    maxLength={60}
+                    value={replaceDraft}
+                    onChange={(event) => setReplaceDraft(event.target.value)}
+                    placeholder="Custom clean replacement word…"
+                    className="flex-1 min-w-[180px] rounded bg-[var(--bg-primary)] border border-[var(--border-color)] px-2 py-1 text-xs text-white"
+                  />
+                  <button
+                    type="button"
+                    disabled={busy || !replaceDraft.trim()}
+                    className="px-2.5 py-1 rounded bg-violet-600/90 hover:bg-violet-500 text-white font-semibold disabled:opacity-40"
+                    onClick={() => commitDraftAction('mute', replaceDraft)}
+                  >
+                    Apply Replace
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy || !activeFinding?.replacement_text}
+                    className="px-2.5 py-1 rounded bg-[var(--bg-tertiary)] hover:bg-slate-600 text-slate-200 disabled:opacity-40"
+                    onClick={() => {
+                      setReplaceDraft('');
+                      commitDraftAction('mute', null);
+                    }}
+                  >
+                    Clear (Stem Mute)
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Full-movie overview bar */}
             <div className="relative h-2.5 rounded bg-[var(--bg-tertiary)] overflow-hidden">
               {detail.effective_edits.map((edit, idx) => {
@@ -2804,6 +2973,11 @@ function FamilyEditorView() {
                           </span>
                         )}
                         <span className="px-1.5 py-0.5 rounded bg-slate-700/70 text-slate-200">{row.tier ?? row.category.replace('_', ' ')}</span>
+                        {row.replacement_text && (
+                          <span className="px-1.5 py-0.5 rounded bg-violet-500/25 border border-violet-400/40 text-violet-100">
+                            → &ldquo;{row.replacement_text}&rdquo;
+                          </span>
+                        )}
                         {row.uncertain && <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300">uncertain</span>}
                         {row.decision === 'disabled' && (
                           <span className="px-1.5 py-0.5 rounded bg-zinc-600/30 text-zinc-400 uppercase font-semibold">off</span>

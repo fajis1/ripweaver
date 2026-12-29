@@ -191,6 +191,8 @@ class Config(BaseModel):
     external_audio_sep_url: str | None = None
     external_audio_sep_model: str = "bs-roformer-v1"
     external_vision_scout_url: str | None = None
+    external_speech_replace_url: str | None = None
+    external_speech_replace_model: str = "f5-tts-v1"
     family_audio_mute_mode: Literal["full", "stem"] = "stem"
     family_surround_mute_mode: Literal["center_only", "full_mix"] = "center_only"
     family_audio_fade_ms: int = Field(default=20, ge=10, le=50)
@@ -205,6 +207,9 @@ class Config(BaseModel):
     ] = "auto"
     family_audio_sep_model: str = "UVR-MDX-NET-Voc_FT.onnx"
     family_preview_stem_mute: bool = True
+    family_word_replace_enabled: bool = False
+    family_word_replace_mode: Literal["inpaint", "clone"] = "inpaint"
+    family_speech_replace_python: Path | None = None
 
     @field_validator(
         "external_asr_url",
@@ -212,6 +217,7 @@ class Config(BaseModel):
         "external_llm_url",
         "external_audio_sep_url",
         "external_vision_scout_url",
+        "external_speech_replace_url",
     )
     @classmethod
     def validate_external_urls(cls, value: str | None) -> str | None:
@@ -232,6 +238,7 @@ class Config(BaseModel):
         "external_asr_family_model",
         "external_llm_model",
         "external_audio_sep_model",
+        "external_speech_replace_model",
         "family_audio_sep_model",
         "family_vision_model",
         "external_ollama_vision_model",

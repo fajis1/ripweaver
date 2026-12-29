@@ -468,6 +468,7 @@ class ExternalAICheckRequest(BaseModel):
     external_llm_url: str | None = None
     external_audio_sep_url: str | None = None
     external_vision_scout_url: str | None = None
+    external_speech_replace_url: str | None = None
 
 
 @router.post("/external-ai/check", dependencies=[Depends(require_local_control)])
@@ -478,6 +479,7 @@ def check_external_ai_servers(request: ExternalAICheckRequest):
         probe_external_audio_sep,
         probe_external_ollama,
         probe_external_openai_llm,
+        probe_external_speech_replace,
         probe_external_vision_scout,
         validate_trusted_ai_url,
     )
@@ -488,6 +490,7 @@ def check_external_ai_servers(request: ExternalAICheckRequest):
         "llm": None,
         "audio_sep": None,
         "vision_scout": None,
+        "speech_replace": None,
     }
     for key, raw, prober in (
         ("asr", request.external_asr_url, probe_external_asr_server),
@@ -498,6 +501,11 @@ def check_external_ai_servers(request: ExternalAICheckRequest):
             "vision_scout",
             request.external_vision_scout_url,
             probe_external_vision_scout,
+        ),
+        (
+            "speech_replace",
+            request.external_speech_replace_url,
+            probe_external_speech_replace,
         ),
     ):
         if raw is None or not raw.strip():

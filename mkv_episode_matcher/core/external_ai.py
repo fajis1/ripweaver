@@ -840,3 +840,107 @@ def scout_remote_frames_batch(
             "label": str(label)[:80] if isinstance(label, str) and label.strip() else None,
         })
     return cleaned
+
+
+MAX_REPLACE_RESPONSE_BYTES = 32 * 1024 * 1024  # 32 MiB cap for float32 replacement WAV
+
+
+def probe_external_speech_replace(
+    base_url: str,
+    *,
+    project_id: str = "ripweaver",
+    timeout: float = 4.0,
+) -> dict[str, Any]:
+    """Non-waking probe of /health and /v1/models on an external speech-replace server."""
+    url = validate_trusted_ai_url(base_url)
+    if not url:
+        return {
+            "reachable": False,
+            "sleeping": None,
+            "loaded_models": [],
+            "models": [],
+            "error": "No URL configured",
+        }
+    headers = {"X-Project-Id": project_id, "Accept": "application/json"}
+    sleeping: bool | None = None
+    loaded_models: list[str] = []
+    try:
+        health = _read_json_response(
+            urllib.request.Request(f"{url}/health", headers=headers, method="GET"),
+            timeout=timeout,
+        )
+        if isinstance(health.get("sleeping"), bool):
+            sleeping = health["sleeping"]
+        if isinstance(health.get("loaded_models"), list):
+            loaded_models = [
+                item for item in health["loaded_models"] if isinstance(item, str)
+            ]
+    except ExternalAIError as exc:
+        return {
+            "reachable": False,
+            "sleeping": None,
+            "loaded_models": [],
+            "models": [],
+            "error": str(exc),
+        }
+    models: list[str] = []
+    try:
+        listing = _read_json_response(
+            urllib.request.Request(f"{url}/v1/models", headers=headers, method="GET"),
+            timeout=timeout,
+        )
+        models = _extract_model_ids(listing)
+    except ExternalAIError:
+        pass
+    return {
+        "reachable": True,
+        "sleeping": sleeping,
+        "loaded_models": loaded_models,
+        "models": models,
+        "error": None,
+    }
+
+
+def replace_remote_word_audio(
+    base_url: str,
+    ref_wav_bytes: bytes,
+    *,
+    ref_text: str,
+    replacement_text: str,
+    target_duration_ms: int,
+    mode: str = "inpaint",
+    model: str = "f5-tts-v1",
+    project_id: str = "ripweaver",
+    timeout: float = 60.0,
+) -> bytes:
+    """Send reference vocals WAV + text to /v1/audio/replace-word and return float32 WAV."""
+    url = validate_trusted_ai_url(base_url)
+    if not url:
+        raise ExternalAIError("No external speech-replacement URL is configured")
+    model_id = validate_external_model_id(model)
+    if not ref_wav_bytes or len(ref_wav_bytes) > MAX_AUDIO_BYTES:
+        raise ExternalAIError("Reference audio size is outside the server limit")
+    body, content_type = _build_multipart_files_body(
+        fields=[
+            ("model", str(model_id)),
+            ("mode", "clone" if mode == "clone" else "inpaint"),
+            ("ref_text", ref_text[:240]),
+            ("replacement_text", replacement_text[:60]),
+            ("target_duration_ms", str(max(1, int(target_duration_ms)))),
+            ("output_format", "wav_f32"),
+        ],
+        files=[("ref_audio", "ref.wav", ref_wav_bytes)],
+    )
+    request = urllib.request.Request(
+        f"{url}/v1/audio/replace-word",
+        data=body,
+        headers={
+            "Content-Type": content_type,
+            "Accept": "audio/wav",
+            "X-Project-Id": project_id,
+        },
+        method="POST",
+    )
+    return _read_binary_response(
+        request, timeout=timeout, max_bytes=MAX_REPLACE_RESPONSE_BYTES
+    )
