@@ -43,7 +43,7 @@ class ToolInstallBusyError(RuntimeError):
 class ToolInstallSpec:
     tool_id: str
     label: str
-    kind: Literal["winget", "family"]
+    kind: Literal["winget", "family", "bundle"]
     required: bool
     description: str
     winget_id: str | None = None
@@ -165,6 +165,13 @@ TOOL_CATALOG: tuple[ToolInstallSpec, ...] = (
         required=False,
         description="Strict fp32 CUDA separation for NVIDIA GPUs (no bf16).",
         separator_backend="cuda",
+    ),
+    ToolInstallSpec(
+        tool_id="core_bundle",
+        label="All Missing Core Tools (FFmpeg, HandBrakeCLI, MakeMKV)",
+        kind="bundle",
+        required=True,
+        description="Installs every missing required tool sequentially via winget.",
     ),
 )
 
@@ -330,6 +337,9 @@ class ToolInstallManager:
         return {
             "platform": sys.platform,
             "winget_available": bool(winget_exe),
+            "missing_core_count": sum(
+                1 for item in items if item["required"] and not item["installed"]
+            ),
             "tools": items,
             "family_runtimes": {
                 "timing_installed": timing_found,
@@ -387,6 +397,8 @@ class ToolInstallManager:
         try:
             if spec.kind == "winget":
                 self._run_winget_install(spec, runner)
+            elif spec.kind == "bundle":
+                self._run_core_bundle_install(spec, runner)
             else:
                 self._run_family_install(spec, runner)
         except (FamilyFilterError, OSError, subprocess.TimeoutExpired) as exc:
@@ -401,6 +413,41 @@ class ToolInstallManager:
                 label=spec.label,
                 message=detail,
             )
+
+    def _run_core_bundle_install(
+        self, spec: ToolInstallSpec, runner: Callable[..., int]
+    ) -> None:
+        if sys.platform != "win32":
+            raise FamilyFilterError(
+                "Automated winget install is only available on Windows."
+            )
+        winget_exe = shutil.which("winget")
+        if not winget_exe:
+            raise FamilyFilterError(
+                "Windows Package Manager (winget) was not found. Use the official download links."
+            )
+        core_ids = ("ffmpeg", "handbrake", "makemkv")
+        total = len(core_ids)
+        for idx, child_id in enumerate(core_ids, start=1):
+            child = _SPEC_BY_ID[child_id]
+            assert child.winget_id is not None
+            self._set_status(
+                status="running",
+                tool_id=spec.tool_id,
+                label=spec.label,
+                message=f"Installing {idx}/{total}: {child.label}…",
+            )
+            rc = runner(_winget_args(winget_exe, child.winget_id), timeout=900)
+            if rc not in WINGET_ALREADY_INSTALLED_CODES:
+                raise FamilyFilterError(
+                    f"winget exited with code {rc} while installing {child.label}."
+                )
+        self._set_status(
+            status="completed",
+            tool_id=spec.tool_id,
+            label=spec.label,
+            message="All core tools (FFmpeg, HandBrakeCLI, MakeMKV) installed. Refreshing detected tools…",
+        )
 
     def _run_winget_install(
         self, spec: ToolInstallSpec, runner: Callable[..., int]

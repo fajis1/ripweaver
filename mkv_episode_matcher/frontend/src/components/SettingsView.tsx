@@ -253,6 +253,7 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
     const [toolsCatalog, setToolsCatalog] = useState<{
         platform: string;
         winget_available: boolean;
+        missing_core_count?: number;
         tools: Array<{
             tool_id: string;
             label: string;
@@ -937,30 +938,9 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                     <h3 className="text-xl font-semibold text-white border-b border-[var(--border-color)] pb-2">External Tools and Defaults</h3>
                     <p className="text-sm text-[var(--text-muted)]">Use Detect installed tools to find executables on Windows PATH and standard install locations. The tool is not launched during detection.</p>
                     <button type="button" className="btn btn-secondary" onClick={discoverTools}>Detect installed tools</button>
-                    {toolsCatalog && (
-                        <div className="space-y-3 rounded-xl border border-[var(--border-color)] bg-black/15 p-3 text-xs">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                                <div>
-                                    <div className="font-semibold text-white text-sm">Quick Install External Tools</div>
-                                    <div className="text-[var(--text-muted)]">
-                                        {toolsCatalog.winget_available
-                                            ? 'Click Install with winget for any missing tool (prompts before accepting publisher licenses), or copy the command.'
-                                            : 'Use the official download links or copy the install command for your OS.'}
-                                    </div>
-                                </div>
-                                <button type="button" className="btn btn-secondary text-xs py-1 px-2" onClick={() => void fetchToolsCatalog()}>Refresh status</button>
-                            </div>
-                            {installStatus && installStatus.status !== 'idle' && (
-                                <div className={`rounded-lg border p-2 ${
-                                    installStatus.status === 'running'
-                                        ? 'border-sky-400/40 bg-sky-500/10 text-sky-100'
-                                        : installStatus.status === 'completed'
-                                            ? 'border-emerald-400/40 bg-emerald-500/10 text-emerald-100'
-                                            : 'border-red-400/40 bg-red-500/10 text-red-100'
-                                }`}>
-                                    <strong>{installStatus.label}:</strong> {installStatus.message}
-                                </div>
-                            )}
+                    {toolsCatalog && (() => {
+                        const missingCore = toolsCatalog.tools.filter((tool) => tool.required && !tool.installed);
+                        const toolGrid = (
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
                                 {toolsCatalog.tools.map((tool) => (
                                     <div key={tool.tool_id} className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-tertiary)]/30 p-2.5 space-y-1.5">
@@ -1000,8 +980,67 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                     </div>
                                 ))}
                             </div>
-                        </div>
-                    )}
+                        );
+                        return (
+                            <div className="space-y-3 rounded-xl border border-[var(--border-color)] bg-black/15 p-3 text-xs">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        <div>
+                                            <div className="font-semibold text-white text-sm">Quick Install External Tools</div>
+                                            <div className="text-[var(--text-muted)]">
+                                                {missingCore.length === 0
+                                                    ? 'All required core tools are detected and ready.'
+                                                    : toolsCatalog.winget_available
+                                                        ? 'Click Install All Missing Core Tools for a 1-click setup, or install individually below.'
+                                                        : 'Use the official download links or copy the install command for your OS.'}
+                                            </div>
+                                        </div>
+                                        {missingCore.length === 0 && (
+                                            <span className="rounded-full border border-emerald-400/40 bg-emerald-500/20 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-200">
+                                                All core tools ready
+                                            </span>
+                                        )}
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        {missingCore.length > 0 && toolsCatalog.winget_available && (
+                                            <button
+                                                type="button"
+                                                className="btn btn-primary text-xs py-1 px-3"
+                                                disabled={installStatus?.status === 'running'}
+                                                onClick={() => void triggerToolInstall(
+                                                    'core_bundle',
+                                                    'All Missing Core Tools (FFmpeg, HandBrakeCLI, MakeMKV)',
+                                                    `Runs winget sequentially for:\n${missingCore.map((item) => `• ${item.label} (${item.winget_id})`).join('\n')}\n\nEach package's source/publisher license agreement will be accepted automatically.`,
+                                                )}
+                                            >
+                                                Install All Missing Core Tools (1 Click)
+                                            </button>
+                                        )}
+                                        <button type="button" className="btn btn-secondary text-xs py-1 px-2" onClick={() => void fetchToolsCatalog()}>Refresh status</button>
+                                    </div>
+                                </div>
+                                {installStatus && installStatus.status !== 'idle' && (
+                                    <div className={`rounded-lg border p-2 ${
+                                        installStatus.status === 'running'
+                                            ? 'border-sky-400/40 bg-sky-500/10 text-sky-100'
+                                            : installStatus.status === 'completed'
+                                                ? 'border-emerald-400/40 bg-emerald-500/10 text-emerald-100'
+                                                : 'border-red-400/40 bg-red-500/10 text-red-100'
+                                    }`}>
+                                        <strong>{installStatus.label}:</strong> {installStatus.message}
+                                    </div>
+                                )}
+                                {missingCore.length === 0 ? (
+                                    <details>
+                                        <summary className="cursor-pointer text-[var(--text-muted)] hover:text-white">
+                                            Show individual &amp; optional tools ({toolsCatalog.tools.length})
+                                        </summary>
+                                        <div className="mt-2">{toolGrid}</div>
+                                    </details>
+                                ) : toolGrid}
+                            </div>
+                        );
+                    })()}
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                         {[
                             ['makemkv_path', 'makemkvcon executable'],

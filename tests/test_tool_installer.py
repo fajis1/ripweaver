@@ -154,3 +154,37 @@ def test_cli_doctor_reports_status_without_installing(monkeypatch):
     assert res.exit_code == 0, res.output
     assert "FFmpeg & FFprobe" in res.output
     assert "HandBrakeCLI" in res.output
+
+
+def test_core_bundle_installs_all_three_sequentially(monkeypatch):
+    mgr = ToolInstallManager()
+    seen_ids: list[str] = []
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        "mkv_episode_matcher.backend.tool_installer.shutil.which",
+        lambda name: "C:/Windows/System32/winget.exe" if name == "winget" else None,
+    )
+
+    def fake_runner(cmd, timeout=900):
+        idx = cmd.index("--id") + 1
+        seen_ids.append(cmd[idx])
+        return -1978335189 if cmd[idx] == "HandBrake.HandBrake.CLI" else 0
+
+    result = mgr.start_install(
+        "core_bundle", confirm_install=True, runner=fake_runner, background=False
+    )
+    assert result["status"] == "completed"
+    assert seen_ids == [
+        "Gyan.FFmpeg",
+        "HandBrake.HandBrake.CLI",
+        "GuinpinSoft.MakeMKV",
+    ]
+    catalog = mgr.get_catalog({
+        "ffmpeg_path": "C:/tools/ffmpeg.exe",
+        "handbrake_path": None,
+        "makemkv_path": None,
+        "tesseract_path": None,
+    })
+    assert catalog["missing_core_count"] == 2
+    assert all(row["tool_id"] != "core_bundle" for row in catalog["tools"])

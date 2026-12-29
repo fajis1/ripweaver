@@ -25,20 +25,17 @@ OpenSubtitles.com API key unless the local-only subtitle provider is selected.
 TMDb improves canonical metadata. Gemini and Tesseract OCR are optional.
 
 > **One-click install (Windows):** Inside **Settings → External Tools and
-> Defaults**, click **Install with winget** next to any missing tool (you are
-> prompted to confirm publisher licenses before each install). Or run the
-> copy-paste commands below:
+> Defaults**, click **Install All Missing Core Tools (1 Click)** (or click
+> **Install with winget** next to any individual tool — you are prompted to
+> confirm publisher licenses before each install). Or paste this single line in
+> PowerShell:
 
 ```powershell
-# Windows (PowerShell + winget) — Core tools
-winget install --exact --id Gyan.FFmpeg --source winget
-winget install --exact --id HandBrake.HandBrake.CLI --source winget
-winget install --exact --id GuinpinSoft.MakeMKV --source winget
+# Windows 1-liner (PowerShell + winget) — installs FFmpeg, HandBrakeCLI, and MakeMKV
+winget install --exact --id Gyan.FFmpeg --source winget; winget install --exact --id HandBrake.HandBrake.CLI --source winget; winget install --exact --id GuinpinSoft.MakeMKV --source winget
 
 # Optional (bonus OCR + local Family Planning AI tools)
-winget install --exact --id UB-Mannheim.TesseractOCR --source winget
-winget install --exact --id astral-sh.uv --source winget
-winget install --exact --id Ollama.Ollama --source winget
+winget install --exact --id UB-Mannheim.TesseractOCR --source winget; winget install --exact --id astral-sh.uv --source winget; winget install --exact --id Ollama.Ollama --source winget
 ```
 
 Run `mkv-match doctor` (or `RipWeaver.exe doctor`) anytime to see what is

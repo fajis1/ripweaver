@@ -48,24 +48,21 @@ Use **Settings** in the local dashboard to configure:
 The dashboard can discover common executable locations and provides local
 folder pickers. External programs and provider credentials are not bundled.
 
-On Windows, **Settings → External Tools and Defaults** also provides guarded
-**Install with winget** buttons for each missing tool (with an explicit
-confirmation prompt before running `winget`). Run `mkv-match doctor` (or
-`RipWeaver.exe doctor`) to print a checklist of installed vs missing tools.
+On Windows, **Settings → External Tools and Defaults** also provides a
+1-click **Install All Missing Core Tools (1 Click)** button plus individual
+guarded **Install with winget** buttons (with an explicit confirmation prompt
+before running `winget`). Run `mkv-match doctor` (or `RipWeaver.exe doctor`) to
+print a checklist of installed vs missing tools.
 
 ### Copy-paste external tool install commands
 
-**Windows (`winget`):**
+**Windows 1-liner (`winget`):**
 ```powershell
-# Core pipeline
-winget install --exact --id Gyan.FFmpeg --source winget
-winget install --exact --id HandBrake.HandBrake.CLI --source winget
-winget install --exact --id GuinpinSoft.MakeMKV --source winget
+# Core pipeline (FFmpeg + HandBrakeCLI + MakeMKV)
+winget install --exact --id Gyan.FFmpeg --source winget; winget install --exact --id HandBrake.HandBrake.CLI --source winget; winget install --exact --id GuinpinSoft.MakeMKV --source winget
 
 # Optional OCR and local Family Planning prerequisites
-winget install --exact --id UB-Mannheim.TesseractOCR --source winget
-winget install --exact --id astral-sh.uv --source winget
-winget install --exact --id Ollama.Ollama --source winget
+winget install --exact --id UB-Mannheim.TesseractOCR --source winget; winget install --exact --id astral-sh.uv --source winget; winget install --exact --id Ollama.Ollama --source winget
 ```
 
 **Ubuntu / Debian (`apt`):**
