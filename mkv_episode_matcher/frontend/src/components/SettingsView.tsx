@@ -40,8 +40,14 @@ interface Config {
     automatic_family_scan?: boolean;
     family_scan_mode?: 'guided_vision' | 'coarse_to_fine' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
     family_advisory_search_enabled?: boolean;
+    family_dtdd_enabled?: boolean;
+    doesthedogdie_api_key?: string;
     family_coarse_step_seconds?: number;
     family_guided_window_pad_seconds?: number;
+    family_vision_scout_enabled?: boolean;
+    family_scout_step_seconds?: number;
+    family_scout_nudenet_threshold?: number;
+    family_scout_siglip_threshold?: number;
     family_vision_model?: string;
     external_ollama_vision_model?: string;
     family_analyzer_path?: string;
@@ -65,6 +71,7 @@ interface Config {
     external_llm_model?: string;
     external_audio_sep_url?: string;
     external_audio_sep_model?: string;
+    external_vision_scout_url?: string;
     automatic_gemini_ambiguity_fallback: boolean;
     automatic_ai_extra_titles: boolean;
     automatic_organization_enabled: boolean;
@@ -316,6 +323,7 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
         ollama?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
         llm?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
         audio_sep?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
+        vision_scout?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
     } | null>(null);
     const [externalAIError, setExternalAIError] = useState('');
 
@@ -333,6 +341,7 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                     external_ollama_url: config.external_ollama_url || null,
                     external_llm_url: config.external_llm_url || null,
                     external_audio_sep_url: config.external_audio_sep_url || null,
+                    external_vision_scout_url: config.external_vision_scout_url || null,
                 }),
             });
             const payload = await response.json();
@@ -1125,7 +1134,61 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                     Opt-in only. Sends only the cleaned movie title and release year to look up public Parents Guide scene cues—never your MKV file, transcript, or local paths. You can also paste offline hints per movie in the Family Planning Queue.
                                 </span>
                             </label>
-                            <label className="block max-w-sm">
+                            <div className="space-y-2 border-t border-[var(--border-color)] pt-2.5">
+                                <label className="block">
+                                    <input
+                                        type="checkbox"
+                                        className="mr-2.5"
+                                        checked={Boolean(config.family_dtdd_enabled)}
+                                        onChange={(event) => handleChange('family_dtdd_enabled', event.target.checked)}
+                                    />
+                                    <span className="font-medium">Allow DoesTheDogDie.com community trigger lookup (Title/Year only, free API key)</span>
+                                </label>
+                                <label className="block max-w-sm">
+                                    <span className="text-xs text-[var(--text-muted)]">
+                                        DoesTheDogDie API key{' '}
+                                        {config.credential_status?.doesthedogdie?.configured
+                                            ? `(Saved${config.credential_status.doesthedogdie.last4 ? ` ••••${config.credential_status.doesthedogdie.last4}` : ''})`
+                                            : '(not set — stored in local .env)'}
+                                    </span>
+                                    <input
+                                        type="password"
+                                        autoComplete="off"
+                                        placeholder={config.credential_status?.doesthedogdie?.configured ? 'Leave blank to keep saved key' : 'Paste key from doesthedogdie.com/profile'}
+                                        value={config.doesthedogdie_api_key || ''}
+                                        onChange={(event) => handleChange('doesthedogdie_api_key', event.target.value)}
+                                        className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-1.5 text-xs text-white"
+                                    />
+                                </label>
+                            </div>
+                            <div className="space-y-2 border-t border-[var(--border-color)] pt-2.5">
+                                <label className="block">
+                                    <input
+                                        type="checkbox"
+                                        className="mr-2.5"
+                                        checked={config.family_vision_scout_enabled !== false}
+                                        onChange={(event) => handleChange('family_vision_scout_enabled', event.target.checked)}
+                                    />
+                                    <span className="font-medium">Use fast Vision Scout pre-filter (NudeNet + SigLIP) before Qwen Vision</span>
+                                    <span className="mt-1 block text-xs text-[var(--text-muted)]">
+                                        Scores the movie quickly in batches and sends only flagged windows to Qwen 8B. Falls back cleanly to the coarse-to-fine sweep if unavailable.
+                                    </span>
+                                </label>
+                                <label className="block max-w-sm">
+                                    <span className="text-xs text-[var(--text-muted)]">Scout Frame Interval</span>
+                                    <select
+                                        value={String(config.family_scout_step_seconds ?? 2)}
+                                        onChange={(event) => handleChange('family_scout_step_seconds', Number(event.target.value))}
+                                        className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                    >
+                                        <option value="1">1 frame every 1s (highest recall)</option>
+                                        <option value="2">1 frame every 2s (default)</option>
+                                        <option value="3">1 frame every 3s (faster)</option>
+                                        <option value="5">1 frame every 5s (lightest)</option>
+                                    </select>
+                                </label>
+                            </div>
+                            <label className="block max-w-sm border-t border-[var(--border-color)] pt-2.5">
                                 <span className="text-xs text-[var(--text-muted)]">Coarse Sweep Strength (for Guided &amp; Coarse-to-Fine)</span>
                                 <select
                                     value={String(config.family_coarse_step_seconds ?? 12)}
@@ -1513,6 +1576,17 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                     <option value="mdx-voc-ft">Fastest · 2.5 GB VRAM · ~1.8s/10s warm (5.6× RT)</option>
                                 </datalist>
                             </label>
+                            <label className="block md:col-span-2">
+                                <span className="text-xs text-[var(--text-muted)]">External Vision Scout URL (optional)</span>
+                                <input
+                                    type="url"
+                                    placeholder="http://127.0.0.1:11442"
+                                    value={config.external_vision_scout_url || ''}
+                                    onChange={(event) => handleChange('external_vision_scout_url', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                />
+                                <span className="mt-1 block text-xs text-[var(--text-muted)]">NudeNet + SigLIP fast pre-filter on CT 101 · cuts Qwen 8B vision time by ~90%.</span>
+                            </label>
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
                             <button
@@ -1528,10 +1602,19 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                         {externalAIError && <p className="text-xs text-red-300">{externalAIError}</p>}
                         {externalAIStatus && (
                             <div className="space-y-1 rounded-lg border border-[var(--border-color)] bg-black/20 p-2.5 text-xs">
-                                {(['asr', 'ollama', 'llm', 'audio_sep'] as const).map((key) => {
+                                {(['asr', 'ollama', 'llm', 'audio_sep', 'vision_scout'] as const).map((key) => {
                                     const entry = externalAIStatus[key];
                                     if (!entry) return null;
-                                    const label = key === 'asr' ? 'ASR' : key === 'ollama' ? 'Ollama' : key === 'llm' ? 'LLM' : 'Audio Sep';
+                                    const label =
+                                        key === 'asr'
+                                            ? 'ASR'
+                                            : key === 'ollama'
+                                              ? 'Ollama'
+                                              : key === 'llm'
+                                                ? 'LLM'
+                                                : key === 'audio_sep'
+                                                  ? 'Audio Sep'
+                                                  : 'Vision Scout';
                                     return (
                                         <div key={key} className={entry.reachable ? 'text-emerald-200' : 'text-amber-200'}>
                                             <strong>{label}:</strong>{' '}

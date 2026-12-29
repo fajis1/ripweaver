@@ -34,6 +34,10 @@ from mkv_episode_matcher.media.family_filter import (
     Finding,
 )
 from mkv_episode_matcher.media.family_vision import LocalVision, WindowFindings
+from mkv_episode_matcher.media.family_vision_scout import (
+    VisionScout,
+    VisionScoutUnavailableError,
+)
 
 TIMING_WORKER = Path(__file__).with_name("family_timing_worker.py")
 CHUNK_MS = 120_000
@@ -670,6 +674,9 @@ class LocalMovieAnalysis:
         guided_window_pad_seconds: int = 150,
         scene_cues: Sequence[str] = (),
         advisory_severity: str | None = None,
+        direct_hint_windows: Sequence[tuple[int, int]] = (),
+        vision_scout: VisionScout | None = None,
+        scout_step_seconds: int = 2,
     ):
         if timing_python is None and not remote_asr_url:
             raise FamilyFilterError(
@@ -700,6 +707,11 @@ class LocalMovieAnalysis:
         self.advisory_severity = (
             str(advisory_severity).strip().lower() if advisory_severity else None
         )
+        self.direct_hint_windows: tuple[tuple[int, int], ...] = tuple(
+            (int(s), int(e)) for s, e in direct_hint_windows if int(e) > int(s)
+        )
+        self.vision_scout = vision_scout
+        self.scout_step_seconds = max(1, min(10, int(scout_step_seconds)))
 
     @contextmanager
     def _timing_process(self, attempt: Path) -> Iterator[_LazyTimingSession]:
@@ -1814,6 +1826,110 @@ class LocalMovieAnalysis:
                 kept.append(hit.model_copy(update={"uncertain": True}))
         return kept
 
+    @staticmethod
+    def _read_scout_checkpoint(ckpt: Path | None) -> list[tuple[int, int]] | None:
+        if ckpt is None or not ckpt.is_file() or ckpt.is_symlink():
+            return None
+        try:
+            raw = json.loads(ckpt.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, list):
+            return None
+        return [
+            (pair[0], pair[1])
+            for pair in raw
+            if isinstance(pair, list)
+            and len(pair) == 2
+            and all(isinstance(v, int) for v in pair)
+        ]
+
+    def _run_scout_sweep(
+        self,
+        source: Path,
+        attempt: Path,
+        *,
+        uncovered: list[tuple[int, int]],
+        duration: int,
+        video_index: int,
+        deadline: float,
+        progress_callback: Callable[[str, float], None] | None,
+        checkpoint_root: Path | None,
+    ) -> list[tuple[int, int]]:
+        scout = self.vision_scout
+        if scout is None or not uncovered:
+            return []
+        step_ms = self.scout_step_seconds * 1000
+        segments = self._split_segments(uncovered)
+        total = max(1, len(segments))
+        flagged_windows: list[tuple[int, int]] = []
+        pad_ms = 20_000
+        for idx, (seg_start, seg_end) in enumerate(segments):
+            self._check_stop(deadline)
+            if progress_callback is not None:
+                progress_callback(
+                    f"Pass 3/4 · Fast Vision Scout (NudeNet + SigLIP) ({idx + 1}/{total})…",
+                    round(52.0 + (idx / total) * 20.0, 1),
+                )
+            ckpt = (
+                checkpoint_root / f"scout-seg-{seg_start:09d}-{seg_end:09d}.json"
+                if checkpoint_root is not None
+                else None
+            )
+            cached = self._read_scout_checkpoint(ckpt)
+            if cached is not None:
+                flagged_windows.extend(cached)
+                continue
+            with TemporaryDirectory(prefix="sframes-", dir=attempt) as working:
+                frames = self._extract_chunk_frames(
+                    source,
+                    Path(working),
+                    start=seg_start,
+                    chunk_end=seg_end,
+                    video_index=video_index,
+                    step_ms=step_ms,
+                )
+                seg_hits = [
+                    (
+                        max(0, hit.timestamp_ms - pad_ms),
+                        min(duration, hit.timestamp_ms + pad_ms),
+                    )
+                    for hit in scout.score_frames(frames)
+                ]
+            seg_merged = merge_intervals(seg_hits, max_end=duration)
+            if ckpt is not None:
+                ckpt.parent.mkdir(parents=True, exist_ok=True)
+                ckpt.write_text(
+                    json.dumps([[s, e] for s, e in seg_merged]), encoding="utf-8"
+                )
+            flagged_windows.extend(seg_merged)
+        return flagged_windows
+
+    def _collect_hint_windows(
+        self,
+        vision: LocalVision,
+        all_words: list[TimedWord],
+        duration: int,
+        progress_callback: Callable[[str, float], None] | None,
+    ) -> list[tuple[int, int]]:
+        anchored: list[tuple[int, int]] = []
+        if self._scan_spec.advisory_guided and self.scene_cues:
+            if progress_callback is not None:
+                progress_callback(
+                    "Pass 3/4 · Matching advisory cues to transcript…",
+                    52.0,
+                )
+            anchored = anchor_cues_to_windows(
+                self.scene_cues,
+                all_words,
+                duration,
+                matcher_fn=vision.locate_scene_cues,
+                pad_ms=self.guided_window_pad_seconds * 1000,
+            )
+        return merge_intervals(
+            list(self.direct_hint_windows) + anchored, max_end=duration
+        )
+
     def _run_guided_and_coarse_vision_pass(
         self,
         vision: LocalVision,
@@ -1827,22 +1943,45 @@ class LocalMovieAnalysis:
         progress_callback: Callable[[str, float], None] | None,
         checkpoint_root: Path | None,
     ) -> list[Finding]:
-        guided_windows: list[tuple[int, int]] = []
-        guided_findings: list[Finding] = []
-        if self._scan_spec.advisory_guided and self.scene_cues:
-            if progress_callback is not None:
-                progress_callback(
-                    "Pass 3/4 · Matching advisory cues to transcript…",
-                    52.0,
+        guided_windows = self._collect_hint_windows(
+            vision, all_words, duration, progress_callback
+        )
+        if self.vision_scout is not None:
+            try:
+                scout_windows = self._run_scout_sweep(
+                    source,
+                    attempt,
+                    uncovered=subtract_intervals(duration, guided_windows),
+                    duration=duration,
+                    video_index=video_index,
+                    deadline=deadline,
+                    progress_callback=progress_callback,
+                    checkpoint_root=checkpoint_root,
                 )
-            guided_windows = anchor_cues_to_windows(
-                self.scene_cues,
-                all_words,
-                duration,
-                matcher_fn=vision.locate_scene_cues,
-                pad_ms=self.guided_window_pad_seconds * 1000,
-            )
-            guided_findings = self._scan_segment_list(
+                judge_windows = merge_intervals(
+                    guided_windows + scout_windows, max_end=duration
+                )
+                return self._scan_segment_list(
+                    vision,
+                    source,
+                    attempt,
+                    segments=self._split_segments(judge_windows),
+                    step_ms=1000,
+                    label_prefix="Pass 4/4 · Verifying flagged windows with VLM 1fps",
+                    ckpt_prefix="judge-seg",
+                    pct_start=72.0,
+                    pct_span=23.0,
+                    duration=duration,
+                    video_index=video_index,
+                    deadline=deadline,
+                    progress_callback=progress_callback,
+                    checkpoint_root=checkpoint_root,
+                )
+            except (VisionScoutUnavailableError, ExternalAIError):
+                pass
+
+        guided_findings = (
+            self._scan_segment_list(
                 vision,
                 source,
                 attempt,
@@ -1858,6 +1997,9 @@ class LocalMovieAnalysis:
                 progress_callback=progress_callback,
                 checkpoint_root=checkpoint_root,
             )
+            if guided_windows
+            else []
+        )
 
         effective_coarse_sec = self._effective_coarse_step_seconds(guided_windows)
         if effective_coarse_sec <= 0:

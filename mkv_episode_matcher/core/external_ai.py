@@ -19,6 +19,7 @@ from typing import Any
 
 MAX_AUDIO_BYTES = 125_829_120  # 120 MiB (~60 min 16 kHz mono PCM16 WAV)
 MAX_SEP_RESPONSE_BYTES = 256 * 1024 * 1024  # 256 MiB cap for batched float32 stem zips
+MAX_SCOUT_BATCH_BYTES = 32 * 1024 * 1024  # 32 MiB cap per JPEG batch
 _MAX_URL_LENGTH = 256
 _MAX_MODEL_LENGTH = 200
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
@@ -675,3 +676,167 @@ def separate_remote_audio_batch(
             )
         results.append((members[v_key], members[i_key]))
     return results
+
+
+def _build_multipart_jpeg_body(
+    *,
+    fields: list[tuple[str, str]],
+    files: list[tuple[str, str, bytes]],
+) -> tuple[bytes, str]:
+    boundary = f"----RipWeaverScout{uuid.uuid4().hex}"
+    chunks: list[bytes] = []
+    for name, value in fields:
+        chunks.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{value}\r\n"
+            ).encode()
+        )
+    for field_name, filename, content in files:
+        chunks.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'
+                "Content-Type: image/jpeg\r\n\r\n"
+            ).encode()
+        )
+        chunks.append(content)
+        chunks.append(b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode())
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+def probe_external_vision_scout(
+    base_url: str,
+    *,
+    project_id: str = "ripweaver",
+    timeout: float = 4.0,
+) -> dict[str, Any]:
+    """Non-waking probe of /health and /v1/models on an external Vision Scout server."""
+    url = validate_trusted_ai_url(base_url)
+    if not url:
+        return {
+            "reachable": False,
+            "sleeping": None,
+            "loaded_models": [],
+            "models": [],
+            "error": "No URL configured",
+        }
+    headers = {"X-Project-Id": project_id, "Accept": "application/json"}
+    sleeping: bool | None = None
+    loaded_models: list[str] = []
+    try:
+        health = _read_json_response(
+            urllib.request.Request(f"{url}/health", headers=headers, method="GET"),
+            timeout=timeout,
+        )
+        if isinstance(health.get("sleeping"), bool):
+            sleeping = health["sleeping"]
+        if isinstance(health.get("loaded_models"), list):
+            loaded_models = [
+                item for item in health["loaded_models"] if isinstance(item, str)
+            ]
+    except ExternalAIError as exc:
+        return {
+            "reachable": False,
+            "sleeping": None,
+            "loaded_models": [],
+            "models": [],
+            "error": str(exc),
+        }
+    models: list[str] = []
+    try:
+        listing = _read_json_response(
+            urllib.request.Request(f"{url}/v1/models", headers=headers, method="GET"),
+            timeout=timeout,
+        )
+        models = _extract_model_ids(listing)
+    except ExternalAIError:
+        pass
+    return {
+        "reachable": True,
+        "sleeping": sleeping,
+        "loaded_models": loaded_models,
+        "models": models,
+        "error": None,
+    }
+
+
+def scout_remote_frames_batch(
+    base_url: str,
+    frames_jpeg: list[bytes],
+    *,
+    nudenet_threshold: float = 0.45,
+    siglip_threshold: float = 0.22,
+    project_id: str = "ripweaver",
+    timeout: float = 120.0,
+) -> list[dict[str, Any]]:
+    """Send a batch of JPEG frames to /v1/vision/scout-batch for fast pre-filtering."""
+    if not frames_jpeg:
+        return []
+    url = validate_trusted_ai_url(base_url)
+    if not url:
+        raise ExternalAIError("No external Vision Scout URL is configured")
+    total_bytes = 0
+    files: list[tuple[str, str, bytes]] = []
+    for idx, data in enumerate(frames_jpeg):
+        if not data:
+            raise ExternalAIError("Empty frame cannot be scored by Vision Scout")
+        total_bytes += len(data)
+        if total_bytes > MAX_SCOUT_BATCH_BYTES:
+            raise ExternalAIError("Vision Scout batch exceeded payload size limit")
+        files.append(("files[]", f"f_{idx:04d}.jpg", data))
+    body, content_type = _build_multipart_jpeg_body(
+        fields=[
+            ("nudenet_threshold", f"{float(nudenet_threshold):.4f}"),
+            ("siglip_threshold", f"{float(siglip_threshold):.4f}"),
+        ],
+        files=files,
+    )
+    request = urllib.request.Request(
+        f"{url}/v1/vision/scout-batch",
+        data=body,
+        headers={
+            "Content-Type": content_type,
+            "Accept": "application/json",
+            "X-Project-Id": project_id,
+        },
+        method="POST",
+    )
+    payload = _read_json_response(request, timeout=timeout)
+    raw_results = payload.get("results")
+    if not isinstance(raw_results, list) or len(raw_results) != len(frames_jpeg):
+        raise ExternalAIError("External Vision Scout returned invalid result count")
+    cleaned: list[dict[str, Any]] = []
+    for entry in raw_results:
+        if not isinstance(entry, dict):
+            cleaned.append({
+                "flagged": False,
+                "nudenet_score": 0.0,
+                "siglip_score": 0.0,
+                "label": None,
+            })
+            continue
+        nn = entry.get("nudenet_score", 0.0)
+        sl = entry.get("siglip_score", 0.0)
+        nn_score = (
+            float(nn)
+            if isinstance(nn, int | float) and not isinstance(nn, bool)
+            else 0.0
+        )
+        sl_score = (
+            float(sl)
+            if isinstance(sl, int | float) and not isinstance(sl, bool)
+            else 0.0
+        )
+        label = entry.get("label")
+        cleaned.append({
+            "flagged": bool(entry.get("flagged", False))
+            or nn_score >= nudenet_threshold
+            or sl_score >= siglip_threshold,
+            "nudenet_score": nn_score,
+            "siglip_score": sl_score,
+            "label": str(label)[:80] if isinstance(label, str) and label.strip() else None,
+        })
+    return cleaned

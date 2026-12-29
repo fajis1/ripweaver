@@ -136,8 +136,14 @@ class Config(BaseModel):
         "audio_only",
     ] = "balanced"
     family_advisory_search_enabled: bool = False
+    family_dtdd_enabled: bool = False
     family_coarse_step_seconds: int = Field(default=12, ge=0, le=60)
     family_guided_window_pad_seconds: int = Field(default=150, ge=30, le=600)
+    family_vision_scout_enabled: bool = True
+    family_scout_step_seconds: int = Field(default=2, ge=1, le=10)
+    family_scout_nudenet_threshold: float = Field(default=0.45, ge=0.1, le=0.95)
+    family_scout_siglip_threshold: float = Field(default=0.22, ge=0.05, le=0.95)
+    doesthedogdie_api_key: str | None = None
     family_vision_model: str = "qwen3-vl:4b-instruct"
     family_analyzer_path: Path | None = None
     family_timing_python: Path | None = None
@@ -183,6 +189,7 @@ class Config(BaseModel):
     external_llm_model: str | None = None
     external_audio_sep_url: str | None = None
     external_audio_sep_model: str = "bs-roformer-v1"
+    external_vision_scout_url: str | None = None
     family_audio_mute_mode: Literal["full", "stem"] = "stem"
     family_surround_mute_mode: Literal["center_only", "full_mix"] = "center_only"
     family_audio_fade_ms: int = Field(default=20, ge=10, le=50)
@@ -203,6 +210,7 @@ class Config(BaseModel):
         "external_ollama_url",
         "external_llm_url",
         "external_audio_sep_url",
+        "external_vision_scout_url",
     )
     @classmethod
     def validate_external_urls(cls, value: str | None) -> str | None:

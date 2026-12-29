@@ -142,7 +142,7 @@ class UpdateQueueScanModeRequest(BaseModel):
 
 
 class UpdateQueueSceneHintsRequest(BaseModel):
-    scene_hints: str | None = Field(default=None, max_length=4000)
+    scene_hints: str | None = Field(default=None, max_length=32000)
 
 
 @router.get("/queue")

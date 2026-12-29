@@ -51,8 +51,8 @@ def _validate_scene_hints(value: str | None) -> str | None:
     cleaned = str(value).strip()
     if not cleaned:
         return None
-    if len(cleaned) > 4000:
-        raise RipError("Scene hints must be 4000 characters or fewer")
+    if len(cleaned) > 32000:
+        raise RipError("Scene hints must be 32000 characters or fewer")
     if _WINDOWS_PATH_RE.search(cleaned):
         raise RipError("Scene hints must not contain local filesystem paths")
     return cleaned

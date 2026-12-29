@@ -24,6 +24,7 @@ CredentialName = Literal[
     "gemini-primary",
     "gemini-paid",
     "ripweaver-catalogue",
+    "doesthedogdie",
 ]
 
 
@@ -81,6 +82,12 @@ CREDENTIAL_SPECS: dict[CredentialName, CredentialSpec] = {
         display_name="RipWeaver Catalogue installation token",
         environment_variable="RIPWEAVER_CATALOGUE_TOKEN",
         management_url="https://ripweaver.com/support",
+    ),
+    "doesthedogdie": CredentialSpec(
+        name="doesthedogdie",
+        display_name="DoesTheDogDie API key",
+        environment_variable="DOESTHEDOGDIE_API_KEY",
+        management_url="https://www.doesthedogdie.com/profile",
     ),
 }
 

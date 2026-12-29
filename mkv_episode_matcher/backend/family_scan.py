@@ -21,9 +21,10 @@ from mkv_episode_matcher.core.environment import load_environment_settings
 from mkv_episode_matcher.disc.orchestration_store import OrchestrationStore
 from mkv_episode_matcher.media.family_advisory import (
     MovieAdvisory,
+    lookup_movie_advisory_dtdd,
     lookup_movie_advisory_gemini,
     merge_advisories,
-    parse_manual_scene_hints,
+    parse_angelfin_and_timestamp_hints,
     sanitize_title_for_advisory,
 )
 from mkv_episode_matcher.media.family_filter import (
@@ -45,6 +46,7 @@ from mkv_episode_matcher.media.family_setup import (
     tool_environment,
 )
 from mkv_episode_matcher.media.family_vision import LocalVision
+from mkv_episode_matcher.media.family_vision_scout import build_vision_scout
 from mkv_episode_matcher.media.family_words import WordTimeline, WordTiming
 from mkv_episode_matcher.media.ffprobe_runner import inspect_mkv, resolve_ffprobe_path
 from mkv_episode_matcher.pipeline_queue import (
@@ -525,43 +527,67 @@ def _resolve_guided_advisory(
     effective_mode: str,
     scene_hints: str | None,
     display_title: str | None,
+    duration_ms: int | None,
     progress_callback: Callable[[str, float], None] | None,
-) -> tuple[tuple[str, ...], str | None]:
+) -> tuple[tuple[str, ...], str | None, tuple[tuple[int, int], ...]]:
+    direct_windows, manual_cues = parse_angelfin_and_timestamp_hints(
+        scene_hints, duration_ms=duration_ms
+    )
     if effective_mode != "guided_vision":
-        return (), None
-    manual_cues = parse_manual_scene_hints(scene_hints)
+        return (), None, tuple(direct_windows)
     combined = MovieAdvisory(
         sex_nudity_severity="unknown",
         scene_cues=manual_cues,
-        source="manual_hints" if manual_cues else "none",
+        source=(
+            "angelfin"
+            if direct_windows and not manual_cues
+            else ("combined" if direct_windows and manual_cues else ("manual_hints" if manual_cues else "none"))
+        ),
     )
-    if bool(getattr(config, "family_advisory_search_enabled", False)) and display_title:
-        clean_title, release_year = sanitize_title_for_advisory(display_title)
-        api_key = load_environment_settings().gemini_api_key if clean_title else None
-        if clean_title and api_key:
-            if progress_callback is not None:
-                progress_callback(
-                    "Looking up movie advisory cues (title & year only)…",
-                    4.0,
-                )
-            try:
-                remote_adv = lookup_movie_advisory_gemini(
-                    clean_title,
-                    release_year,
-                    api_key=api_key,
-                    primary_model=str(
-                        getattr(config, "gemini_model", "gemini-2.5-flash")
-                    ),
-                    fallback_models=tuple(
-                        getattr(config, "gemini_fallback_models", ())
-                    ),
-                )
-                combined = merge_advisories(combined, remote_adv)
-            except Exception as exc:
-                logger.warning(
-                    "Advisory lookup skipped safely: {}", type(exc).__name__
-                )
-    return combined.scene_cues, combined.sex_nudity_severity
+    clean_title, release_year = (
+        sanitize_title_for_advisory(display_title) if display_title else ("", None)
+    )
+    if not clean_title:
+        return combined.scene_cues, combined.sex_nudity_severity, tuple(direct_windows)
+    env = load_environment_settings()
+    if bool(getattr(config, "family_dtdd_enabled", False)) and env.doesthedogdie_api_key:
+        if progress_callback is not None:
+            progress_callback(
+                "Checking DoesTheDogDie triggers (title & year only)…",
+                3.5,
+            )
+        try:
+            dtdd_adv = lookup_movie_advisory_dtdd(
+                clean_title,
+                release_year,
+                api_key=env.doesthedogdie_api_key,
+            )
+            combined = merge_advisories(combined, dtdd_adv)
+        except Exception as exc:
+            logger.warning("DoesTheDogDie lookup skipped safely: {}", type(exc).__name__)
+    gemini_key = env.gemini_primary_api_key or env.gemini_paid_api_key
+    if bool(getattr(config, "family_advisory_search_enabled", False)) and gemini_key:
+        if progress_callback is not None:
+            progress_callback(
+                "Looking up movie advisory cues (title & year only)…",
+                4.0,
+            )
+        try:
+            remote_adv = lookup_movie_advisory_gemini(
+                clean_title,
+                release_year,
+                api_key=gemini_key,
+                primary_model=str(
+                    getattr(config, "gemini_model", "gemini-2.5-flash")
+                ),
+                fallback_models=tuple(
+                    getattr(config, "gemini_fallback_models", ())
+                ),
+            )
+            combined = merge_advisories(combined, remote_adv)
+        except Exception as exc:
+            logger.warning("Advisory lookup skipped safely: {}", type(exc).__name__)
+    return combined.scene_cues, combined.sex_nudity_severity, tuple(direct_windows)
 
 
 def run_builtin_analyzer(
@@ -626,11 +652,12 @@ def run_builtin_analyzer(
         if remote_ollama
         else getattr(config, "family_vision_model", None) or "qwen3-vl:4b-instruct"
     )
-    scene_cues, advisory_severity = _resolve_guided_advisory(
+    scene_cues, advisory_severity, direct_hint_windows = _resolve_guided_advisory(
         config,
         effective_mode=effective_mode,
         scene_hints=scene_hints,
         display_title=display_title,
+        duration_ms=scan.duration_ms,
         progress_callback=progress_callback,
     )
     worker = LocalMovieAnalysis(
@@ -657,6 +684,9 @@ def run_builtin_analyzer(
         ),
         scene_cues=scene_cues,
         advisory_severity=advisory_severity,
+        direct_hint_windows=direct_hint_windows,
+        vision_scout=build_vision_scout(config),
+        scout_step_seconds=int(getattr(config, "family_scout_step_seconds", 2)),
     )
     checkpoint_root = (
         output_root / f"checkpoints-{scan.source_sha256[:16]}-{scan.audio_index}"

@@ -21,8 +21,37 @@ from mkv_episode_matcher.media.gemini_failover import (
 )
 
 GENERATE_CONTENT_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+DTDD_BASE_URL = "https://www.doesthedogdie.com"
 AdvisorySeverity = Literal["none", "mild", "moderate", "severe", "unknown"]
-AdvisorySource = Literal["gemini_search", "manual_hints", "combined", "none"]
+AdvisorySource = Literal[
+    "gemini_search", "doesthedogdie", "angelfin", "manual_hints", "combined", "none"
+]
+_IMDB_ID_RE = re.compile(r"^tt\d{6,10}$")
+_DTDD_SEX_TOPIC_RE = re.compile(
+    r"(?i)\b(?:nudity|nude|sex|sexual|topless|lingerie|underwear|erotic|"
+    r"make\s+out|making\s+out|assault|rape|explicit)\b"
+)
+_DTDD_SEVERE_TOPIC_RE = re.compile(
+    r"(?i)\b(?:explicit|rape|sexual\s+assault|full\s+frontal|graphic\s+sex)\b"
+)
+_ANGELFIN_KEEP_CAT_RE = re.compile(
+    r"(?i)(?:nudity|nude|sex|sexual|suggestive|immodest|sensual|romance|"
+    r"intimacy|lingerie|underwear|nsfw|erotic|kissing)"
+)
+_ANGELFIN_AUDIO_ONLY_CAT_RE = re.compile(
+    r"(?i)(?:language|profanity|swearing|curse|slur|blasphemy)"
+)
+_TS_RANGE_RE = re.compile(
+    r"(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\s*(?:[-–—]+|\bto\b)\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})",
+    re.IGNORECASE,
+)
+_SEVERITY_RANK: dict[str, int] = {
+    "unknown": 0,
+    "none": 1,
+    "mild": 2,
+    "moderate": 3,
+    "severe": 4,
+}
 
 _WINDOWS_PATH = re.compile(r"(?i)(?:[a-z]:\\|\\\\)")
 _RESOLUTION_SUFFIX = re.compile(
@@ -211,7 +240,7 @@ def parse_manual_scene_hints(raw_hints: str | None) -> tuple[str, ...]:
 
 
 def merge_advisories(*advisories: MovieAdvisory) -> MovieAdvisory:
-    """Combine manual hints and external search cues without duplicates."""
+    """Combine advisories from multiple sources, keeping the strongest severity."""
     cues: list[str] = []
     seen: set[str] = set()
     severity: AdvisorySeverity = "unknown"
@@ -219,27 +248,244 @@ def merge_advisories(*advisories: MovieAdvisory) -> MovieAdvisory:
     for adv in advisories:
         if adv.source != "none":
             sources.add(adv.source)
-        if severity == "unknown" and adv.sex_nudity_severity != "unknown":
+        if _SEVERITY_RANK.get(adv.sex_nudity_severity, 0) > _SEVERITY_RANK.get(
+            severity, 0
+        ):
             severity = adv.sex_nudity_severity
         for cue in adv.scene_cues:
             key = cue.casefold()
             if key not in seen and len(cues) < _MAX_CUES:
                 seen.add(key)
                 cues.append(cue)
-    if "gemini_search" in sources and "manual_hints" in sources:
+    if "combined" in sources or len(sources) > 1:
         source: AdvisorySource = "combined"
-    elif "gemini_search" in sources:
-        source = "gemini_search"
-    elif "manual_hints" in sources:
-        source = "manual_hints"
-    elif "combined" in sources:
-        source = "combined"
+    elif sources:
+        source = next(iter(sources))  # type: ignore[assignment]
     else:
         source = "none"
     return MovieAdvisory(
         sex_nudity_severity=severity,
         scene_cues=tuple(cues),
         source=source,
+    )
+
+
+def _pick_dtdd_item_id(items: object, target_year: int | None) -> int | None:
+    if not isinstance(items, list):
+        return None
+    fallback: int | None = None
+    for entry in items:
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), int):
+            continue
+        if isinstance(entry["id"], bool):
+            continue
+        if fallback is None:
+            fallback = entry["id"]
+        if target_year is not None and entry.get("releaseYear") == target_year:
+            return entry["id"]
+    return fallback
+
+
+def _dtdd_topic_hit(row: object) -> tuple[str, AdvisorySeverity] | Literal["no"] | None:
+    if not isinstance(row, dict):
+        return None
+    topic = row.get("topic")
+    name = topic.get("name") if isinstance(topic, dict) else None
+    if not isinstance(name, str) or not _DTDD_SEX_TOPIC_RE.search(name):
+        return None
+    yes_sum, no_sum = row.get("yesSum"), row.get("noSum")
+    if not isinstance(yes_sum, int) or not isinstance(no_sum, int):
+        return None
+    if yes_sum == 0 and no_sum >= 3:
+        return "no"
+    if not (yes_sum > no_sum and yes_sum >= 2):
+        return None
+    if _DTDD_SEVERE_TOPIC_RE.search(name) and yes_sum >= 5 and yes_sum >= 2 * no_sum:
+        return name, "severe"
+    return name, ("moderate" if yes_sum >= 3 else "mild")
+
+
+def _classify_dtdd_stats(stats: object) -> tuple[AdvisorySeverity, tuple[str, ...]]:
+    if not isinstance(stats, list):
+        return "unknown", ()
+    cues: list[str] = []
+    severity: AdvisorySeverity = "unknown"
+    clear_no_count = 0
+    for row in stats:
+        hit = _dtdd_topic_hit(row)
+        if hit == "no":
+            clear_no_count += 1
+        elif hit is not None:
+            name, candidate = hit
+            cues.append(name)
+            if _SEVERITY_RANK[candidate] > _SEVERITY_RANK[severity]:
+                severity = candidate
+    if severity == "unknown" and clear_no_count >= 2:
+        severity = "none"
+    return severity, _sanitize_cues(cues)
+
+
+def lookup_movie_advisory_dtdd(
+    title: str,
+    year: int | None = None,
+    *,
+    api_key: str,
+    imdb_id: str | None = None,
+    get: Callable = requests.get,
+    timeout: tuple[float, float] = (5.0, 20.0),
+) -> MovieAdvisory:
+    """Query DoesTheDogDie.com API using ONLY title/year or IMDb ID."""
+    safe_imdb = imdb_id.strip() if isinstance(imdb_id, str) else ""
+    has_imdb = bool(_IMDB_ID_RE.fullmatch(safe_imdb))
+    safe_title, inferred_year = sanitize_title_for_advisory(title)
+    if not api_key or not api_key.strip() or (not has_imdb and not safe_title):
+        return MovieAdvisory()
+    effective_year = year if year is not None else inferred_year
+    headers = {"X-API-KEY": api_key.strip(), "Accept": "application/json"}
+    params = {"imdb": safe_imdb} if has_imdb else {"q": safe_title}
+    try:
+        search_resp = get(
+            f"{DTDD_BASE_URL}/dddsearch",
+            params=params,
+            headers=headers,
+            timeout=timeout,
+            allow_redirects=False,
+        )
+        if search_resp.status_code != 200:
+            raise FamilyAdvisoryError(
+                f"DoesTheDogDie search failed (HTTP {search_resp.status_code})"
+            )
+        search_data = search_resp.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise FamilyAdvisoryError("DoesTheDogDie search request failed") from exc
+    if not isinstance(search_data, dict):
+        return MovieAdvisory()
+    item_id = _pick_dtdd_item_id(search_data.get("items"), effective_year)
+    if item_id is None:
+        return MovieAdvisory()
+    try:
+        media_resp = get(
+            f"{DTDD_BASE_URL}/media/{item_id}",
+            headers=headers,
+            timeout=timeout,
+            allow_redirects=False,
+        )
+        if media_resp.status_code != 200:
+            raise FamilyAdvisoryError(
+                f"DoesTheDogDie media lookup failed (HTTP {media_resp.status_code})"
+            )
+        media_data = media_resp.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise FamilyAdvisoryError("DoesTheDogDie media request failed") from exc
+    if not isinstance(media_data, dict):
+        return MovieAdvisory()
+    severity, cues = _classify_dtdd_stats(media_data.get("topicItemStats"))
+    return MovieAdvisory(
+        sex_nudity_severity=severity,
+        scene_cues=cues,
+        source="doesthedogdie",
+    )
+
+
+def _segment_ms_bounds(seg: dict[str, object]) -> tuple[int, int] | None:
+    if "start_ms" in seg and "end_ms" in seg:
+        raw_s, raw_e = seg.get("start_ms"), seg.get("end_ms")
+        scale = 1.0
+    elif "start_seconds" in seg and "end_seconds" in seg:
+        raw_s, raw_e = seg.get("start_seconds"), seg.get("end_seconds")
+        scale = 1000.0
+    else:
+        raw_s, raw_e = seg.get("start"), seg.get("end")
+        scale = 1000.0
+    if isinstance(raw_s, bool) or isinstance(raw_e, bool):
+        return None
+    if not isinstance(raw_s, int | float) or not isinstance(raw_e, int | float):
+        return None
+    start_ms = int(round(float(raw_s) * scale))
+    end_ms = int(round(float(raw_e) * scale))
+    return (start_ms, end_ms) if 0 <= start_ms < end_ms else None
+
+
+def _keep_angelfin_segment(seg: dict[str, object]) -> bool:
+    category = str(seg.get("category") or "").strip()
+    action = str(seg.get("action") or "").strip().lower()
+    if category and _ANGELFIN_KEEP_CAT_RE.search(category):
+        return True
+    if category and _ANGELFIN_AUDIO_ONLY_CAT_RE.search(category):
+        return False
+    return action == "skip" or not category
+
+
+def _parse_angelfin_json(
+    parsed: object,
+    *,
+    duration_ms: int | None,
+    pad_ms: int,
+) -> tuple[list[tuple[int, int]], tuple[str, ...]]:
+    segments = (
+        parsed
+        if isinstance(parsed, list)
+        else (parsed.get("segments") if isinstance(parsed, dict) else None)
+    )
+    if not isinstance(segments, list):
+        return [], ()
+    raw_windows: list[tuple[int, int]] = []
+    cue_texts: list[str] = []
+    for seg in segments:
+        if not isinstance(seg, dict) or not _keep_angelfin_segment(seg):
+            continue
+        bounds = _segment_ms_bounds(seg)
+        if bounds is not None:
+            s_ms, e_ms = bounds
+            raw_windows.append((max(0, s_ms - max(0, pad_ms)), e_ms + max(0, pad_ms)))
+        for key in ("description", "note", "label"):
+            val = seg.get(key)
+            if isinstance(val, str) and val.strip():
+                cue_texts.append(val.strip())
+                break
+    return merge_intervals(raw_windows, max_end=duration_ms), _sanitize_cues(cue_texts)
+
+
+def _hms_to_ms(hours: str | None, minutes: str, seconds: str) -> int:
+    return (int(hours or 0) * 3600 + int(minutes) * 60 + int(seconds)) * 1000
+
+
+def parse_angelfin_and_timestamp_hints(
+    raw_text: str | None,
+    *,
+    duration_ms: int | None = None,
+    pad_ms: int = 30_000,
+) -> tuple[list[tuple[int, int]], tuple[str, ...]]:
+    """Parse AngelFin JSON, MM:SS-MM:SS ranges, and plain-text scene cues."""
+    if not raw_text or not isinstance(raw_text, str):
+        return [], ()
+    stripped = raw_text.strip()
+    if not stripped:
+        return [], ()
+    if stripped.startswith(("{", "[")):
+        try:
+            return _parse_angelfin_json(
+                json.loads(stripped), duration_ms=duration_ms, pad_ms=pad_ms
+            )
+        except ValueError:
+            pass
+    raw_windows: list[tuple[int, int]] = []
+    remaining_lines: list[str] = []
+    for line in re.split(r"[\r\n;]+", stripped):
+        matches = list(_TS_RANGE_RE.finditer(line))
+        for match in matches:
+            s_ms = _hms_to_ms(match.group(1), match.group(2), match.group(3))
+            e_ms = _hms_to_ms(match.group(4), match.group(5), match.group(6))
+            if 0 <= s_ms < e_ms:
+                raw_windows.append(
+                    (max(0, s_ms - max(0, pad_ms)), e_ms + max(0, pad_ms))
+                )
+        cleaned = _TS_RANGE_RE.sub("", line).strip(" -–—:,")
+        if cleaned:
+            remaining_lines.append(cleaned)
+    return (
+        merge_intervals(raw_windows, max_end=duration_ms),
+        parse_manual_scene_hints("\n".join(remaining_lines)),
     )
 
 

@@ -1229,10 +1229,10 @@ function FamilyEditorView() {
                                   [itemKey]: event.target.value,
                                 }))
                               }
-                              placeholder="Optional Parents Guide bullets or scene notes (one per line) used by Guided Vision — works 100% offline"
+                              placeholder="Parents Guide bullets, MM:SS-MM:SS ranges, or AngelFin filter JSON — works 100% offline"
                               className="w-full rounded bg-[var(--bg-primary)] border border-[var(--border-color)] px-2 py-1 text-[11px] text-white"
                             />
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
                               <button
                                 type="button"
                                 disabled={isBusyItem}
@@ -1246,6 +1246,31 @@ function FamilyEditorView() {
                               >
                                 Save Hints
                               </button>
+                              <label className="btn btn-secondary text-[11px] py-0.5 px-2 cursor-pointer">
+                                Import AngelFin JSON…
+                                <input
+                                  type="file"
+                                  accept=".json,application/json"
+                                  className="hidden"
+                                  disabled={isBusyItem}
+                                  onChange={(event) => {
+                                    const file = event.target.files?.[0];
+                                    event.target.value = '';
+                                    if (!file) return;
+                                    const reader = new FileReader();
+                                    reader.onload = () => {
+                                      const text = typeof reader.result === 'string' ? reader.result : '';
+                                      if (!text.trim()) return;
+                                      setHintsDraftByItem((prev) => ({
+                                        ...prev,
+                                        [itemKey]: text,
+                                      }));
+                                      void handleSaveQueueSceneHints(item, text);
+                                    };
+                                    reader.readAsText(file);
+                                  }}
+                                />
+                              </label>
                               <button
                                 type="button"
                                 disabled={isBusyItem}

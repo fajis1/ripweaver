@@ -467,6 +467,7 @@ class ExternalAICheckRequest(BaseModel):
     external_ollama_url: str | None = None
     external_llm_url: str | None = None
     external_audio_sep_url: str | None = None
+    external_vision_scout_url: str | None = None
 
 
 @router.post("/external-ai/check", dependencies=[Depends(require_local_control)])
@@ -477,6 +478,7 @@ def check_external_ai_servers(request: ExternalAICheckRequest):
         probe_external_audio_sep,
         probe_external_ollama,
         probe_external_openai_llm,
+        probe_external_vision_scout,
         validate_trusted_ai_url,
     )
 
@@ -485,12 +487,18 @@ def check_external_ai_servers(request: ExternalAICheckRequest):
         "ollama": None,
         "llm": None,
         "audio_sep": None,
+        "vision_scout": None,
     }
     for key, raw, prober in (
         ("asr", request.external_asr_url, probe_external_asr_server),
         ("ollama", request.external_ollama_url, probe_external_ollama),
         ("llm", request.external_llm_url, probe_external_openai_llm),
         ("audio_sep", request.external_audio_sep_url, probe_external_audio_sep),
+        (
+            "vision_scout",
+            request.external_vision_scout_url,
+            probe_external_vision_scout,
+        ),
     ):
         if raw is None or not raw.strip():
             continue
@@ -525,6 +533,7 @@ def update_config(config_data: dict):
         "open_subtitles_password": "opensubtitles-password",
         "gemini_primary_api_key": "gemini-primary",
         "gemini_paid_api_key": "gemini-paid",
+        "doesthedogdie_api_key": "doesthedogdie",
     }
     manager = get_config_manager()
     try:
