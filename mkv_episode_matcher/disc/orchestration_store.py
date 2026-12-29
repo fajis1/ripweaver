@@ -33,13 +33,29 @@ _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 _PROFILE_ID_PATTERN = re.compile(r"[a-z][a-z0-9-]{1,47}")
 _CONTENT_HINTS = {"tv", "movie", "extras", "mixed"}
 _FAMILY_SCAN_MODES = frozenset({
+    "guided_vision",
+    "coarse_to_fine",
     "split_dialogue_vision",
     "balanced",
     "fast_vision",
     "thorough",
     "audio_only",
 })
+_WINDOWS_PATH_RE = re.compile(r"(?i)(?:[a-z]:\\|\\\\)")
 _UNSET = object()
+
+
+def _validate_scene_hints(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 4000:
+        raise RipError("Scene hints must be 4000 characters or fewer")
+    if _WINDOWS_PATH_RE.search(cleaned):
+        raise RipError("Scene hints must not contain local filesystem paths")
+    return cleaned
 
 
 def _validate_scan_mode(value: str | None) -> str | None:
@@ -158,6 +174,7 @@ class OrchestrationStore:
                     state TEXT NOT NULL DEFAULT 'waiting'
                         CHECK (state IN ('waiting', 'scanning', 'ready', 'failed', 'skipped')),
                     scan_mode TEXT,
+                    scene_hints TEXT,
                     PRIMARY KEY (job_id, media_id)
                 );
                 """
@@ -166,6 +183,7 @@ class OrchestrationStore:
                 ("job_pipeline_settings", "family_scan_mode"),
                 ("family_scan_preferences", "scan_mode"),
                 ("family_scan_inputs", "scan_mode"),
+                ("family_scan_inputs", "scene_hints"),
             ):
                 cols = {
                     row[1]
@@ -538,6 +556,29 @@ class OrchestrationStore:
             ).rowcount
             return updated == 1
 
+    def set_family_scene_hints(
+        self, job_id: str, media_id: str, scene_hints: str | None
+    ) -> bool:
+        hints_value = _validate_scene_hints(scene_hints)
+        with self._connect() as db:
+            updated = db.execute(
+                "UPDATE family_scan_inputs SET scene_hints = ? "
+                "WHERE job_id = ? AND media_id = ?",
+                (hints_value, job_id, media_id),
+            ).rowcount
+            return updated == 1
+
+    def get_family_scene_hints(self, job_id: str, media_id: str) -> str | None:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT scene_hints FROM family_scan_inputs "
+                "WHERE job_id = ? AND media_id = ?",
+                (job_id, media_id),
+            ).fetchone()
+        if row is None or not row["scene_hints"]:
+            return None
+        return str(row["scene_hints"])
+
     def resolve_family_scan_mode(
         self, job_id: str, media_id: str, *, default_mode: str = "balanced"
     ) -> tuple[str, str]:
@@ -695,6 +736,7 @@ class OrchestrationStore:
             rows = db.execute(
                 """SELECT input.job_id, input.fingerprint, input.media_id, input.state,
                           input.scan_mode AS video_scan_mode,
+                          input.scene_hints AS scene_hints,
                           pref.scan_mode AS disc_scan_mode,
                           COALESCE(pref.enabled, ?) AS enabled,
                           jobs.state AS job_state,
@@ -743,6 +785,7 @@ class OrchestrationStore:
                 "scan_mode_source": source,
                 "video_scan_mode": video_mode,
                 "disc_scan_mode": disc_mode,
+                "scene_hints": str(row["scene_hints"]) if row["scene_hints"] else None,
             })
         return items
 

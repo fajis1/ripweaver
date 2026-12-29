@@ -17,7 +17,15 @@ from uuid import uuid4
 from loguru import logger
 
 from mkv_episode_matcher.core.config_manager import get_config_manager
+from mkv_episode_matcher.core.environment import load_environment_settings
 from mkv_episode_matcher.disc.orchestration_store import OrchestrationStore
+from mkv_episode_matcher.media.family_advisory import (
+    MovieAdvisory,
+    lookup_movie_advisory_gemini,
+    merge_advisories,
+    parse_manual_scene_hints,
+    sanitize_title_for_advisory,
+)
 from mkv_episode_matcher.media.family_filter import (
     FamilyEvidence,
     FamilyFilterError,
@@ -511,6 +519,51 @@ def _resolve_fallback_timing_runtime(config) -> tuple[Path | None, Path | None]:
     return None, None
 
 
+def _resolve_guided_advisory(
+    config,
+    *,
+    effective_mode: str,
+    scene_hints: str | None,
+    display_title: str | None,
+    progress_callback: Callable[[str, float], None] | None,
+) -> tuple[tuple[str, ...], str | None]:
+    if effective_mode != "guided_vision":
+        return (), None
+    manual_cues = parse_manual_scene_hints(scene_hints)
+    combined = MovieAdvisory(
+        sex_nudity_severity="unknown",
+        scene_cues=manual_cues,
+        source="manual_hints" if manual_cues else "none",
+    )
+    if bool(getattr(config, "family_advisory_search_enabled", False)) and display_title:
+        clean_title, release_year = sanitize_title_for_advisory(display_title)
+        api_key = load_environment_settings().gemini_api_key if clean_title else None
+        if clean_title and api_key:
+            if progress_callback is not None:
+                progress_callback(
+                    "Looking up movie advisory cues (title & year only)…",
+                    4.0,
+                )
+            try:
+                remote_adv = lookup_movie_advisory_gemini(
+                    clean_title,
+                    release_year,
+                    api_key=api_key,
+                    primary_model=str(
+                        getattr(config, "gemini_model", "gemini-2.5-flash")
+                    ),
+                    fallback_models=tuple(
+                        getattr(config, "gemini_fallback_models", ())
+                    ),
+                )
+                combined = merge_advisories(combined, remote_adv)
+            except Exception as exc:
+                logger.warning(
+                    "Advisory lookup skipped safely: {}", type(exc).__name__
+                )
+    return combined.scene_cues, combined.sex_nudity_severity
+
+
 def run_builtin_analyzer(
     config,
     source: Path,
@@ -522,6 +575,8 @@ def run_builtin_analyzer(
     hash_cache_path: Path | None = None,
     active_hash_event: threading.Event | None = None,
     scan_mode: str | None = None,
+    scene_hints: str | None = None,
+    display_title: str | None = None,
 ) -> ScanInput:
     from shutil import which
 
@@ -571,6 +626,13 @@ def run_builtin_analyzer(
         if remote_ollama
         else getattr(config, "family_vision_model", None) or "qwen3-vl:4b-instruct"
     )
+    scene_cues, advisory_severity = _resolve_guided_advisory(
+        config,
+        effective_mode=effective_mode,
+        scene_hints=scene_hints,
+        display_title=display_title,
+        progress_callback=progress_callback,
+    )
     worker = LocalMovieAnalysis(
         ffmpeg=Path(ffmpeg).resolve(),
         timing_python=timing_python,
@@ -589,6 +651,12 @@ def run_builtin_analyzer(
         remote_ollama_url=remote_ollama,
         vision_model=str(vision_model),
         scan_mode=effective_mode,  # type: ignore[arg-type]
+        coarse_step_seconds=int(getattr(config, "family_coarse_step_seconds", 12)),
+        guided_window_pad_seconds=int(
+            getattr(config, "family_guided_window_pad_seconds", 150)
+        ),
+        scene_cues=scene_cues,
+        advisory_severity=advisory_severity,
     )
     checkpoint_root = (
         output_root / f"checkpoints-{scan.source_sha256[:16]}-{scan.audio_index}"
@@ -866,6 +934,8 @@ class FamilyScanWorker:
             hash_cache_path=hash_cache_path,
             active_hash_event=self._active_hashing,
             scan_mode=effective_mode,
+            scene_hints=self.jobs.get_family_scene_hints(job_id, item.media_id),
+            display_title=_display_label_for_item(item),
         )
         self._register_review_session(item, fingerprint, source, scan, ffprobe)
 

@@ -9,7 +9,7 @@ import re
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +22,11 @@ from mkv_episode_matcher.core.external_ai import (
     ExternalAIError,
     align_remote_audio,
     transcribe_remote_audio,
+)
+from mkv_episode_matcher.media.family_advisory import (
+    anchor_cues_to_windows,
+    merge_intervals,
+    subtract_intervals,
 )
 from mkv_episode_matcher.media.family_filter import (
     FamilyFilterError,
@@ -89,6 +94,8 @@ def _clamp_remote_words(
 
 
 FamilyScanMode = Literal[
+    "guided_vision",
+    "coarse_to_fine",
     "split_dialogue_vision",
     "balanced",
     "fast_vision",
@@ -104,9 +111,29 @@ class ScanModeSpec:
     include_vision: bool
     dedup_frames: bool = False
     split_passes: bool = False
+    coarse_to_fine: bool = False
+    advisory_guided: bool = False
 
 
 SCAN_MODE_SPECS: dict[str, ScanModeSpec] = {
+    "guided_vision": ScanModeSpec(
+        frame_step_ms=1000,
+        window_ms=6_000,
+        include_vision=True,
+        dedup_frames=True,
+        split_passes=True,
+        coarse_to_fine=True,
+        advisory_guided=True,
+    ),
+    "coarse_to_fine": ScanModeSpec(
+        frame_step_ms=1000,
+        window_ms=6_000,
+        include_vision=True,
+        dedup_frames=True,
+        split_passes=True,
+        coarse_to_fine=True,
+        advisory_guided=False,
+    ),
     "thorough": ScanModeSpec(
         frame_step_ms=1000,
         window_ms=6_000,
@@ -639,6 +666,10 @@ class LocalMovieAnalysis:
         remote_ollama_url: str | None = None,
         vision_model: str | None = None,
         scan_mode: FamilyScanMode = "thorough",
+        coarse_step_seconds: int = 12,
+        guided_window_pad_seconds: int = 150,
+        scene_cues: Sequence[str] = (),
+        advisory_severity: str | None = None,
     ):
         if timing_python is None and not remote_asr_url:
             raise FamilyFilterError(
@@ -661,6 +692,14 @@ class LocalMovieAnalysis:
         normalized_mode, spec = resolve_scan_mode_spec(scan_mode)
         self.scan_mode = normalized_mode
         self._scan_spec = spec
+        self.coarse_step_seconds = max(0, min(60, int(coarse_step_seconds)))
+        self.guided_window_pad_seconds = max(
+            30, min(600, int(guided_window_pad_seconds))
+        )
+        self.scene_cues = tuple(str(c).strip() for c in scene_cues if str(c).strip())
+        self.advisory_severity = (
+            str(advisory_severity).strip().lower() if advisory_severity else None
+        )
 
     @contextmanager
     def _timing_process(self, attempt: Path) -> Iterator[_LazyTimingSession]:
@@ -1402,7 +1441,7 @@ class LocalMovieAnalysis:
                 )
             return findings, words
 
-    def _scan_split_passes(  # noqa: C901
+    def _scan_split_passes(
         self,
         timing,
         vision: LocalVision,
@@ -1418,12 +1457,76 @@ class LocalMovieAnalysis:
         checkpoint_root: Path | None,
     ) -> tuple[Finding, ...]:
         chunk_starts = list(range(0, duration, CHUNK_MS))
+        chunk_words_map = self._run_split_audio_pass(
+            timing,
+            source,
+            attempt,
+            chunk_starts=chunk_starts,
+            duration=duration,
+            audio_index=audio_index,
+            deadline=deadline,
+            progress_callback=progress_callback,
+            checkpoint_root=checkpoint_root,
+        )
+        all_findings, all_words = self._run_split_dialogue_pass(
+            timing,
+            vision,
+            source,
+            attempt,
+            chunk_starts=chunk_starts,
+            chunk_words_map=chunk_words_map,
+            duration=duration,
+            audio_index=audio_index,
+            deadline=deadline,
+            progress_callback=progress_callback,
+            words_out=words_out,
+            checkpoint_root=checkpoint_root,
+        )
+        if self._scan_spec.coarse_to_fine:
+            vision_findings = self._run_guided_and_coarse_vision_pass(
+                vision,
+                source,
+                attempt,
+                all_words=all_words,
+                duration=duration,
+                video_index=video_index,
+                deadline=deadline,
+                progress_callback=progress_callback,
+                checkpoint_root=checkpoint_root,
+            )
+        else:
+            vision_findings = self._run_split_vision_pass(
+                vision,
+                source,
+                attempt,
+                chunk_starts=chunk_starts,
+                duration=duration,
+                video_index=video_index,
+                deadline=deadline,
+                progress_callback=progress_callback,
+                checkpoint_root=checkpoint_root,
+            )
+        all_findings.extend(vision_findings)
+        if len(all_findings) > 5000:
+            raise FamilyFilterError("The movie exceeded the Family finding limit")
+        return tuple(all_findings)
+
+    def _run_split_audio_pass(
+        self,
+        timing,
+        source: Path,
+        attempt: Path,
+        *,
+        chunk_starts: list[int],
+        duration: int,
+        audio_index: int,
+        deadline: float,
+        progress_callback: Callable[[str, float], None] | None,
+        checkpoint_root: Path | None,
+    ) -> dict[int, list[TimedWord]]:
         total_chunks = max(1, len(chunk_starts))
         chunk_words_map: dict[int, list[TimedWord]] = {}
-        all_findings: list[Finding] = []
-        step_ms = self._scan_spec.frame_step_ms
-
-        # Pass 1: transcribe all chunks sequentially so ASR stays warm in VRAM.
+        pass_label = "Pass 1/4" if self._scan_spec.coarse_to_fine else "Pass 1/3"
         for idx, start in enumerate(chunk_starts):
             self._check_stop(deadline)
             chunk_end = min(start + CHUNK_MS, duration)
@@ -1442,7 +1545,7 @@ class LocalMovieAnalysis:
             else:
                 if progress_callback is not None:
                     progress_callback(
-                        f"Pass 1/3 · Transcribing audio ({idx + 1}/{total_chunks})…",
+                        f"{pass_label} · Transcribing audio ({idx + 1}/{total_chunks})…",
                         round(5.0 + (idx / total_chunks) * 35.0, 1),
                     )
                 raw_words = self._transcribe_chunk(
@@ -1460,8 +1563,28 @@ class LocalMovieAnalysis:
                         ckpt, [], owned, scan_mode="audio_only"
                     )
                 chunk_words_map[start] = owned
+        return chunk_words_map
 
-        # Pass 2: text-only dialogue classification + Nyra tightening.
+    def _run_split_dialogue_pass(
+        self,
+        timing,
+        vision: LocalVision,
+        source: Path,
+        attempt: Path,
+        *,
+        chunk_starts: list[int],
+        chunk_words_map: dict[int, list[TimedWord]],
+        duration: int,
+        audio_index: int,
+        deadline: float,
+        progress_callback: Callable[[str, float], None] | None,
+        words_out: list[TimedWord] | None,
+        checkpoint_root: Path | None,
+    ) -> tuple[list[Finding], list[TimedWord]]:
+        total_chunks = max(1, len(chunk_starts))
+        findings: list[Finding] = []
+        all_words: list[TimedWord] = []
+        pass_label = "Pass 2/4" if self._scan_spec.coarse_to_fine else "Pass 2/3"
         for idx, start in enumerate(chunk_starts):
             self._check_stop(deadline)
             ckpt = (
@@ -1479,7 +1602,7 @@ class LocalMovieAnalysis:
             else:
                 if progress_callback is not None:
                     progress_callback(
-                        f"Pass 2/3 · Reviewing dialogue ({idx + 1}/{total_chunks})…",
+                        f"{pass_label} · Reviewing dialogue ({idx + 1}/{total_chunks})…",
                         round(40.0 + (idx / total_chunks) * 12.0, 1),
                     )
                 d_findings, d_words = self._scan_chunk_dialogue_only(
@@ -1497,11 +1620,78 @@ class LocalMovieAnalysis:
                     _write_scan_chunk_checkpoint(
                         ckpt, d_findings, d_words, scan_mode="audio_only"
                     )
-            all_findings.extend(d_findings)
+            findings.extend(d_findings)
+            merge_chunk_words(all_words, d_words)
             if words_out is not None:
                 merge_chunk_words(words_out, d_words)
+        return findings, all_words
 
-        # Pass 3: single-pass changing-frame vision sweep while VLM stays warm.
+    def _scan_vision_segment(
+        self,
+        vision: LocalVision,
+        source: Path,
+        attempt: Path,
+        *,
+        seg_start: int,
+        seg_end: int,
+        duration: int,
+        video_index: int,
+        step_ms: int,
+        deadline: float,
+        ckpt: Path | None,
+    ) -> list[Finding]:
+        if ckpt is not None:
+            cached = _read_scan_chunk_checkpoint(ckpt, duration, require_vision=True)
+            if cached is not None:
+                return cached[0]
+        v_findings: list[Finding] = []
+        with TemporaryDirectory(prefix="vframes-", dir=attempt) as working:
+            unique_frames = self._extract_chunk_frames(
+                source,
+                Path(working),
+                start=seg_start,
+                chunk_end=seg_end,
+                video_index=video_index,
+                step_ms=step_ms,
+            )
+            for offset in range(0, len(unique_frames), 6):
+                self._check_stop(deadline)
+                batch = unique_frames[offset : offset + 6]
+                batch_paths = [p for p, _ in batch]
+                batch_ts = [ts for _, ts in batch]
+                result = self._classify_scenes_with_retry(vision, batch_paths, deadline)
+                v_findings.extend(
+                    _window_findings(
+                        result,
+                        [],
+                        batch_ts[0],
+                        duration,
+                        frame_step_ms=step_ms,
+                        frame_timestamps_ms=batch_ts,
+                    )
+                )
+        if ckpt is not None:
+            _write_scan_chunk_checkpoint(
+                ckpt, v_findings, [], scan_mode=self.scan_mode
+            )
+        return v_findings
+
+    def _run_split_vision_pass(
+        self,
+        vision: LocalVision,
+        source: Path,
+        attempt: Path,
+        *,
+        chunk_starts: list[int],
+        duration: int,
+        video_index: int,
+        deadline: float,
+        progress_callback: Callable[[str, float], None] | None,
+        checkpoint_root: Path | None,
+    ) -> list[Finding]:
+        total_chunks = max(1, len(chunk_starts))
+        step_ms = self._scan_spec.frame_step_ms
+        findings: list[Finding] = []
         for idx, start in enumerate(chunk_starts):
             self._check_stop(deadline)
             chunk_end = min(start + CHUNK_MS, duration)
@@ -1510,55 +1700,227 @@ class LocalMovieAnalysis:
                 if checkpoint_root is not None
                 else None
             )
-            cached = (
-                _read_scan_chunk_checkpoint(ckpt, duration, require_vision=True)
-                if ckpt is not None
+            if progress_callback is not None:
+                progress_callback(
+                    f"Pass 3/3 · Scanning changing frames ({idx + 1}/{total_chunks})…",
+                    round(52.0 + (idx / total_chunks) * 43.0, 1),
+                )
+            findings.extend(
+                self._scan_vision_segment(
+                    vision,
+                    source,
+                    attempt,
+                    seg_start=start,
+                    seg_end=chunk_end,
+                    duration=duration,
+                    video_index=video_index,
+                    step_ms=step_ms,
+                    deadline=deadline,
+                    ckpt=ckpt,
+                )
+            )
+            if len(findings) > 5000:
+                raise FamilyFilterError("The movie exceeded the Family finding limit")
+        return findings
+
+    @staticmethod
+    def _split_segments(
+        intervals: Sequence[tuple[int, int]],
+    ) -> list[tuple[int, int]]:
+        segments: list[tuple[int, int]] = []
+        for start, end in intervals:
+            cursor = start
+            while cursor < end:
+                seg_end = min(end, cursor + CHUNK_MS)
+                segments.append((cursor, seg_end))
+                cursor = seg_end
+        return segments
+
+    def _effective_coarse_step_seconds(
+        self, guided_windows: list[tuple[int, int]]
+    ) -> int:
+        if not self._scan_spec.advisory_guided:
+            return max(4, int(self.coarse_step_seconds or 12))
+        if self.coarse_step_seconds > 0:
+            return max(4, int(self.coarse_step_seconds))
+        if guided_windows or self.advisory_severity == "none":
+            return 0
+        return 12
+
+    def _scan_segment_list(
+        self,
+        vision: LocalVision,
+        source: Path,
+        attempt: Path,
+        *,
+        segments: list[tuple[int, int]],
+        step_ms: int,
+        label_prefix: str,
+        ckpt_prefix: str,
+        pct_start: float,
+        pct_span: float,
+        duration: int,
+        video_index: int,
+        deadline: float,
+        progress_callback: Callable[[str, float], None] | None,
+        checkpoint_root: Path | None,
+    ) -> list[Finding]:
+        collected: list[Finding] = []
+        total = max(1, len(segments))
+        for idx, (seg_start, seg_end) in enumerate(segments):
+            self._check_stop(deadline)
+            if progress_callback is not None:
+                progress_callback(
+                    f"{label_prefix} ({idx + 1}/{total})…",
+                    round(pct_start + (idx / total) * pct_span, 1),
+                )
+            ckpt = (
+                checkpoint_root / f"{ckpt_prefix}-{seg_start:09d}-{seg_end:09d}.json"
+                if checkpoint_root is not None
                 else None
             )
-            if cached is not None:
-                v_findings = cached[0]
-            else:
-                if progress_callback is not None:
-                    progress_callback(
-                        f"Pass 3/3 · Scanning changing frames ({idx + 1}/{total_chunks})…",
-                        round(52.0 + (idx / total_chunks) * 43.0, 1),
-                    )
-                v_findings = []
-                with TemporaryDirectory(prefix="vframes-", dir=attempt) as working:
-                    unique_frames = self._extract_chunk_frames(
-                        source,
-                        Path(working),
-                        start=start,
-                        chunk_end=chunk_end,
-                        video_index=video_index,
-                        step_ms=step_ms,
-                    )
-                    for offset in range(0, len(unique_frames), 6):
-                        self._check_stop(deadline)
-                        batch = unique_frames[offset : offset + 6]
-                        batch_paths = [p for p, _ in batch]
-                        batch_ts = [ts for _, ts in batch]
-                        result = self._classify_scenes_with_retry(
-                            vision, batch_paths, deadline
-                        )
-                        v_findings.extend(
-                            _window_findings(
-                                result,
-                                [],
-                                batch_ts[0],
-                                duration,
-                                frame_step_ms=step_ms,
-                                frame_timestamps_ms=batch_ts,
-                            )
-                        )
-                if ckpt is not None:
-                    _write_scan_chunk_checkpoint(
-                        ckpt, v_findings, [], scan_mode=self.scan_mode
-                    )
-            all_findings.extend(v_findings)
-            if len(all_findings) > 5000:
-                raise FamilyFilterError("The movie exceeded the Family finding limit")
-        return tuple(all_findings)
+            collected.extend(
+                self._scan_vision_segment(
+                    vision,
+                    source,
+                    attempt,
+                    seg_start=seg_start,
+                    seg_end=seg_end,
+                    duration=duration,
+                    video_index=video_index,
+                    step_ms=step_ms,
+                    deadline=deadline,
+                    ckpt=ckpt,
+                )
+            )
+        return collected
+
+    @staticmethod
+    def _reconcile_coarse_and_zoom(
+        guided_findings: list[Finding],
+        zoom_findings: list[Finding],
+        coarse_hits: list[Finding],
+        *,
+        duration: int,
+        zoom_pad_ms: int,
+    ) -> list[Finding]:
+        refined_pool = guided_findings + zoom_findings
+        kept: list[Finding] = list(guided_findings)
+        kept.extend(zoom_findings)
+        for hit in coarse_hits:
+            win_s = max(0, hit.start_ms - zoom_pad_ms)
+            win_e = min(duration, hit.end_ms + zoom_pad_ms)
+            if not any(f.end_ms > win_s and f.start_ms < win_e for f in refined_pool):
+                kept.append(hit.model_copy(update={"uncertain": True}))
+        return kept
+
+    def _run_guided_and_coarse_vision_pass(
+        self,
+        vision: LocalVision,
+        source: Path,
+        attempt: Path,
+        *,
+        all_words: list[TimedWord],
+        duration: int,
+        video_index: int,
+        deadline: float,
+        progress_callback: Callable[[str, float], None] | None,
+        checkpoint_root: Path | None,
+    ) -> list[Finding]:
+        guided_windows: list[tuple[int, int]] = []
+        guided_findings: list[Finding] = []
+        if self._scan_spec.advisory_guided and self.scene_cues:
+            if progress_callback is not None:
+                progress_callback(
+                    "Pass 3/4 · Matching advisory cues to transcript…",
+                    52.0,
+                )
+            guided_windows = anchor_cues_to_windows(
+                self.scene_cues,
+                all_words,
+                duration,
+                matcher_fn=vision.locate_scene_cues,
+                pad_ms=self.guided_window_pad_seconds * 1000,
+            )
+            guided_findings = self._scan_segment_list(
+                vision,
+                source,
+                attempt,
+                segments=self._split_segments(guided_windows),
+                step_ms=1000,
+                label_prefix="Pass 3/4 · Scanning guided cue window",
+                ckpt_prefix="guided-seg",
+                pct_start=52.0,
+                pct_span=18.0,
+                duration=duration,
+                video_index=video_index,
+                deadline=deadline,
+                progress_callback=progress_callback,
+                checkpoint_root=checkpoint_root,
+            )
+
+        effective_coarse_sec = self._effective_coarse_step_seconds(guided_windows)
+        if effective_coarse_sec <= 0:
+            return guided_findings
+
+        coarse_hits = self._scan_segment_list(
+            vision,
+            source,
+            attempt,
+            segments=self._split_segments(subtract_intervals(duration, guided_windows)),
+            step_ms=effective_coarse_sec * 1000,
+            label_prefix=f"Pass 4/4 · Coarse safety sweep 1/{effective_coarse_sec}s",
+            ckpt_prefix="coarse-seg",
+            pct_start=70.0,
+            pct_span=15.0,
+            duration=duration,
+            video_index=video_index,
+            deadline=deadline,
+            progress_callback=progress_callback,
+            checkpoint_root=checkpoint_root,
+        )
+        if not coarse_hits:
+            return guided_findings
+
+        zoom_pad_ms = 30_000
+        zoom_merged = merge_intervals(
+            [
+                (max(0, h.start_ms - zoom_pad_ms), min(duration, h.end_ms + zoom_pad_ms))
+                for h in coarse_hits
+            ],
+            max_end=duration,
+        )
+        zoom_uncovered = [
+            (z_start + u_start, z_start + u_end)
+            for z_start, z_end in zoom_merged
+            for u_start, u_end in subtract_intervals(
+                z_end - z_start,
+                [(g_s - z_start, g_e - z_start) for g_s, g_e in guided_windows],
+            )
+        ]
+        zoom_findings = self._scan_segment_list(
+            vision,
+            source,
+            attempt,
+            segments=self._split_segments(zoom_uncovered),
+            step_ms=1000,
+            label_prefix="Pass 4/4 · Zooming flagged scene 1fps",
+            ckpt_prefix="zoom-seg",
+            pct_start=85.0,
+            pct_span=10.0,
+            duration=duration,
+            video_index=video_index,
+            deadline=deadline,
+            progress_callback=progress_callback,
+            checkpoint_root=checkpoint_root,
+        )
+        return self._reconcile_coarse_and_zoom(
+            guided_findings,
+            zoom_findings,
+            coarse_hits,
+            duration=duration,
+            zoom_pad_ms=zoom_pad_ms,
+        )
 
     def _classify_scenes_with_retry(
         self,

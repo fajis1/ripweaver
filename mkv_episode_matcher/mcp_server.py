@@ -59,6 +59,8 @@ def _load_onboarding_guide() -> str:
 
 
 SCAN_MODES = [
+    "guided_vision",
+    "coarse_to_fine",
     "split_dialogue_vision",
     "balanced",
     "fast_vision",

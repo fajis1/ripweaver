@@ -38,7 +38,10 @@ interface Config {
     downstream_processing_enabled: boolean;
     automatic_eject_after_rip: boolean;
     automatic_family_scan?: boolean;
-    family_scan_mode?: 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
+    family_scan_mode?: 'guided_vision' | 'coarse_to_fine' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
+    family_advisory_search_enabled?: boolean;
+    family_coarse_step_seconds?: number;
+    family_guided_window_pad_seconds?: number;
     family_vision_model?: string;
     external_ollama_vision_model?: string;
     family_analyzer_path?: string;
@@ -1099,6 +1102,8 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                 onChange={(event) => handleChange('family_scan_mode', event.target.value)}
                                 className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
                             >
+                                <option value="guided_vision">Guided Vision + Coarse Safety Net (Fastest visual · Title &amp; Year hints + 1 fps target)</option>
+                                <option value="coarse_to_fine">Coarse-to-Fine Local (100% local · coarse sweep + 1 fps zoom on hits)</option>
                                 <option value="split_dialogue_vision">Split Dialogue + Changing-Frame Vision (Recommended for P100 8B · ~4–6× faster)</option>
                                 <option value="balanced">Balanced — 1 frame / 2s + static-frame skip (~2–3× faster)</option>
                                 <option value="fast_vision">Fast Vision — 1 frame / 3s + static-frame skip (~3–4× faster)</option>
@@ -1107,6 +1112,35 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                             </select>
                             <span className="mt-1 block text-xs text-[var(--text-muted)]">Applies to all new scans unless overridden on an individual disc (Disc Dashboard) or single video (Family Planning Queue).</span>
                         </label>
+                        <div className="max-w-xl space-y-3 rounded-lg border border-[var(--border-color)] bg-black/15 p-3">
+                            <label className="block">
+                                <input
+                                    type="checkbox"
+                                    className="mr-2.5"
+                                    checked={Boolean(config.family_advisory_search_enabled)}
+                                    onChange={(event) => handleChange('family_advisory_search_enabled', event.target.checked)}
+                                />
+                                <span className="font-medium">Allow Gemini Google Search Parents Guide lookup for Guided Vision (Title &amp; Year only)</span>
+                                <span className="mt-1 block text-xs text-[var(--text-muted)]">
+                                    Opt-in only. Sends only the cleaned movie title and release year to look up public Parents Guide scene cues—never your MKV file, transcript, or local paths. You can also paste offline hints per movie in the Family Planning Queue.
+                                </span>
+                            </label>
+                            <label className="block max-w-sm">
+                                <span className="text-xs text-[var(--text-muted)]">Coarse Sweep Strength (for Guided &amp; Coarse-to-Fine)</span>
+                                <select
+                                    value={String(config.family_coarse_step_seconds ?? 12)}
+                                    onChange={(event) => handleChange('family_coarse_step_seconds', Number(event.target.value))}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                >
+                                    <option value="5">Strong — 1 frame every 5s (+ 1 fps zoom)</option>
+                                    <option value="10">Moderate — 1 frame every 10s (+ 1 fps zoom)</option>
+                                    <option value="12">Balanced — 1 frame every 12s (+ 1 fps zoom, default)</option>
+                                    <option value="15">Fast — 1 frame every 15s (+ 1 fps zoom)</option>
+                                    <option value="20">Light — 1 frame every 20s (+ 1 fps zoom)</option>
+                                    <option value="0">Advisory cues only (skip coarse net in Guided mode)</option>
+                                </select>
+                            </label>
+                        </div>
                         <p className="text-xs text-[var(--text-muted)]">Runs locally after RipWeaver verifies and identifies the main feature. You can turn it off for a disc from its drive card during the rip.</p>
                         <button type="button" className="btn btn-secondary" onClick={() => showFamilySetup ? setShowFamilySetup(false) : void openFamilySetup()}>
                             {showFamilySetup ? 'Close Family analyzer setup' : 'Set up Family analyzer'}

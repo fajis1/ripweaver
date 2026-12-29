@@ -127,12 +127,17 @@ class Config(BaseModel):
     automatic_eject_after_rip: bool = False
     automatic_family_scan: bool = False
     family_scan_mode: Literal[
+        "guided_vision",
+        "coarse_to_fine",
         "split_dialogue_vision",
         "balanced",
         "fast_vision",
         "thorough",
         "audio_only",
     ] = "balanced"
+    family_advisory_search_enabled: bool = False
+    family_coarse_step_seconds: int = Field(default=12, ge=0, le=60)
+    family_guided_window_pad_seconds: int = Field(default=150, ge=30, le=600)
     family_vision_model: str = "qwen3-vl:4b-instruct"
     family_analyzer_path: Path | None = None
     family_timing_python: Path | None = None

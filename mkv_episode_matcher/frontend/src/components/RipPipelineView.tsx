@@ -346,7 +346,7 @@ const opticalDriveNumberForIndex = (
 };
 
 type DiscContentType = '' | 'tv' | 'movie' | 'extras' | 'mixed';
-type FamilyScanModeChoice = '' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
+type FamilyScanModeChoice = '' | 'guided_vision' | 'coarse_to_fine' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
 
 interface DiscSetup {
   contentType: DiscContentType;
@@ -362,7 +362,7 @@ interface PublicConfig {
   makemkv_path?: string;
   automatic_eject_after_rip?: boolean;
   automatic_family_scan?: boolean;
-  family_scan_mode?: 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
+  family_scan_mode?: 'guided_vision' | 'coarse_to_fine' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
   automatic_gemini_ambiguity_fallback?: boolean;
   retained_source_ttl_days?: number;
   short_title_review_seconds?: number;
@@ -4698,6 +4698,8 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                         }}
                       >
                         <option value="">Use global default ({jobDashboard?.default_family_scan_mode || 'balanced'})</option>
+                        <option value="guided_vision">Guided Vision + Coarse Safety Net</option>
+                        <option value="coarse_to_fine">Coarse-to-Fine Local (no internet)</option>
                         <option value="split_dialogue_vision">Split Dialogue + Vision (P100 8B best)</option>
                         <option value="balanced">Balanced (1 frame / 2s + dedup)</option>
                         <option value="fast_vision">Fast Vision (1 frame / 3s + dedup)</option>

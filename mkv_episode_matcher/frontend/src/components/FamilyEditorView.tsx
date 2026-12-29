@@ -46,16 +46,19 @@ interface FamilyQueueItem {
   started_at: string | null;
   updated_at: string | null;
   error: string | null;
-  scan_mode?: 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
+  scan_mode?: 'guided_vision' | 'coarse_to_fine' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
   scan_mode_source?: 'default' | 'disc' | 'video';
-  video_scan_mode?: 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only' | null;
-  disc_scan_mode?: 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only' | null;
+  video_scan_mode?: 'guided_vision' | 'coarse_to_fine' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only' | null;
+  disc_scan_mode?: 'guided_vision' | 'coarse_to_fine' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only' | null;
   disc_item_count?: number;
+  scene_hints?: string | null;
 }
 
 interface FamilyQueueWorkerStatus {
   automatic_family_scan: boolean;
-  default_scan_mode?: 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
+  default_scan_mode?: 'guided_vision' | 'coarse_to_fine' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
+  advisory_search_enabled?: boolean;
+  coarse_step_seconds?: number;
   automatic_processing_enabled: boolean;
   queue_paused: boolean;
   blocker: string | null;
@@ -250,6 +253,8 @@ function FamilyEditorView() {
   const [queueHiddenByUser, setQueueHiddenByUser] = useState(false);
   const [queueBusyKey, setQueueBusyKey] = useState<string | null>(null);
   const [queueScopeByItem, setQueueScopeByItem] = useState<Record<string, 'video' | 'disc'>>({});
+  const [hintsOpenByItem, setHintsOpenByItem] = useState<Record<string, boolean>>({});
+  const [hintsDraftByItem, setHintsDraftByItem] = useState<Record<string, string>>({});
   const [showMerge, setShowMerge] = useState(false);
   const [mergePath, setMergePath] = useState('');
   const [showRender, setShowRender] = useState(false);
@@ -370,7 +375,7 @@ function FamilyEditorView() {
 
   const handleQueueScanModeChange = async (
     item: FamilyQueueItem,
-    nextMode: '' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only',
+    nextMode: '' | 'guided_vision' | 'coarse_to_fine' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only',
     scope: 'video' | 'disc',
   ) => {
     const key = `${item.job_id}:${item.media_id}`;
@@ -406,6 +411,45 @@ function FamilyEditorView() {
       await loadQueue();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not update scan mode.');
+    } finally {
+      setQueueBusyKey(null);
+    }
+  };
+
+  const handleSaveQueueSceneHints = async (
+    item: FamilyQueueItem,
+    hintsText: string,
+  ) => {
+    const key = `${item.job_id}:${item.media_id}`;
+    setQueueBusyKey(key);
+    setError(null);
+    setStatusNote(null);
+    try {
+      const res = await fetch(
+        `/family/queue/${encodeURIComponent(item.job_id)}/${encodeURIComponent(item.media_id)}/scene-hints`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ scene_hints: hintsText.trim() || null }),
+        },
+      );
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(
+          typeof payload.detail === 'string'
+            ? payload.detail
+            : 'Could not save scene hints.',
+        );
+      }
+      setStatusNote(
+        hintsText.trim()
+          ? `Saved offline scene hints for ${item.display_title}.`
+          : `Cleared scene hints for ${item.display_title}.`,
+      );
+      setHintsDraftByItem((prev) => ({ ...prev, [key]: hintsText.trim() }));
+      await loadQueue();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not save scene hints.');
     } finally {
       setQueueBusyKey(null);
     }
@@ -1110,7 +1154,7 @@ function FamilyEditorView() {
                           disabled={isBusyItem}
                           value={selectedValue}
                           onChange={(event) => {
-                            const val = event.target.value as '' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
+                            const val = event.target.value as '' | 'guided_vision' | 'coarse_to_fine' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
                             void handleQueueScanModeChange(item, val, selectedScope);
                           }}
                           className="rounded bg-[var(--bg-primary)] border border-[var(--border-color)] px-2 py-0.5 text-[11px] text-white"
@@ -1120,6 +1164,8 @@ function FamilyEditorView() {
                               ? `Use default (${queueWorker?.default_scan_mode ?? 'balanced'})`
                               : `Inherit (${item.disc_scan_mode ?? queueWorker?.default_scan_mode ?? 'balanced'})`}
                           </option>
+                          <option value="guided_vision">Guided Vision + Coarse Net</option>
+                          <option value="coarse_to_fine">Coarse-to-Fine Local</option>
                           <option value="split_dialogue_vision">Split Dialogue + Vision (P100 8B best)</option>
                           <option value="balanced">Balanced (1 frame / 2s + dedup)</option>
                           <option value="fast_vision">Fast Vision (1 frame / 3s + dedup)</option>
@@ -1145,10 +1191,71 @@ function FamilyEditorView() {
                         <span className="px-1.5 py-0.5 rounded bg-slate-700/70 text-slate-200 text-[10px]">
                           {sourceBadge}: {item.scan_mode ?? queueWorker?.default_scan_mode ?? 'balanced'}
                         </span>
+                        <button
+                          type="button"
+                          disabled={isBusyItem}
+                          className={`px-2 py-0.5 rounded border text-[10px] ${
+                            item.scene_hints
+                              ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200'
+                              : 'border-[var(--border-color)] text-[var(--text-muted)] hover:text-white'
+                          }`}
+                          onClick={() => {
+                            const nextOpen = !hintsOpenByItem[itemKey];
+                            setHintsOpenByItem((prev) => ({ ...prev, [itemKey]: nextOpen }));
+                            if (nextOpen && hintsDraftByItem[itemKey] === undefined) {
+                              setHintsDraftByItem((prev) => ({
+                                ...prev,
+                                [itemKey]: item.scene_hints ?? '',
+                              }));
+                            }
+                          }}
+                        >
+                          {item.scene_hints ? 'Scene hints ✓' : 'Scene hints'}
+                        </button>
                         {item.state === 'scanning' && (
                           <span className="text-[10px] text-amber-200/80">
                             Applies if retried/restarted; finished vision chunks stay cached.
                           </span>
+                        )}
+                        {hintsOpenByItem[itemKey] && (
+                          <div className="w-full pt-1 space-y-1.5">
+                            <textarea
+                              rows={3}
+                              disabled={isBusyItem}
+                              value={hintsDraftByItem[itemKey] ?? item.scene_hints ?? ''}
+                              onChange={(event) =>
+                                setHintsDraftByItem((prev) => ({
+                                  ...prev,
+                                  [itemKey]: event.target.value,
+                                }))
+                              }
+                              placeholder="Optional Parents Guide bullets or scene notes (one per line) used by Guided Vision — works 100% offline"
+                              className="w-full rounded bg-[var(--bg-primary)] border border-[var(--border-color)] px-2 py-1 text-[11px] text-white"
+                            />
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={isBusyItem}
+                                className="btn btn-primary text-[11px] py-0.5 px-2"
+                                onClick={() =>
+                                  void handleSaveQueueSceneHints(
+                                    item,
+                                    hintsDraftByItem[itemKey] ?? item.scene_hints ?? '',
+                                  )
+                                }
+                              >
+                                Save Hints
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusyItem}
+                                className="btn btn-secondary text-[11px] py-0.5 px-2"
+                                onClick={() => void handleSaveQueueSceneHints(item, '')}
+                              >
+                                Clear
+                              </button>
+                            </div>
+                          </div>
                         )}
                       </div>
                     );

@@ -32,6 +32,7 @@ from mkv_episode_matcher.backend.family_scan import (
 from mkv_episode_matcher.core.config_manager import get_config_manager
 from mkv_episode_matcher.core.environment import load_environment_settings
 from mkv_episode_matcher.disc.family_plan_catalogue import FamilyPlanError
+from mkv_episode_matcher.disc.ripper import RipError
 from mkv_episode_matcher.disc.ripweaver_catalogue import (
     RipWeaverCatalogueClient,
     RipWeaverCatalogueError,
@@ -127,6 +128,8 @@ def _queue_display_title(pipeline, media_id: str) -> str:
 class UpdateQueueScanModeRequest(BaseModel):
     scan_mode: (
         Literal[
+            "guided_vision",
+            "coarse_to_fine",
             "split_dialogue_vision",
             "balanced",
             "fast_vision",
@@ -136,6 +139,10 @@ class UpdateQueueScanModeRequest(BaseModel):
         | None
     ) = None
     scope: Literal["video", "disc"] = "video"
+
+
+class UpdateQueueSceneHintsRequest(BaseModel):
+    scene_hints: str | None = Field(default=None, max_length=4000)
 
 
 @router.get("/queue")
@@ -190,6 +197,10 @@ def list_family_queue(store: StoreDep) -> dict[str, object]:
         "worker": {
             "automatic_family_scan": bool(cfg.automatic_family_scan),
             "default_scan_mode": default_mode,
+            "advisory_search_enabled": bool(
+                getattr(cfg, "family_advisory_search_enabled", False)
+            ),
+            "coarse_step_seconds": int(getattr(cfg, "family_coarse_step_seconds", 12)),
             "automatic_processing_enabled": bool(cfg.automatic_processing_enabled),
             "queue_paused": bool(pipeline.is_paused()),
             "blocker": get_family_scan_worker_blocker(),
@@ -239,6 +250,25 @@ def update_family_queue_scan_mode(
         "scope": body.scope,
         "scan_mode": effective,
         "scan_mode_source": source,
+    }
+
+
+@router.put("/queue/{job_id}/{media_id}/scene-hints")
+def update_family_queue_scene_hints(
+    job_id: str,
+    media_id: str,
+    body: UpdateQueueSceneHintsRequest,
+) -> dict[str, object]:
+    jobs = get_orchestration_store()
+    try:
+        ok = jobs.set_family_scene_hints(job_id, media_id, body.scene_hints)
+    except RipError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    if not ok:
+        raise HTTPException(status_code=404, detail="Family queue item not found")
+    return {
+        "updated": True,
+        "scene_hints": jobs.get_family_scene_hints(job_id, media_id),
     }
 
 
