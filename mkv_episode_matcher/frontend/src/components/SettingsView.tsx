@@ -131,6 +131,30 @@ interface CatalogueStatus {
     } | null;
 }
 
+type SettingsSectionId =
+    | 'core'
+    | 'locations'
+    | 'tools'
+    | 'automation'
+    | 'family'
+    | 'external-ai'
+    | 'catalogue'
+    | 'handbrake'
+    | 'integrations'
+    | 'all';
+
+const SETTINGS_SECTIONS: ReadonlyArray<{ id: SettingsSectionId; label: string; icon: string }> = [
+    { id: 'core', label: 'Core & Credentials', icon: '🔑' },
+    { id: 'locations', label: 'Pipeline Locations', icon: '📁' },
+    { id: 'tools', label: 'External Tools', icon: '🛠️' },
+    { id: 'automation', label: 'Automation & Discs', icon: '⚡' },
+    { id: 'family', label: 'Family Planning', icon: '🎞️' },
+    { id: 'external-ai', label: 'External GPU / AI', icon: '🖥️' },
+    { id: 'catalogue', label: 'Catalogue & Sharing', icon: '🌐' },
+    { id: 'handbrake', label: 'HandBrake Profiles', icon: '🎬' },
+    { id: 'integrations', label: 'Subtitles & TMDb', icon: '🔌' },
+];
+
 const CREDENTIAL_LABELS: Record<string, string> = {
     tmdb: 'TMDb API key',
     'opensubtitles-api': 'OpenSubtitles API key',
@@ -139,6 +163,7 @@ const CREDENTIAL_LABELS: Record<string, string> = {
     'gemini-primary': 'Gemini primary API key',
     'gemini-paid': 'Gemini backup API key',
     'ripweaver-catalogue': 'RipWeaver Catalogue installation',
+    doesthedogdie: 'DoesTheDogDie API key',
 };
 
 const CREDENTIAL_SETTING_TARGETS: Record<string, string> = {
@@ -149,6 +174,18 @@ const CREDENTIAL_SETTING_TARGETS: Record<string, string> = {
     'gemini-primary': 'settings-gemini-primary-api-key',
     'gemini-paid': 'settings-gemini-backup-api-key',
     'ripweaver-catalogue': 'settings-ripweaver-catalogue',
+    doesthedogdie: 'settings-doesthedogdie-api-key',
+};
+
+const CREDENTIAL_SECTION_MAP: Record<string, SettingsSectionId> = {
+    tmdb: 'integrations',
+    'opensubtitles-api': 'integrations',
+    'opensubtitles-username': 'integrations',
+    'opensubtitles-password': 'integrations',
+    'gemini-primary': 'core',
+    'gemini-paid': 'core',
+    'ripweaver-catalogue': 'catalogue',
+    doesthedogdie: 'family',
 };
 
 interface StoredProfile {
@@ -242,6 +279,8 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
     const [catalogueStatusError, setCatalogueStatusError] = useState<string | null>(null);
     const [connectingCatalogue, setConnectingCatalogue] = useState(false);
     const [pendingCredentialTarget, setPendingCredentialTarget] = useState<string | null>(null);
+    const [activeSection, setActiveSection] = useState<SettingsSectionId>('core');
+    const contentScrollRef = useRef<HTMLDivElement>(null);
     const [showFamilySetup, setShowFamilySetup] = useState(false);
     const [geminiModels, setGeminiModels] = useState(GEMINI_MODEL_OPTIONS);
     const [refreshingModels, setRefreshingModels] = useState(false);
@@ -477,10 +516,19 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
         target.scrollIntoView({ behavior: 'smooth', block: 'center' });
         target.focus({ preventScroll: true });
         setPendingCredentialTarget(null);
-    }, [pendingCredentialTarget, config?.sub_provider]);
+    }, [pendingCredentialTarget, config?.sub_provider, activeSection]);
+
+    const selectSection = (section: SettingsSectionId) => {
+        setActiveSection(section);
+        contentScrollRef.current?.scrollTo({ top: 0 });
+    };
 
     const openCredentialSetting = (name: string) => {
         if (!config || !CREDENTIAL_SETTING_TARGETS[name]) return;
+        const targetSection = CREDENTIAL_SECTION_MAP[name];
+        if (targetSection && activeSection !== 'all') {
+            setActiveSection(targetSection);
+        }
         if (name.startsWith('opensubtitles-') && config.sub_provider !== 'opensubtitles') {
             setConfig({ ...config, sub_provider: 'opensubtitles' });
         }
@@ -751,8 +799,60 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                   </div>
                 </div>
             )}
-        <div className="max-w-4xl mx-auto glass-panel p-8 rounded-2xl animate-fade-in h-full overflow-y-auto">
-            <h2 className="text-3xl font-bold mb-8 heading-gradient">System Configuration</h2>
+        <div className="flex h-full min-h-0 gap-4 animate-fade-in">
+            <aside className="h-full min-h-0 w-56 shrink-0 flex flex-col overflow-x-hidden overflow-y-auto overscroll-contain glass-panel rounded-2xl border border-[var(--glass-border)] p-3">
+                <div className="px-2 pb-3 mb-2 border-b border-[var(--border-color)]">
+                    <div className="text-sm font-bold text-white">Settings</div>
+                    <p className="text-[11px] text-[var(--text-muted)]">Jump to section</p>
+                </div>
+                <nav className="flex-1 space-y-1" aria-label="Settings sections">
+                    {SETTINGS_SECTIONS.map((section) => {
+                        const isActive = activeSection === section.id;
+                        const missingCoreCount =
+                            section.id === 'tools' && toolsCatalog
+                                ? toolsCatalog.tools.filter((tool) => tool.required && !tool.installed).length
+                                : 0;
+                        return (
+                            <button
+                                key={section.id}
+                                type="button"
+                                onClick={() => selectSection(section.id)}
+                                className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl text-left text-sm transition-all duration-200 ${
+                                    isActive
+                                        ? 'bg-gradient-to-r from-[var(--accent-primary)] to-[var(--accent-secondary)] text-white shadow-lg shadow-indigo-500/25 font-medium'
+                                        : 'text-[var(--text-muted)] hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)]'
+                                }`}
+                            >
+                                <span className="flex items-center gap-2.5 min-w-0">
+                                    <span className="text-base shrink-0">{section.icon}</span>
+                                    <span className="truncate">{section.label}</span>
+                                </span>
+                                {missingCoreCount > 0 && (
+                                    <span className="shrink-0 rounded-full bg-red-500/25 px-1.5 py-0.5 text-[10px] font-bold text-red-200">
+                                        {missingCoreCount}
+                                    </span>
+                                )}
+                            </button>
+                        );
+                    })}
+                </nav>
+                <div className="pt-2 mt-2 border-t border-[var(--border-color)]">
+                    <button
+                        type="button"
+                        onClick={() => selectSection('all')}
+                        className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-left text-xs transition-all duration-200 ${
+                            activeSection === 'all'
+                                ? 'bg-gradient-to-r from-[var(--accent-primary)] to-[var(--accent-secondary)] text-white shadow-lg shadow-indigo-500/25 font-medium'
+                                : 'text-[var(--text-muted)] hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)]'
+                        }`}
+                    >
+                        <span className="text-sm shrink-0">📄</span>
+                        <span>Show All Sections</span>
+                    </button>
+                </div>
+            </aside>
+            <div ref={contentScrollRef} className="flex-1 min-w-0 h-full overflow-y-auto glass-panel p-8 pb-28 rounded-2xl">
+            <h2 className="text-3xl font-bold mb-6 heading-gradient">System Configuration</h2>
 
             {audioChoicePrompt && (
                 <div className="hidden">
@@ -783,8 +883,8 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
 
             <form id="settings-form" onSubmit={handleSave} className="space-y-8">
                 {/* Core Settings */}
-                <div className="space-y-4">
-                    <h3 className="text-xl font-semibold text-white border-b border-[var(--border-color)] pb-2">Core Settings</h3>
+                <section className={activeSection === 'all' || activeSection === 'core' ? 'space-y-4' : 'hidden'}>
+                    <h3 className="text-xl font-semibold text-white border-b border-[var(--border-color)] pb-2">Core &amp; Credentials</h3>
 
                     <div className="rounded-xl border border-[var(--border-color)] p-4 space-y-3">
                         <div className="font-semibold text-white">Credential status</div>
@@ -885,9 +985,9 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                             Order: primary → first fallback → second fallback. RipWeaver tries both configured API keys for each model before advancing after HTTP 429 capacity exhaustion, sustained HTTP 503 overload, or a definite unavailable-model response. Model IDs are non-secret; API keys remain protected in the local credential file.
                         </p>
                     </div>
-                </div>
+                </section>
 
-                <div className="space-y-4">
+                <section className={activeSection === 'all' || activeSection === 'locations' ? 'space-y-4' : 'hidden'}>
                     <h3 className="text-xl font-semibold text-white border-b border-[var(--border-color)] pb-2">Media Pipeline Locations</h3>
                     <p className="text-sm text-[var(--text-muted)]">Rips and encodes stay in staging. After verified media-library placement, an original rip can be retained in staging for deletion so it remains available for a later re-encode. The library folders may be used by Plex, Jellyfin, Emby, or another media server.</p>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -945,9 +1045,9 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                         />
                         <p className="text-xs text-[var(--text-muted)]">Default: 60 seconds. After a verified MakeMKV rip finishes, staged rip MKVs shorter than this (including 0-second menu clips) are deleted automatically and hidden from Needs Attention and Queue. Media Triage and library files are never touched. Set 0 to keep all short clips for manual review.</p>
                     </div>
-                </div>
+                </section>
 
-                <div className="space-y-4">
+                <section className={activeSection === 'all' || activeSection === 'tools' ? 'space-y-4' : 'hidden'}>
                     <h3 className="text-xl font-semibold text-white border-b border-[var(--border-color)] pb-2">External Tools and Defaults</h3>
                     <p className="text-sm text-[var(--text-muted)]">Use Detect installed tools to find executables on Windows PATH and standard install locations. The tool is not launched during detection.</p>
                     <button type="button" className="btn btn-secondary" onClick={discoverTools}>Detect installed tools</button>
@@ -1078,6 +1178,10 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                             </label>
                         </label>
                     </div>
+                </section>
+
+                <section className={activeSection === 'all' || activeSection === 'automation' ? 'space-y-4' : 'hidden'}>
+                    <h3 className="text-xl font-semibold text-white border-b border-[var(--border-color)] pb-2">Automation &amp; Discs</h3>
                     <label className="block rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm text-amber-100">
                         <input type="checkbox" className="mr-3" checked={config.automatic_processing_enabled} onChange={(event) => handleChange('automatic_processing_enabled', event.target.checked)} />
                         Automatically scan and start approved preparation for inserted discs when the background watcher is installed and attached. Turn this off for manual disc starts.
@@ -1099,6 +1203,14 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                         <span className="font-semibold">Allow AI-generated descriptive titles for extras</span>
                         <span className="mt-1 block text-xs text-fuchsia-100/80">When enabled, Gemini may use the bounded extras evidence to propose a concise filename. Turn this off to keep unidentified extras in manual naming review. Existing accepted names are unchanged.</span>
                     </label>
+                    <label className="block rounded-xl border border-blue-500/30 bg-blue-500/10 p-4 text-sm text-blue-100">
+                        <input type="checkbox" className="mr-3" checked={config.automatic_organization_enabled} onChange={(event) => handleChange('automatic_organization_enabled', event.target.checked)} />
+                        Automatically move collision-free, verified encodes from staging into the configured media library. Different resolution versions of one episode may coexist; an exact destination or another file at the same resolution stops for review. Overwrite and deletion are never automatic.
+                    </label>
+                </section>
+
+                <section className={activeSection === 'all' || activeSection === 'family' ? 'space-y-4' : 'hidden'}>
+                    <h3 className="text-xl font-semibold text-white border-b border-[var(--border-color)] pb-2">Family Planning</h3>
                     <div className="space-y-3 rounded-xl border border-[var(--border-color)] p-4 text-sm text-white">
                         <label className="block">
                             <input type="checkbox" className="mr-3" checked={Boolean(config.automatic_family_scan)} onChange={(event) => handleChange('automatic_family_scan', event.target.checked)} />
@@ -1152,6 +1264,7 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                             : '(not set — stored in local .env)'}
                                     </span>
                                     <input
+                                        id="settings-doesthedogdie-api-key"
                                         type="password"
                                         autoComplete="off"
                                         placeholder={config.credential_status?.doesthedogdie?.configured ? 'Leave blank to keep saved key' : 'Paste key from doesthedogdie.com/profile'}
@@ -1439,6 +1552,10 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                             </div>
                         )}
                     </div>
+                </section>
+
+                <section className={activeSection === 'all' || activeSection === 'external-ai' ? 'space-y-4' : 'hidden'}>
+                    <h3 className="text-xl font-semibold text-white border-b border-[var(--border-color)] pb-2">External GPU / AI Server</h3>
                     <div className="space-y-3 rounded-xl border border-cyan-500/30 bg-cyan-500/5 p-4 text-sm text-white">
                         <div>
                             <h4 className="font-semibold text-cyan-100">External GPU / AI Server (Optional)</h4>
@@ -1627,6 +1744,10 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                             </div>
                         )}
                     </div>
+                </section>
+
+                <section className={activeSection === 'all' || activeSection === 'catalogue' ? 'space-y-4' : 'hidden'}>
+                    <h3 className="text-xl font-semibold text-white border-b border-[var(--border-color)] pb-2">Catalogue &amp; Sharing</h3>
                     <label className="block rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 text-sm text-emerald-100">
                         <input type="checkbox" className="mr-3" checked={config.thediscdb_lookup_enabled} onChange={(event) => handleChange('thediscdb_lookup_enabled', event.target.checked)} />
                         Look up inserted discs in TheDiscDB. RipWeaver reads only disc file names and sizes needed for the database identifier, sends only that identifier to TheDiscDB, and accepts episode names only when the returned source playlist and segment map agree with MakeMKV.
@@ -1715,13 +1836,9 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                             )}
                         </div>
                     </div>
-                    <label className="block rounded-xl border border-blue-500/30 bg-blue-500/10 p-4 text-sm text-blue-100">
-                        <input type="checkbox" className="mr-3" checked={config.automatic_organization_enabled} onChange={(event) => handleChange('automatic_organization_enabled', event.target.checked)} />
-                        Automatically move collision-free, verified encodes from staging into the configured media library. Different resolution versions of one episode may coexist; an exact destination or another file at the same resolution stops for review. Overwrite and deletion are never automatic.
-                    </label>
-                </div>
+                </section>
 
-                <div className="space-y-4">
+                <section className={activeSection === 'all' || activeSection === 'handbrake' ? 'space-y-4' : 'hidden'}>
                     <h3 className="text-xl font-semibold text-white border-b border-[var(--border-color)] pb-2">HandBrake Profiles</h3>
                     <p className="text-sm text-[var(--text-muted)]">Choose H.264, H.265, or AV1 and then select the preferred hardware family. Availability is checked before a transcode begins.</p>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -1835,10 +1952,10 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                             {profileSaveResult && <div role="status" className={`rounded-lg border px-3 py-2 text-sm ${profileSaveResult.type === 'success' ? 'border-green-500/40 bg-green-500/10 text-green-200' : 'border-red-500/40 bg-red-500/10 text-red-200'}`}>{profileSaveResult.text}</div>}
                         </div>
                     </div>
-                </div>
+                </section>
 
                 {/* Integration Settings */}
-                <div className="space-y-4">
+                <section className={activeSection === 'all' || activeSection === 'integrations' ? 'space-y-4' : 'hidden'}>
                     <h3 className="text-xl font-semibold text-white border-b border-[var(--border-color)] pb-2">Integrations</h3>
 
                     <div className="space-y-4">
@@ -1922,8 +2039,9 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                             </a>
                         </div>
                     </div>
-                </div>
+                </section>
               </form>
+            </div>
         </div>
             {/* Floating Action Button */}
             <div className="absolute bottom-8 right-8 z-[100]">
