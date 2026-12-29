@@ -190,10 +190,25 @@ interface RenderStatusState {
   error: string | null;
   stage?: string | null;
   progress_pct?: number | null;
+  fps?: number | null;
+  speed?: number | null;
+  eta_seconds?: number | null;
   destination_relative?: string | null;
   started_at?: string | null;
   updated_at?: string | null;
   finished_at?: string | null;
+}
+
+function formatEta(seconds: number | null | undefined): string | null {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return null;
+  const totalSec = Math.round(seconds);
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hours > 0) {
+    return `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 function formatElapsed(startedAt: string | null | undefined, nowMs: number): string | null {
@@ -381,6 +396,7 @@ function FamilyEditorView() {
   const [overrideNlmeans, setOverrideNlmeans] = useState<NlmeansChoice>('none');
   const [overrideNlmeansTune, setOverrideNlmeansTune] = useState<NlmeansTuneChoice>('none');
   const [allowIncomplete, setAllowIncomplete] = useState(false);
+  const [renderThreads, setRenderThreads] = useState(0);
   const [renderState, setRenderState] = useState<RenderStatusState | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -1095,6 +1111,7 @@ function FamilyEditorView() {
           ...destFields,
           render_mode: selectedPreset === '__lossless__' ? 'lossless' : 'compatible',
           profile: selectedPreset === '__lossless__' ? 'lossless' : 'compatible',
+          render_threads: renderThreads,
           confirm_render: true,
           allow_incomplete: allowIncomplete,
         }
@@ -1106,6 +1123,7 @@ function FamilyEditorView() {
           selective_decomb: overrideDecomb,
           nlmeans_preset: overrideNlmeans,
           nlmeans_tune: overrideNlmeans === 'none' ? 'none' : overrideNlmeansTune,
+          render_threads: renderThreads,
           confirm_render: true,
           allow_incomplete: allowIncomplete,
         };
@@ -1122,6 +1140,9 @@ function FamilyEditorView() {
         error: payload.error ?? null,
         stage: payload.stage ?? null,
         progress_pct: typeof payload.progress_pct === 'number' ? payload.progress_pct : 0,
+        fps: typeof payload.fps === 'number' ? payload.fps : null,
+        speed: typeof payload.speed === 'number' ? payload.speed : null,
+        eta_seconds: typeof payload.eta_seconds === 'number' ? payload.eta_seconds : null,
         destination_relative: payload.destination_relative ?? null,
         started_at: payload.started_at ?? null,
         updated_at: payload.updated_at ?? null,
@@ -1144,6 +1165,9 @@ function FamilyEditorView() {
         error: payload.error ?? null,
         stage: payload.stage ?? null,
         progress_pct: typeof payload.progress_pct === 'number' ? payload.progress_pct : null,
+        fps: typeof payload.fps === 'number' ? payload.fps : null,
+        speed: typeof payload.speed === 'number' ? payload.speed : null,
+        eta_seconds: typeof payload.eta_seconds === 'number' ? payload.eta_seconds : null,
         destination_relative: payload.destination_relative ?? null,
         started_at: payload.started_at ?? null,
         updated_at: payload.updated_at ?? null,
@@ -2964,7 +2988,16 @@ function FamilyEditorView() {
                     `Render stopped: ${renderState.error ?? 'Unknown error'}`}
                 </span>
               </div>
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-3">
+                {renderState.status === 'running' && typeof renderState.fps === 'number' && (
+                  <span className="font-mono text-sky-200 tabular-nums">{renderState.fps.toFixed(1)} fps</span>
+                )}
+                {renderState.status === 'running' && typeof renderState.speed === 'number' && (
+                  <span className="font-mono text-cyan-200 tabular-nums">{renderState.speed.toFixed(2)}×</span>
+                )}
+                {renderState.status === 'running' && formatEta(renderState.eta_seconds) && (
+                  <span className="font-mono text-emerald-200 tabular-nums">ETA {formatEta(renderState.eta_seconds)}</span>
+                )}
                 {elapsed && (
                   <span className="font-mono text-[var(--text-muted)]">Elapsed {elapsed}</span>
                 )}
@@ -3227,6 +3260,19 @@ function FamilyEditorView() {
                 <option value="__lossless__">Lossless FFV1 + FLAC</option>
               </optgroup>
             </select>
+            <span className="text-[var(--text-muted)] font-medium ml-1">CPU Threads:</span>
+            <select
+              className="input text-xs w-44"
+              value={String(renderThreads)}
+              onChange={(e) => setRenderThreads(Number(e.target.value))}
+              aria-label="FFmpeg CPU Threads"
+            >
+              <option value="0">Auto (all cores — fastest)</option>
+              <option value="2">2 threads (quiet)</option>
+              <option value="4">4 threads (balanced)</option>
+              <option value="8">8 threads (high)</option>
+              <option value="12">12 threads (max)</option>
+            </select>
           </div>
           {!isStandalone && activeProfile && (
             <div className="flex flex-col gap-2 p-2.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-tertiary)]/30">
@@ -3345,7 +3391,18 @@ function FamilyEditorView() {
                         : 'Family MKV passed stream and full-decode verification in staging!')}
                     {renderState.status === 'failed' && `Render stopped: ${renderState.error ?? 'Unknown error'}`}
                   </span>
-                  <span className="font-mono font-bold tabular-nums">{pctLabel}</span>
+                  <span className="flex items-center gap-2 font-mono tabular-nums">
+                    {renderState.status === 'running' && typeof renderState.fps === 'number' && (
+                      <span className="text-sky-200">{renderState.fps.toFixed(1)} fps</span>
+                    )}
+                    {renderState.status === 'running' && typeof renderState.speed === 'number' && (
+                      <span className="text-cyan-200">{renderState.speed.toFixed(2)}×</span>
+                    )}
+                    {renderState.status === 'running' && formatEta(renderState.eta_seconds) && (
+                      <span className="text-emerald-200">ETA {formatEta(renderState.eta_seconds)}</span>
+                    )}
+                    <span className="font-bold">{pctLabel}</span>
+                  </span>
                 </div>
                 <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
                   <div

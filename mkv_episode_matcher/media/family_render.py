@@ -50,23 +50,51 @@ INTERLACED_ORDERS = {None, "unknown", "tt", "bb", "tb", "bt"}
 
 
 def _emit_progress(
-    callback: Callable[..., None] | None, stage: str, pct: float | None = None
+    callback: Callable[..., None] | None,
+    stage: str,
+    pct: float | None = None,
+    metrics: dict[str, float | None] | None = None,
 ) -> None:
     if callback is None:
         return
     clamped = round(min(100.0, max(0.0, float(pct))), 1) if pct is not None else None
     try:
-        params = inspect.signature(callback).parameters
+        params = list(inspect.signature(callback).parameters.values())
     except (TypeError, ValueError):
-        params = {}
-    accepts_two = len(params) >= 2 or any(
-        p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-        for p in params.values()
+        params = []
+    positional = [
+        p
+        for p in params
+        if p.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+    has_metrics_kw = any(
+        p.name == "metrics" and p.kind == inspect.Parameter.KEYWORD_ONLY for p in params
     )
-    if accepts_two:
+    if metrics is not None and (len(positional) >= 3 or has_var_pos):
+        callback(stage, clamped, metrics)
+    elif metrics is not None and (has_metrics_kw or has_var_kw):
+        callback(stage, clamped, metrics=metrics)
+    elif len(positional) >= 2 or has_var_pos:
         callback(stage, clamped)
     else:
         callback(stage)
+
+
+def _ffmpeg_thread_flags(render_threads: int) -> tuple[list[str], list[str]]:
+    if (
+        isinstance(render_threads, bool)
+        or not isinstance(render_threads, int)
+        or not 0 <= render_threads <= 64
+    ):
+        raise FamilyFilterError("Render threads must be between 0 (auto) and 64")
+    filter_threads = 0 if render_threads == 0 else max(1, render_threads // 2)
+    return (
+        ["-threads", str(render_threads), "-filter_complex_threads", str(filter_threads)],
+        ["-threads", str(render_threads)],
+    )
 
 
 def _parse_ffmpeg_progress_us(line: str) -> int | None:
@@ -84,6 +112,33 @@ def _parse_ffmpeg_progress_us(line: str) -> int | None:
     except ValueError:
         return None
     return us if us >= 0 else None
+
+
+def _parse_positive_float(raw: str) -> float | None:
+    cleaned = raw[:-1] if raw.endswith("x") else raw
+    try:
+        value = float(cleaned)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def _parse_ffmpeg_telemetry(
+    line: str, state: dict[str, float | None]
+) -> int | None:
+    us = _parse_ffmpeg_progress_us(line)
+    if us is not None:
+        return us
+    eq = line.find("=")
+    if eq < 0:
+        return None
+    key = line[:eq].strip()
+    if key not in ("fps", "speed"):
+        return None
+    value = _parse_positive_float(line[eq + 1 :].strip())
+    if value is not None:
+        state[key] = round(value, 1 if key == "fps" else 2)
+    return None
 
 
 def _start_stderr_drain(
@@ -121,20 +176,33 @@ def _read_ffmpeg_progress_lines(
 ) -> None:
     last_emit_time = 0.0
     last_pct = pct_start
+    telemetry: dict[str, float | None] = {
+        "fps": None,
+        "speed": None,
+        "eta_seconds": None,
+    }
     assert proc.stdout is not None
     for line in proc.stdout:
         if time.monotonic() > deadline:
             proc.kill()
             proc.wait(timeout=10)
             raise FamilyFilterError(f"{operation} failed (TimeoutExpired)")
-        us = _parse_ffmpeg_progress_us(line)
+        us = _parse_ffmpeg_telemetry(line, telemetry)
         if us is None:
             continue
-        ratio = min(1.0, max(0.0, (us / 1000.0) / denom))
+        out_ms = us / 1000.0
+        ratio = min(1.0, max(0.0, out_ms / denom))
         pct = pct_start + ratio * (pct_end - pct_start)
         now = time.monotonic()
         if (now - last_emit_time) >= 0.25 or (pct - last_pct) >= 0.2:
-            _emit_progress(progress_callback, stage, pct)
+            speed = telemetry["speed"]
+            if speed is not None and speed > 0:
+                telemetry["eta_seconds"] = round(
+                    max(0.0, (denom - out_ms) / 1000.0 / speed), 0
+                )
+            else:
+                telemetry["eta_seconds"] = None
+            _emit_progress(progress_callback, stage, pct, metrics=dict(telemetry))
             last_emit_time = now
             last_pct = pct
 
@@ -358,39 +426,54 @@ def _join_transition_segments(
     count = len(kept)
     if count == 1:
         return []
-    if not any(j.mode == "dissolve" for j in junctions):
-        v_joins = "".join(f"[vo{i}]" for i in range(count))
-        a_joins = "".join(f"[ao{i}]" for i in range(count))
-        return [
-            f"{v_joins}concat=n={count}:v=1:a=0{video_out}",
-            f"{a_joins}concat=n={count}:v=0:a=1{audio_out}",
-        ]
-    graph: list[str] = []
-    cur_v = "[vo0]"
-    cur_a = "[ao0]"
-    running_ms = kept[0].end_ms - kept[0].start_ms
+    # Group contiguous non-dissolve segments into single multi-input concats so
+    # FFmpeg does not chain redundant concat=n=2 nodes before xfade transitions.
+    runs: list[list[int]] = [[0]]
+    dissolve_junctions: list[ResolvedJunction] = []
     for j_idx, junction in enumerate(junctions):
-        is_last = j_idx == len(junctions) - 1
-        out_v = video_out if is_last else f"[vx{j_idx}]"
-        out_a = audio_out if is_last else f"[ax{j_idx}]"
-        seg_len = kept[j_idx + 1].end_ms - kept[j_idx + 1].start_ms
         if junction.mode == "dissolve":
-            d_s = junction.duration_ms / 1000.0
-            offset_s = max(0.0, (running_ms - junction.duration_ms) / 1000.0)
-            graph.append(
-                f"{cur_v}[vo{j_idx + 1}]xfade=transition=fade:duration={d_s:.3f}"
-                f":offset={offset_s:.3f},settb=1/90000{out_v}"
-            )
-            graph.append(
-                f"{cur_a}[ao{j_idx + 1}]acrossfade=d={d_s:.3f}:c1=qsin:c2=qsin{out_a}"
-            )
-            running_ms = running_ms + seg_len - junction.duration_ms
+            dissolve_junctions.append(junction)
+            runs.append([j_idx + 1])
         else:
-            graph.append(
-                f"{cur_v}[vo{j_idx + 1}]concat=n=2:v=1:a=0,settb=1/90000{out_v}"
-            )
-            graph.append(f"{cur_a}[ao{j_idx + 1}]concat=n=2:v=0:a=1{out_a}")
-            running_ms = running_ms + seg_len
+            runs[-1].append(j_idx + 1)
+
+    graph: list[str] = []
+    run_labels: list[tuple[str, str, int]] = []
+    only_one_run = len(runs) == 1
+    for r_idx, indices in enumerate(runs):
+        run_ms = sum(kept[i].end_ms - kept[i].start_ms for i in indices)
+        if len(indices) == 1:
+            i = indices[0]
+            run_labels.append((f"[vo{i}]", f"[ao{i}]", run_ms))
+            continue
+        v_in = "".join(f"[vo{i}]" for i in indices)
+        a_in = "".join(f"[ao{i}]" for i in indices)
+        v_dst = video_out if only_one_run else f"[vr{r_idx}]"
+        a_dst = audio_out if only_one_run else f"[ar{r_idx}]"
+        v_tb = "" if only_one_run else ",settb=1/90000"
+        graph.append(f"{v_in}concat=n={len(indices)}:v=1:a=0{v_tb}{v_dst}")
+        graph.append(f"{a_in}concat=n={len(indices)}:v=0:a=1{a_dst}")
+        run_labels.append((v_dst, a_dst, run_ms))
+
+    if only_one_run:
+        return graph
+
+    cur_v, cur_a, running_ms = run_labels[0]
+    for d_idx, junction in enumerate(dissolve_junctions):
+        next_v, next_a, seg_len = run_labels[d_idx + 1]
+        is_last = d_idx == len(dissolve_junctions) - 1
+        out_v = video_out if is_last else f"[vx{d_idx}]"
+        out_a = audio_out if is_last else f"[ax{d_idx}]"
+        d_s = junction.duration_ms / 1000.0
+        offset_s = max(0.0, (running_ms - junction.duration_ms) / 1000.0)
+        graph.append(
+            f"{cur_v}{next_v}xfade=transition=fade:duration={d_s:.3f}"
+            f":offset={offset_s:.3f},settb=1/90000{out_v}"
+        )
+        graph.append(
+            f"{cur_a}{next_a}acrossfade=d={d_s:.3f}:c1=qsin:c2=qsin{out_a}"
+        )
+        running_ms = running_ms + seg_len - junction.duration_ms
         cur_v = out_v
         cur_a = out_a
     return graph
@@ -834,12 +917,14 @@ def render_family_mkv(  # noqa: C901
     stem_options: StemAudioOptions | None = None,
     default_skip_transition: SkipTransition = "cut",
     default_skip_transition_ms: int = 500,
+    render_threads: int = 0,
 ) -> None:
     """Produce a new staged MKV. Preserve the original and any failed partial."""
     if not confirm_render:
         raise FamilyFilterError("Explicit Family render confirmation is required")
     if not 1 <= timeout <= 86_400 or profile not in ("lossless", "compatible"):
         raise FamilyFilterError("Invalid render profile or timeout")
+    in_threads, out_threads = _ffmpeg_thread_flags(render_threads)
     edits = build_edits(revision, allow_incomplete=allow_incomplete)
     skipped_ms = sum(
         edit.end_ms - edit.start_ms for edit in edits if edit.action == "skip"
@@ -895,10 +980,7 @@ def render_family_mkv(  # noqa: C901
         "-nostdin",
         "-n",
         "-noautorotate",
-        "-threads",
-        "4",
-        "-filter_complex_threads",
-        "2",
+        *in_threads,
         "-i",
         str(source),
     ]
@@ -939,7 +1021,7 @@ def render_family_mkv(  # noqa: C901
         default_transition_ms=default_skip_transition_ms,
     )
     _run_ffmpeg_progress(
-        [*cmd, *options, "-threads", "4", str(partial)],
+        [*cmd, *options, *out_threads, str(partial)],
         timeout,
         "Family render",
         expected_duration_ms=expected_ms,
@@ -964,8 +1046,7 @@ def render_family_mkv(  # noqa: C901
             "error",
             "-xerror",
             "-nostdin",
-            "-threads",
-            "4",
+            *out_threads,
             "-i",
             str(partial),
             "-map",
@@ -1201,15 +1282,16 @@ def _verify_decode(
     progress_callback: Callable[..., None] | None = None,
     pct_start: float = 82.0,
     pct_end: float = 96.0,
+    render_threads: int = 0,
 ) -> None:
+    _in_t, out_threads = _ffmpeg_thread_flags(render_threads)
     cmd = [
         str(ffmpeg),
         "-v",
         "error",
         "-xerror",
         "-nostdin",
-        "-threads",
-        "4",
+        *out_threads,
         "-i",
         str(output),
         "-map",
@@ -1270,11 +1352,13 @@ def _single_pass_render(
     stem_options: StemAudioOptions | None = None,
     default_skip_transition: SkipTransition = "cut",
     default_skip_transition_ms: int = 500,
+    render_threads: int = 0,
 ) -> None:
     if profile.nlmeans_preset is not None:
         raise FamilyFilterError(
             "NLMeans grain cleanup requires 2-Pass via HandBrakeCLI"
         )
+    in_threads, out_threads = _ffmpeg_thread_flags(render_threads)
     video_options, video_codec, scale_height = _ffmpeg_video_options_for_profile(
         info.video, profile
     )
@@ -1317,10 +1401,7 @@ def _single_pass_render(
         "-nostdin",
         "-n",
         "-noautorotate",
-        "-threads",
-        "4",
-        "-filter_complex_threads",
-        "2",
+        *in_threads,
         "-i",
         str(source),
     ]
@@ -1356,7 +1437,7 @@ def _single_pass_render(
         default_transition_ms=default_skip_transition_ms,
     )
     _run_ffmpeg_progress(
-        [*cmd, "-threads", "4", str(partial)],
+        [*cmd, *out_threads, str(partial)],
         timeout,
         "Family render",
         expected_duration_ms=expected_ms,
@@ -1383,6 +1464,7 @@ def _single_pass_render(
         progress_callback=progress_callback,
         pct_start=82.0,
         pct_end=96.0,
+        render_threads=render_threads,
     )
     _emit_progress(progress_callback, "Finalizing staged Family MKV...", 96.0)
     current = source.stat()
@@ -1415,6 +1497,7 @@ def _two_pass_render(
     stem_options: StemAudioOptions | None = None,
     default_skip_transition: SkipTransition = "cut",
     default_skip_transition_ms: int = 500,
+    render_threads: int = 0,
 ) -> None:
     if handbrake_executable is None or not handbrake_executable.is_file():
         raise FamilyFilterError("HandBrakeCLI is required for 2-Pass rendering")
@@ -1428,9 +1511,13 @@ def _two_pass_render(
         5.0,
     )
 
-    def _pass1_progress(stage: str, pct: float | None = None) -> None:
+    def _pass1_progress(
+        stage: str,
+        pct: float | None = None,
+        metrics: dict[str, float | None] | None = None,
+    ) -> None:
         scaled = 5.0 + (pct / 100.0) * 43.0 if pct is not None else None
-        _emit_progress(progress_callback, f"Pass 1/2: {stage}", scaled)
+        _emit_progress(progress_callback, f"Pass 1/2: {stage}", scaled, metrics=metrics)
 
     render_family_mkv(
         source,
@@ -1446,6 +1533,7 @@ def _two_pass_render(
         stem_options=stem_options,
         default_skip_transition=default_skip_transition,
         default_skip_transition_ms=default_skip_transition_ms,
+        render_threads=render_threads,
     )
     stereo_only = int(info.audio.get("channels") or 2) <= 2
     hb_profile = replace(
@@ -1516,6 +1604,7 @@ def render_family_with_profile(
     stem_options: StemAudioOptions | None = None,
     default_skip_transition: SkipTransition = "cut",
     default_skip_transition_ms: int = 500,
+    render_threads: int = 0,
 ) -> None:
     """Render a Family MKV with a saved RipWeaver HandBrake profile."""
     if not confirm_render:
@@ -1561,6 +1650,7 @@ def render_family_with_profile(
             stem_options=stem_options,
             default_skip_transition=default_skip_transition,
             default_skip_transition_ms=default_skip_transition_ms,
+            render_threads=render_threads,
         )
         return
     _two_pass_render(
@@ -1580,4 +1670,5 @@ def render_family_with_profile(
         stem_options=stem_options,
         default_skip_transition=default_skip_transition,
         default_skip_transition_ms=default_skip_transition_ms,
+        render_threads=render_threads,
     )

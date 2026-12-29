@@ -983,6 +983,7 @@ class RenderRequest(BaseModel):
         Literal["single_pass_ffmpeg", "two_pass_handbrake", "compatible", "lossless"]
         | None
     ) = None
+    render_threads: int = Field(default=0, ge=0, le=64)
     handbrake_profile_id: str | None = Field(default=None, max_length=64)
     selective_decomb: bool | None = None
     nlmeans_preset: (
@@ -1249,6 +1250,7 @@ def start_render(session_id: str, body: RenderRequest, store: StoreDep) -> dict:
             default_skip_transition_ms=int(
                 getattr(cfg, "family_skip_transition_ms", 500)
             ),
+            render_threads=body.render_threads,
         )
         _record_plan_after_render(store, session_id, body, cfg)
         return result

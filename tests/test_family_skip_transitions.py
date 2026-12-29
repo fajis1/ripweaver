@@ -472,3 +472,105 @@ def test_real_ffmpeg_render_and_preview_dip_and_dissolve(tmp_path: Path):
             default_transition_ms=400,
         )
     assert clip.is_file() and clip.stat().st_size > 0
+
+
+def test_collapsed_concat_runs_thread_flags_and_telemetry():
+    import io
+    from types import SimpleNamespace
+
+    from mkv_episode_matcher.media.family_filter import FamilyFilterError
+    from mkv_episode_matcher.media.family_render import (
+        ResolvedJunction,
+        _ffmpeg_thread_flags,
+        _join_transition_segments,
+        _parse_ffmpeg_telemetry,
+        _read_ffmpeg_progress_lines,
+    )
+
+    # 4 contiguous non-dissolve segments + 1 dissolve -> ONE concat=n=4 + ONE xfade!
+    kept = [
+        Span(start_ms=0, end_ms=1000),
+        Span(start_ms=2000, end_ms=3000),
+        Span(start_ms=4000, end_ms=5000),
+        Span(start_ms=6000, end_ms=7000),
+        Span(start_ms=8000, end_ms=10_000),
+    ]
+    junctions = (
+        ResolvedJunction("dip_to_black", 400),
+        ResolvedJunction("cut", 0),
+        ResolvedJunction("dip_to_black", 400),
+        ResolvedJunction("dissolve", 500),
+    )
+    joined = ";".join(
+        _join_transition_segments(
+            video_out="[video]",
+            audio_out="[edited]",
+            kept=kept,
+            junctions=junctions,
+        )
+    )
+    assert "[vo0][vo1][vo2][vo3]concat=n=4:v=1:a=0,settb=1/90000[vr0]" in joined
+    assert "concat=n=2" not in joined
+    assert "xfade=transition=fade:duration=0.500:offset=3.500" in joined
+    assert "acrossfade=d=0.500" in joined
+
+    # Thread flags
+    assert _ffmpeg_thread_flags(0) == (
+        ["-threads", "0", "-filter_complex_threads", "0"],
+        ["-threads", "0"],
+    )
+    assert _ffmpeg_thread_flags(8) == (
+        ["-threads", "8", "-filter_complex_threads", "4"],
+        ["-threads", "8"],
+    )
+    with pytest.raises(FamilyFilterError):
+        _ffmpeg_thread_flags(-1)
+    with pytest.raises(FamilyFilterError):
+        _ffmpeg_thread_flags(65)
+
+    # Telemetry parsing & callback emission (both 3-arg metrics & 2-arg legacy)
+    state: dict[str, float | None] = {"fps": None, "speed": None, "eta_seconds": None}
+    assert _parse_ffmpeg_telemetry("fps=58.42\n", state) is None
+    assert _parse_ffmpeg_telemetry("speed=2.40x\n", state) is None
+    assert _parse_ffmpeg_telemetry("out_time_us=5000000\n", state) == 5_000_000
+    assert state["fps"] == 58.4
+    assert state["speed"] == 2.4
+
+    seen: list[tuple[str, float | None, dict[str, float | None]]] = []
+
+    def _cb3(stage: str, pct: float | None = None, metrics=None) -> None:
+        seen.append((stage, pct, metrics))
+
+    fake_stdout = io.StringIO("fps=60.0\nspeed=2.0x\nout_time_us=5000000\n")
+    _read_ffmpeg_progress_lines(
+        SimpleNamespace(stdout=fake_stdout, kill=lambda: None, wait=lambda **_kw: 0),  # type: ignore[arg-type]
+        deadline=999_999_999.0,
+        operation="test",
+        denom=10_000,
+        progress_callback=_cb3,
+        stage="Encoding...",
+        pct_start=8.0,
+        pct_end=80.0,
+    )
+    assert len(seen) == 1
+    assert seen[0][2]["fps"] == 60.0
+    assert seen[0][2]["speed"] == 2.0
+    assert seen[0][2]["eta_seconds"] == 2.0  # (10s - 5s) / 2.0x -> 2.5s rounded to 2.0
+
+    # Legacy 2-arg callback still works without error.
+    seen2: list[tuple[str, float | None]] = []
+    _read_ffmpeg_progress_lines(
+        SimpleNamespace(
+            stdout=io.StringIO("fps=45.0\nspeed=1.5x\nout_time_us=5000000\n"),
+            kill=lambda: None,
+            wait=lambda **_kw: 0,
+        ),  # type: ignore[arg-type]
+        deadline=999_999_999.0,
+        operation="test",
+        denom=10_000,
+        progress_callback=lambda s, p: seen2.append((s, p)),
+        stage="Encoding...",
+        pct_start=8.0,
+        pct_end=80.0,
+    )
+    assert len(seen2) == 1

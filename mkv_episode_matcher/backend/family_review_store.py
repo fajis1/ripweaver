@@ -3376,7 +3376,25 @@ class FamilyReviewStore:
         return _validate_render_target(destination_path, source), None, None
 
     @staticmethod
+    def _runner_kwargs(
+        runner, official_fn, candidates: dict[str, object]
+    ) -> dict[str, object]:
+        try:
+            params = inspect.signature(runner).parameters
+        except (TypeError, ValueError):
+            params = {}
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        return {
+            key: value
+            for key, value in candidates.items()
+            if runner is official_fn or key in params or has_var_kw
+        }
+
+    @classmethod
     def _execute_render_worker(
+        cls,
         *,
         source: Path,
         target: Path,
@@ -3397,29 +3415,21 @@ class FamilyReviewStore:
         stem_options=None,
         default_skip_transition: SkipTransition = "cut",
         default_skip_transition_ms: int = 500,
+        render_threads: int = 0,
     ) -> None:
         if staging_dir is not None:
             staging_dir.mkdir(parents=True, exist_ok=False)
+        shared_extra: dict[str, object] = {
+            "default_skip_transition": default_skip_transition,
+            "default_skip_transition_ms": default_skip_transition_ms,
+            "render_threads": render_threads,
+        }
+        if stem_options is not None:
+            shared_extra["stem_options"] = stem_options
         if use_profile:
-            profile_kwargs: dict[str, object] = {}
-            profile_params = inspect.signature(profile_runner).parameters
-            has_var_kw = any(
-                p.kind == inspect.Parameter.VAR_KEYWORD
-                for p in profile_params.values()
+            profile_kwargs = cls._runner_kwargs(
+                profile_runner, render_family_with_profile, shared_extra
             )
-            if stem_options is not None and (
-                profile_runner is render_family_with_profile
-                or "stem_options" in profile_params
-                or has_var_kw
-            ):
-                profile_kwargs["stem_options"] = stem_options
-            if (
-                profile_runner is render_family_with_profile
-                or "default_skip_transition" in profile_params
-                or has_var_kw
-            ):
-                profile_kwargs["default_skip_transition"] = default_skip_transition
-                profile_kwargs["default_skip_transition_ms"] = default_skip_transition_ms
             profile_runner(
                 source,
                 target,
@@ -3435,34 +3445,11 @@ class FamilyReviewStore:
                 **profile_kwargs,
             )
         else:
-            runner_kwargs: dict[str, object] = {}
-            try:
-                runner_params = inspect.signature(runner).parameters
-            except (TypeError, ValueError):
-                runner_params = {}
-            has_var_kw = any(
-                p.kind == inspect.Parameter.VAR_KEYWORD
-                for p in runner_params.values()
+            runner_kwargs = cls._runner_kwargs(
+                runner,
+                render_family_mkv,
+                {"progress_callback": progress, **shared_extra},
             )
-            if (
-                runner is render_family_mkv
-                or "progress_callback" in runner_params
-                or has_var_kw
-            ):
-                runner_kwargs["progress_callback"] = progress
-            if stem_options is not None and (
-                runner is render_family_mkv
-                or "stem_options" in runner_params
-                or has_var_kw
-            ):
-                runner_kwargs["stem_options"] = stem_options
-            if (
-                runner is render_family_mkv
-                or "default_skip_transition" in runner_params
-                or has_var_kw
-            ):
-                runner_kwargs["default_skip_transition"] = default_skip_transition
-                runner_kwargs["default_skip_transition_ms"] = default_skip_transition_ms
             runner(
                 source,
                 target,
@@ -3522,10 +3509,42 @@ class FamilyReviewStore:
                 "progress_pct": (
                     100.0 if final_status == "completed" else job["progress_pct"]
                 ),
+                "fps": None,
+                "speed": None,
+                "eta_seconds": None,
                 "updated_at": done_at,
                 "finished_at": done_at,
                 "error": error_msg,
             }
+
+    @staticmethod
+    def _validate_render_threads(render_threads: int) -> None:
+        if (
+            isinstance(render_threads, bool)
+            or not isinstance(render_threads, int)
+            or not 0 <= render_threads <= 64
+        ):
+            raise FamilyFilterError("Render threads must be between 0 (auto) and 64")
+
+    @staticmethod
+    def _apply_progress_metrics(
+        session_id: str,
+        job: dict,
+        stage: str,
+        pct: float | None,
+        metrics: dict[str, float | None] | None,
+    ) -> None:
+        with _RENDER_LOCK:
+            if _RENDER_JOBS.get(session_id) is not job:
+                return
+            job["stage"] = stage
+            job["updated_at"] = _utc_now()
+            if pct is not None:
+                job["progress_pct"] = round(min(100.0, max(0.0, float(pct))), 1)
+            if metrics is not None:
+                job["fps"] = metrics.get("fps")
+                job["speed"] = metrics.get("speed")
+                job["eta_seconds"] = metrics.get("eta_seconds")
 
     def start_render(
         self,
@@ -3549,7 +3568,9 @@ class FamilyReviewStore:
         stem_options=None,
         default_skip_transition: SkipTransition = "cut",
         default_skip_transition_ms: int = 500,
+        render_threads: int = 0,
     ) -> dict:
+        self._validate_render_threads(render_threads)
         use_profile, profile = self._validate_render_mode(
             confirm_render, profile, render_mode, handbrake_profile
         )
@@ -3581,6 +3602,9 @@ class FamilyReviewStore:
                 "profile": render_mode if use_profile else profile,
                 "stage": "Starting Family render...",
                 "progress_pct": 0.0,
+                "fps": None,
+                "speed": None,
+                "eta_seconds": None,
                 "destination_relative": destination_relative,
                 "started_at": now,
                 "updated_at": now,
@@ -3590,13 +3614,12 @@ class FamilyReviewStore:
             _RENDER_JOBS[session_id] = job
             initial_snapshot = dict(job)
 
-        def _progress(stage: str, pct: float | None = None) -> None:
-            with _RENDER_LOCK:
-                if _RENDER_JOBS.get(session_id) is job:
-                    job["stage"] = stage
-                    job["updated_at"] = _utc_now()
-                    if pct is not None:
-                        job["progress_pct"] = round(min(100.0, max(0.0, float(pct))), 1)
+        def _progress(
+            stage: str,
+            pct: float | None = None,
+            metrics: dict[str, float | None] | None = None,
+        ) -> None:
+            self._apply_progress_metrics(session_id, job, stage, pct, metrics)
 
         def _worker() -> None:
             error_msg: str | None = None
@@ -3622,6 +3645,7 @@ class FamilyReviewStore:
                     stem_options=stem_options,
                     default_skip_transition=default_skip_transition,
                     default_skip_transition_ms=default_skip_transition_ms,
+                    render_threads=render_threads,
                 )
             except Exception as exc:
                 final_status = "failed"
