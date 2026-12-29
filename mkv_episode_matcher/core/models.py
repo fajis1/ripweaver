@@ -100,6 +100,7 @@ class Config(BaseModel):
     deletion_staging_root: Path | None = None
     retained_source_ttl_days: int = 30
     short_title_review_seconds: int = 150
+    auto_delete_short_rip_seconds: int = 60
     retained_source_cleanup_postponed_until: str | None = None
     jellyfin_tv_root: Path | None = None
     jellyfin_movie_root: Path | None = None
@@ -110,6 +111,7 @@ class Config(BaseModel):
     ffmpeg_path: Path | None = None
     ffprobe_path: Path | None = None
     tesseract_path: Path | None = None
+    mkvmerge_path: Path | None = None
     default_handbrake_profile: str = "balanced"
     default_handbrake_profile_480p: str | None = None
     default_handbrake_profile_720p: str | None = None
@@ -123,6 +125,30 @@ class Config(BaseModel):
     automatic_processing_enabled: bool = False
     downstream_processing_enabled: bool = True
     automatic_eject_after_rip: bool = False
+    automatic_family_scan: bool = False
+    family_scan_mode: Literal[
+        "guided_vision",
+        "coarse_to_fine",
+        "split_dialogue_vision",
+        "balanced",
+        "fast_vision",
+        "thorough",
+        "audio_only",
+    ] = "balanced"
+    family_advisory_search_enabled: bool = False
+    family_angelfin_enabled: bool = False
+    family_dtdd_enabled: bool = False
+    family_coarse_step_seconds: int = Field(default=12, ge=0, le=60)
+    family_guided_window_pad_seconds: int = Field(default=150, ge=30, le=600)
+    family_vision_scout_enabled: bool = True
+    family_scout_step_seconds: int = Field(default=2, ge=1, le=10)
+    family_scout_nudenet_threshold: float = Field(default=0.45, ge=0.1, le=0.95)
+    family_scout_siglip_threshold: float = Field(default=0.22, ge=0.05, le=0.95)
+    doesthedogdie_api_key: str | None = None
+    family_vision_model: str = "qwen3-vl:4b-instruct"
+    family_analyzer_path: Path | None = None
+    family_timing_python: Path | None = None
+    family_crisper_snapshot: Path | None = None
     automatic_gemini_ambiguity_fallback: bool = False
     automatic_ai_extra_titles: bool = Field(
         default=False,
@@ -133,8 +159,9 @@ class Config(BaseModel):
     )
     automatic_organization_enabled: bool = False
     thediscdb_lookup_enabled: bool = False
-    ripweaver_catalogue_enabled: bool = False
+    ripweaver_catalogue_enabled: bool = True
     ripweaver_catalogue_contributions_enabled: bool = False
+    ripweaver_family_plan_sharing_enabled: bool = False
     ripweaver_catalogue_url: str = "https://api.ripweaver.com"
 
     # OpenSubtitles settings
@@ -149,6 +176,88 @@ class Config(BaseModel):
     )
     asr_model_name: str = "small"
     sub_provider: Literal["opensubtitles", "local"] = "opensubtitles"
+
+    # Optional trusted external GPU / AI server settings (non-secret URLs/IDs only)
+    external_ai_enabled: bool = False
+    external_ai_fallback_local: bool = True
+    external_asr_url: str | None = None
+    external_asr_matching_model: str = "whisper-small"
+    external_asr_family_model: str = "crisperwhisper-2-small"
+    external_asr_align_enabled: bool = True
+    external_ollama_url: str | None = None
+    external_ollama_vision_model: str = "qwen3-vl:8b-instruct"
+    external_llm_url: str | None = None
+    external_llm_model: str | None = None
+    external_audio_sep_url: str | None = None
+    external_audio_sep_model: str = "bs-roformer-v1"
+    external_vision_scout_url: str | None = None
+    external_speech_replace_url: str | None = None
+    external_speech_replace_model: str = "f5-tts-v1"
+    family_audio_mute_mode: Literal["full", "stem"] = "stem"
+    family_surround_mute_mode: Literal["center_only", "full_mix"] = "center_only"
+    family_audio_fade_ms: int = Field(default=20, ge=10, le=50)
+    family_skip_transition: Literal["cut", "dip_to_black", "dissolve"] = "cut"
+    family_skip_transition_ms: int = Field(default=500, ge=100, le=2000)
+    family_audio_sep_python: Path | None = None
+    family_audio_sep_backend: Literal[
+        "auto",
+        "remote",
+        "local_onnx_cpu",
+        "local_directml",
+        "local_cuda",
+        "local_demucs",
+    ] = "auto"
+    family_audio_sep_model: str = "UVR-MDX-NET-Voc_FT.onnx"
+    family_preview_stem_mute: bool = True
+    family_word_replace_enabled: bool = False
+    family_word_replace_mode: Literal["inpaint", "clone"] = "inpaint"
+    family_speech_replace_python: Path | None = None
+
+    @field_validator(
+        "external_asr_url",
+        "external_ollama_url",
+        "external_llm_url",
+        "external_audio_sep_url",
+        "external_vision_scout_url",
+        "external_speech_replace_url",
+    )
+    @classmethod
+    def validate_external_urls(cls, value: str | None) -> str | None:
+        if value is None or not str(value).strip():
+            return None
+        from mkv_episode_matcher.core.external_ai import (
+            ExternalAIError,
+            validate_trusted_ai_url,
+        )
+
+        try:
+            return validate_trusted_ai_url(str(value))
+        except ExternalAIError as exc:
+            raise ValueError(str(exc)) from exc
+
+    @field_validator(
+        "external_asr_matching_model",
+        "external_asr_family_model",
+        "external_llm_model",
+        "external_audio_sep_model",
+        "external_speech_replace_model",
+        "family_audio_sep_model",
+        "family_vision_model",
+        "external_ollama_vision_model",
+    )
+    @classmethod
+    def validate_external_models(cls, value: str | None) -> str | None:
+        if value is None or not str(value).strip():
+            return None
+        from mkv_episode_matcher.core.external_ai import (
+            ExternalAIError,
+            validate_external_model_id,
+        )
+
+        try:
+            return validate_external_model_id(str(value))
+        except ExternalAIError as exc:
+            raise ValueError(str(exc)) from exc
 
     @model_validator(mode="before")
     @classmethod
@@ -184,6 +293,7 @@ class Config(BaseModel):
         "ffmpeg_path",
         "ffprobe_path",
         "tesseract_path",
+        "mkvmerge_path",
     )
     @classmethod
     def normalize_optional_path(cls, value):
@@ -221,6 +331,17 @@ class Config(BaseModel):
     def validate_short_title_review_seconds(cls, value: int) -> int:
         if isinstance(value, bool) or not 0 <= value <= 3600:
             raise ValueError("Short-title review cutoff must be 0 to 3600 seconds")
+        return value
+
+    @field_validator("auto_delete_short_rip_seconds", mode="before")
+    @classmethod
+    def validate_auto_delete_short_rip_seconds(cls, value: int) -> int:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not 0 <= value <= 600
+        ):
+            raise ValueError("Auto-delete short-rip cutoff must be 0 to 600 seconds")
         return value
 
     @field_validator("retained_source_cleanup_postponed_until")

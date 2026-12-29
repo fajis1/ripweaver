@@ -1,4 +1,5 @@
 # Spark Handoff: Edge-Case Audit
+
 This document is the starting point for a follow-up Spark session. Read
 `AGENTS.md` and the newest section of `docs/PROJECT_STATUS.md` first.
 
@@ -167,3 +168,4 @@ The complete post-fix repository suite passes 675 tests.
    Request user confirmation before creating commits on `codex/windows-drive-provisional-fallback`. Always maintain safety checkpoints on `origin/wip/test`.
 3. **To build updated `.exe`**:
    Build the frontend (`npm run build` in `mkv_episode_matcher/frontend`), run `uv run pyinstaller mkv_match.spec --clean`, and compile the installer with NSIS if an installer update is requested.
+

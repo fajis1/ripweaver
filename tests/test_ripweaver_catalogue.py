@@ -173,6 +173,24 @@ def test_registration_stops_on_legacy_consensus_submission_schema() -> None:
     assert calls == ["https://api.ripweaver.com/v1/schema"]
 
 
+def test_capabilities_allow_quarantined_attachments_and_family_plans() -> None:
+    def request(_method, _url, **_kwargs):
+        return Response(
+            200,
+            capabilities_payload(
+                attachments_accepted=True,
+                family_plans_supported=True,
+                family_plan_schema_version=1,
+            ),
+        )
+
+    caps = RipWeaverCatalogueClient(request=request).capabilities()
+    assert caps.compatible is True
+    assert caps.attachments_accepted is True
+    assert caps.family_plans_supported is True
+    assert caps.family_plan_schema_version == 1
+
+
 def test_lookup_sends_only_hash_token_mode_and_idempotency() -> None:
     calls: list[tuple[str, str, dict[str, object]]] = []
 

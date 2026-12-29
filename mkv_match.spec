@@ -14,6 +14,7 @@ hiddenimports = [
     'uvicorn.lifespan.on',
     'fastapi',
     'mkv_episode_matcher.backend.routers',
+    'mkv_episode_matcher.mcp_server',
     'websockets',  # Required for WebSocket support
     'websockets.legacy',
     'websockets.legacy.server',
@@ -33,6 +34,8 @@ datas += [
     ('LICENSE', '.'),
     ('THIRD_PARTY_NOTICES.md', '.'),
     ('docs/ATTRIBUTIONS.md', 'docs'),
+    ('docs/AI_SETUP_GUIDE.md', 'docs'),
+    ('docs/MCP_SERVER.md', 'docs'),
 ]
 
 # Collect opensubtitlescom

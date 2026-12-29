@@ -26,6 +26,7 @@ from mkv_episode_matcher.core.config_manager import get_config_manager
 from mkv_episode_matcher.core.datetime_compat import UTC
 from mkv_episode_matcher.core.engine import MatchEngineV2
 from mkv_episode_matcher.core.models import Config
+from mkv_episode_matcher.media.family_cli import app as family_filter_app
 
 app = typer.Typer(
     name="mkv-match",
@@ -39,6 +40,7 @@ Quick Start:
 )
 
 console = Console()
+app.add_typer(family_filter_app, name="family-filter", help="Plan and render a Family MKV")
 
 
 def _prompt_for_replacement_credential(error) -> bool:
@@ -3833,6 +3835,92 @@ def gui(
         no_browser=no_browser,
         hold_automatic_rips=False,
     )
+
+
+@app.command("mcp")
+def mcp_server(
+    base_url: str = typer.Option(
+        "http://127.0.0.1:8001",
+        "--base-url",
+        help="Loopback RipWeaver Web UI URL",
+    ),
+    read_only: bool = typer.Option(
+        False,
+        "--read-only",
+        help="Expose only read-only inspection tools",
+    ),
+):
+    """Run RipWeaver's loopback-guarded MCP stdio server."""
+    from mkv_episode_matcher.mcp_server import MCPError, run_stdio_server
+
+    try:
+        code = run_stdio_server(base_url=base_url, read_only=read_only)
+    except MCPError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from None
+    raise typer.Exit(code=code)
+
+
+@app.command("doctor")
+def doctor():
+    """Check installed external tools and print exact commands for missing ones."""
+    from mkv_episode_matcher.backend.routers.system import discover_tools
+    from mkv_episode_matcher.backend.tool_installer import get_tool_install_manager
+
+    cfg = get_config_manager().load()
+    discovered = discover_tools(config=cfg)["tools"]
+    catalog = get_tool_install_manager().get_catalog(discovered)
+    is_win = sys.platform == "win32"
+    is_mac = sys.platform == "darwin"
+
+    table = Table(title="RipWeaver Tool & Runtime Check")
+    table.add_column("Tool", style="bold")
+    table.add_column("Scope")
+    table.add_column("Status")
+    table.add_column("Install Command (if missing)")
+
+    missing_cmds: list[str] = []
+    for item in catalog["tools"]:
+        scope = "Required" if item["required"] else "Optional"
+        status = "[green]Installed[/green]" if item["installed"] else (
+            "[red]Missing[/red]" if item["required"] else "[yellow]Not installed[/yellow]"
+        )
+        cmd = (
+            item["winget_command"]
+            if is_win
+            else (item["brew_command"] if is_mac else item["apt_command"])
+        ) or (item["official_url"] or "")
+        if not item["installed"] and cmd:
+            missing_cmds.append(cmd)
+        table.add_row(item["label"], scope, status, "" if item["installed"] else cmd)
+
+    runtimes = catalog["family_runtimes"]
+    for label, ok, cmd in (
+        (
+            "Family Timing (CrisperWhisper + Nyra)",
+            runtimes["timing_installed"],
+            "mkv-match family-filter install-timing --confirm-install",
+        ),
+        (
+            "Vocal-Stem Separator (local ONNX)",
+            runtimes["separator_installed"],
+            "mkv-match family-filter install-separator --backend cpu --confirm-install",
+        ),
+    ):
+        table.add_row(
+            label,
+            "Optional",
+            "[green]Installed[/green]" if ok else "[yellow]Not installed[/yellow]",
+            "" if ok else cmd,
+        )
+
+    console.print(table)
+    if missing_cmds:
+        console.print("\n[bold]Missing system tools:[/bold]")
+        for cmd in missing_cmds:
+            console.print(f"  {cmd}")
+    else:
+        console.print("\n[green]All listed system tools are installed.[/green]")
 
 
 if __name__ == "__main__":

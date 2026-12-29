@@ -20,7 +20,9 @@ _EPISODE_ID = re.compile(r"^S(\d{2})E(\d{2,3})$")
 _INVALID_COMPONENT = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _WHITESPACE = re.compile(r"\s+")
 _VERSION_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _-]{0,79}$")
-_RESOLUTION_VERSION_SUFFIX = re.compile(r"(?i) - (?P<label>\d{3,4}[pi])\.mkv$")
+_RESOLUTION_VERSION_SUFFIX = re.compile(
+    r"(?i) - (?P<label>\d{3,4}[pi]|widescreen \d{3,4}x\d{3,4})\.mkv$"
+)
 _PLACEHOLDER_EPISODE_TITLES = frozenset({"untitled"})
 _WINDOWS_RESERVED = {
     "CON",
@@ -143,11 +145,21 @@ def omit_placeholder_episode_title(
     )
 
 
-def jellyfin_resolution_label(height: int, field_order: str | None) -> str:
-    """Return Jellyfin's sortable resolution version label (for example 1080p)."""
+def jellyfin_resolution_label(
+    height: int, field_order: str | None, width: int | None = None
+) -> str:
+    """Return Jellyfin's sortable resolution version label (for example 1080p or widescreen 1920x800)."""
 
     if isinstance(height, bool) or not isinstance(height, int) or height <= 0:
         raise OrganizationPlanError("Encoded video height is invalid")
+    if (
+        width is not None
+        and not isinstance(width, bool)
+        and isinstance(width, int)
+        and width > 0
+        and width / height > 2.05
+    ):
+        return f"widescreen {width}x{height}"
     normalized_order = str(field_order or "unknown").strip().lower()
     scan = "i" if normalized_order not in {"", "unknown", "progressive"} else "p"
     return f"{height}{scan}"

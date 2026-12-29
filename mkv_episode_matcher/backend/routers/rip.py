@@ -184,6 +184,7 @@ from mkv_episode_matcher.pipeline_adapters import (
     TranscodeStageAdapter,
 )
 from mkv_episode_matcher.pipeline_queue import (
+    DEFAULT_AUTO_DELETE_SHORT_RIP_SECONDS,
     DEFAULT_SHORT_TITLE_REVIEW_SECONDS,
     DownstreamDispatcher,
     PipelineQueueError,
@@ -320,6 +321,22 @@ def _pipeline_item_saved_rip_payload(item) -> dict[str, object] | None:
         if isinstance(fingerprint, str) and re.fullmatch(r"[0-9a-f]{16}", fingerprint):
             return payload
     return None
+
+
+def _sync_contract_routing_assessment(
+    context: dict[str, object],
+    store: PipelineQueueStore,
+    disc_fingerprint: object,
+) -> None:
+    if not isinstance(context.get("routing_assessment"), dict):
+        return
+    if not isinstance(disc_fingerprint, str) or not disc_fingerprint:
+        return
+    latest = store.routing_latest(disc_fingerprint)
+    if latest is not None:
+        context["routing_assessment"] = latest.to_dict()
+        context["routing_assessment_digest"] = latest.digest
+        context["routing_assessment_revision"] = latest.revision
 
 
 def _pipeline_item_saved_disc_fingerprint(item) -> str | None:
@@ -740,6 +757,9 @@ class OrchestrationJobResponse(BaseModel):
     pipeline_handoff_status: str = "not_configured"
     pipeline_queued_title_count: int | None = None
     pipeline_handoff_pending_title_count: int = 0
+    family_scan_preferences: dict[str, bool] = Field(default_factory=dict)
+    family_scan_states: dict[str, str] = Field(default_factory=dict)
+    family_scan_modes: dict[str, str | None] = Field(default_factory=dict)
 
 
 class OrchestrationEventResponse(BaseModel):
@@ -754,6 +774,10 @@ class OrchestrationEventResponse(BaseModel):
 class OrchestrationJobListResponse(BaseModel):
     automatic_processing_enabled: bool
     automatic_eject_after_rip: bool
+    automatic_family_scan: bool = False
+    default_family_scan_mode: str = "balanced"
+    family_analyzer_configured: bool = False
+    waiting_family_scan_count: int = 0
     watcher_attached: bool
     jobs: list[OrchestrationJobResponse]
 
@@ -813,6 +837,18 @@ class PrepareDrivePipelineRequest(BaseModel):
     drive_index: int = Field(ge=0, le=99)
     content_hint: str | None = Field(default=None, pattern="^(tv|movie|extras|mixed)$")
     handbrake_profile_id: str | None = Field(default=None, max_length=80)
+    family_scan_mode: (
+        Literal[
+            "guided_vision",
+            "coarse_to_fine",
+            "split_dialogue_vision",
+            "balanced",
+            "fast_vision",
+            "thorough",
+            "audio_only",
+        ]
+        | None
+    ) = None
     library_policy: str = Field(
         default="review-conflicts", pattern="^(review-conflicts|missing-only)$"
     )
@@ -842,6 +878,18 @@ class ForgetDiscMediaPreviewRequest(BaseModel):
 class PipelineSettingsRequest(BaseModel):
     content_hint: str | None = Field(default=None, pattern="^(tv|movie|extras|mixed)$")
     handbrake_profile_id: str | None = Field(default=None, max_length=80)
+    family_scan_mode: (
+        Literal[
+            "guided_vision",
+            "coarse_to_fine",
+            "split_dialogue_vision",
+            "balanced",
+            "fast_vision",
+            "thorough",
+            "audio_only",
+        ]
+        | None
+    ) = None
 
 
 class HandBrakeProfileInput(BaseModel):
@@ -1751,6 +1799,11 @@ def _auto_admit_staged_disc_if_complete(  # noqa: C901 - auto-admit verification
             "short_title_review_seconds",
             DEFAULT_SHORT_TITLE_REVIEW_SECONDS,
         ),
+        auto_delete_short_rip_seconds=getattr(
+            config,
+            "auto_delete_short_rip_seconds",
+            DEFAULT_AUTO_DELETE_SHORT_RIP_SECONDS,
+        ),
     )
     admit_preview = (
         replace(preview, requires_review=False) if preview.requires_review else preview
@@ -2493,6 +2546,13 @@ def prepare_drive_pipeline(  # noqa: C901
                 if _preview_disc_fingerprint(preview) != disc_fingerprint:
                     raise RipError("Rebound disc identity changed unexpectedly")
                 job = public_store.create_job(preview, idempotency_key=idempotency_key)
+                if request.family_scan_mode is not None:
+                    public_store.set_family_scan_mode_for_disc(
+                        job.job_id,
+                        disc_fingerprint,
+                        request.family_scan_mode,
+                        clear_video_overrides=True,
+                    )
                 private_store.bind(
                     job_id=job.job_id,
                     plan_sha256=job.plan_sha256,
@@ -2505,6 +2565,13 @@ def prepare_drive_pipeline(  # noqa: C901
                 )
                 return _job_response(job, public_store)
             job = public_store.create_job(preview, idempotency_key=idempotency_key)
+            if request.family_scan_mode is not None:
+                public_store.set_family_scan_mode_for_disc(
+                    job.job_id,
+                    disc_fingerprint,
+                    request.family_scan_mode,
+                    clear_video_overrides=True,
+                )
             private_store.bind(
                 job_id=job.job_id,
                 plan_sha256=job.plan_sha256,
@@ -3048,6 +3115,7 @@ class PipelineItemResponse(BaseModel):
     staged_source_available: bool = False
     pipeline_media_available: bool = False
     provisional_match: bool = False
+    provisional_name: str | None = None
     gemini_confidence: float | None = None
     gemini_series_proposal: dict[str, object] | None = None
     retained_source_ttl_days: int = 30
@@ -3257,7 +3325,7 @@ class RenameProvisionalItemRequest(BaseModel):
 
 class ManualEpisodeIdentificationRequest(BaseModel):
     new_name: str = Field(min_length=1, max_length=160)
-    content_type: str = Field(default="episode", pattern=r"^(episode|bonus)$")
+    content_type: str = Field(default="episode", pattern=r"^(episode|bonus|movie)$")
     evidence_source: str = Field(
         default="manual_playback",
         pattern=r"^(manual_playback|catalogue_candidate|provider_candidate)$",
@@ -3368,27 +3436,38 @@ def _pipeline_item_display_name(
         return None
     series_name = context.get("series_name")
     assignments = context.get("episode_assignments")
-    if not isinstance(series_name, str) or not isinstance(assignments, list):
-        return None
-    for assignment in assignments:
-        if (
-            not isinstance(assignment, dict)
-            or assignment.get("title_index") != title_index
-        ):
-            continue
-        season = assignment.get("season")
-        episode = assignment.get("episode")
-        title = assignment.get("title")
-        if (
-            isinstance(season, int)
-            and isinstance(episode, int)
-            and isinstance(title, str)
-            and title.strip()
-        ):
-            return (
-                f"{' '.join(series_name.split())} - "
-                f"S{season:02d}E{episode:02d} - {' '.join(title.split())}"
-            )
+    if isinstance(series_name, str) and isinstance(assignments, list):
+        for assignment in assignments:
+            if (
+                not isinstance(assignment, dict)
+                or assignment.get("title_index") != title_index
+            ):
+                continue
+            season = assignment.get("season")
+            episode = assignment.get("episode")
+            title = assignment.get("title")
+            if (
+                isinstance(season, int)
+                and isinstance(episode, int)
+                and isinstance(title, str)
+                and title.strip()
+            ):
+                return (
+                    f"{' '.join(series_name.split())} - "
+                    f"S{season:02d}E{episode:02d} - {' '.join(title.split())}"
+                )
+
+    special_assignments = context.get("special_feature_assignments")
+    if isinstance(special_assignments, list):
+        for assignment in special_assignments:
+            if (
+                not isinstance(assignment, dict)
+                or assignment.get("title_index") != title_index
+            ):
+                continue
+            matched_title = assignment.get("matched_title")
+            if isinstance(matched_title, str) and matched_title.strip():
+                return " ".join(matched_title.split())
     return None
 
 
@@ -3836,6 +3915,35 @@ def _pipeline_item_response(  # noqa: C901 - bounded contract/status composition
                 payload["original_source_path"]
             ).is_file()
         provisional_match = bool(payload.get("provisional_match"))
+        provisional_name = None
+        for context_payload in (payload, rip_payload):
+            ctx = context_payload.get("media_context")
+            if isinstance(ctx, dict):
+                assignments = ctx.get("special_feature_assignments")
+                if isinstance(assignments, list):
+                    for assignment in assignments:
+                        if (
+                            isinstance(assignment, dict)
+                            and assignment.get("title_index") == title_index
+                        ):
+                            if not provisional_match and assignment.get(
+                                "provisional_match"
+                            ):
+                                provisional_match = True
+                            if gemini_confidence is None:
+                                conf = assignment.get("gemini_confidence")
+                                if isinstance(conf, (int, float)) and not isinstance(
+                                    conf, bool
+                                ):
+                                    gemini_confidence = float(conf)
+                            if provisional_name is None:
+                                matched_title = assignment.get("matched_title")
+                                if (
+                                    isinstance(matched_title, str)
+                                    and matched_title.strip()
+                                ):
+                                    provisional_name = " ".join(matched_title.split())
+                            break
         pipeline_media_available = (
             item.stage == "organize" and item.state == "completed"
         ) or _payload_has_verified_media_file(payload)
@@ -3983,6 +4091,7 @@ def _pipeline_item_response(  # noqa: C901 - bounded contract/status composition
         "staged_source_available": staged_source_available,
         "pipeline_media_available": pipeline_media_available,
         "provisional_match": provisional_match,
+        "provisional_name": provisional_name,
         "gemini_confidence": gemini_confidence,
         "gemini_series_proposal": gemini_series_proposal,
         "retained_source_ttl_days": getattr(config, "retained_source_ttl_days", 30),
@@ -4259,6 +4368,10 @@ def _job_response(job, store: OrchestrationStore | None = None) -> dict[str, obj
         "pipeline_handoff_pending_title_count": 0,
     })
     if store is not None:
+        preferences, states = store.family_scan_status(job.job_id)
+        response["family_scan_preferences"] = preferences
+        response["family_scan_states"] = states
+        response["family_scan_modes"] = store.family_scan_modes(job.job_id)
         events = store.list_events(job.job_id)
         response.update(_pipeline_handoff_response(events))
         samples = [event for event in events if event.event_type == "rip_progress"]
@@ -4392,15 +4505,98 @@ def update_rip_pipeline_settings(
     """Update content routing and HandBrake choices before their stages start."""
 
     try:
-        job = store.update_pipeline_settings(
-            job_id,
-            content_hint=request.content_hint,
-            handbrake_profile_id=request.handbrake_profile_id,
-            idempotency_key=idempotency_key,
-        )
+        kwargs: dict[str, object] = {
+            "content_hint": request.content_hint,
+            "handbrake_profile_id": request.handbrake_profile_id,
+            "idempotency_key": idempotency_key,
+        }
+        if "family_scan_mode" in request.model_fields_set:
+            kwargs["family_scan_mode"] = request.family_scan_mode
+        job = store.update_pipeline_settings(job_id, **kwargs)
         return _job_response(job, store)
     except RipError as exc:
         raise _store_error(exc) from exc
+
+
+class FamilyScanPreferenceRequest(BaseModel):
+    disc_fingerprint: str = Field(pattern=r"^[0-9a-f]{16}$")
+    enabled: bool
+    family_scan_mode: (
+        Literal[
+            "guided_vision",
+            "coarse_to_fine",
+            "split_dialogue_vision",
+            "balanced",
+            "fast_vision",
+            "thorough",
+            "audio_only",
+        ]
+        | None
+    ) = None
+
+
+class DefaultFamilyScanRequest(BaseModel):
+    enabled: bool
+    release_waiting: bool = False
+
+
+@router.post("/family-scan/default")
+def set_default_family_scan(request: DefaultFamilyScanRequest) -> dict[str, object]:
+    from mkv_episode_matcher.core.config_manager import get_config_manager
+
+    manager = get_config_manager()
+    config = manager.load()
+    updated = config.model_copy(update={"automatic_family_scan": bool(request.enabled)})
+    manager.save(updated)
+    released_media_ids: list[str] = []
+    waiting_count = 0
+    jobs_db = updated.cache_dir.parent / "orchestration" / "jobs.sqlite3"
+    if jobs_db.is_file():
+        job_store = get_orchestration_store()
+        if not request.enabled and request.release_waiting:
+            released_media_ids = job_store.release_waiting_family_scans()
+            if released_media_ids:
+                get_pipeline_queue_store().set_paused(False)
+        waiting_count = len(
+            job_store.pending_family_media_ids(
+                default=bool(updated.automatic_family_scan)
+            )
+        )
+    return {
+        "automatic_family_scan": bool(updated.automatic_family_scan),
+        "family_analyzer_configured": bool(
+            getattr(updated, "family_analyzer_path", None)
+            or getattr(updated, "family_timing_python", None)
+            or (
+                getattr(updated, "external_ai_enabled", False)
+                and getattr(updated, "external_asr_url", None)
+            )
+        ),
+        "waiting_family_scan_count": waiting_count,
+        "released_media_ids": released_media_ids,
+    }
+
+
+@router.put("/jobs/{job_id}/family-scan", response_model=OrchestrationJobResponse)
+def update_family_scan_preference(
+    job_id: str,
+    request: FamilyScanPreferenceRequest,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key")],
+    store: Annotated[OrchestrationStore, Depends(get_orchestration_store)],
+) -> dict[str, object]:
+    try:
+        pref_kwargs: dict[str, object] = {"idempotency_key": idempotency_key}
+        if "family_scan_mode" in request.model_fields_set:
+            pref_kwargs["scan_mode"] = request.family_scan_mode
+        store.set_family_scan(
+            job_id,
+            request.disc_fingerprint,
+            request.enabled,
+            **pref_kwargs,
+        )
+        return _job_response(store.get_job(job_id), store)
+    except RipError as exc:
+        raise _store_error(exc) from None
 
 
 @router.post(
@@ -4660,6 +4856,23 @@ def list_rip_jobs(
         "automatic_processing_enabled": config.automatic_processing_enabled,
         "automatic_eject_after_rip": getattr(
             config, "automatic_eject_after_rip", False
+        ),
+        "automatic_family_scan": getattr(config, "automatic_family_scan", False),
+        "default_family_scan_mode": str(
+            getattr(config, "family_scan_mode", "balanced")
+        ),
+        "family_analyzer_configured": bool(
+            getattr(config, "family_analyzer_path", None)
+            or getattr(config, "family_timing_python", None)
+            or (
+                getattr(config, "external_ai_enabled", False)
+                and getattr(config, "external_asr_url", None)
+            )
+        ),
+        "waiting_family_scan_count": len(
+            store.pending_family_media_ids(
+                default=getattr(config, "automatic_family_scan", False)
+            )
         ),
         "watcher_attached": False,
         "jobs": [_job_response(job, store) for job in jobs],
@@ -4925,19 +5138,34 @@ def _enqueue_completed_rip_results(  # noqa: C901
                     DEFAULT_SHORT_TITLE_REVIEW_SECONDS,
                 )
             ),
+            "auto_delete_short_rip_seconds": (
+                getattr(
+                    get_config_manager().load(),
+                    "auto_delete_short_rip_seconds",
+                    DEFAULT_AUTO_DELETE_SHORT_RIP_SECONDS,
+                )
+            ),
         }
         try:
-            enqueue_verified_rip_results(pipeline_store, **enqueue_arguments)
+            admitted = enqueue_verified_rip_results(pipeline_store, **enqueue_arguments)
         except PipelineQueueError as exc:
             if "media ID has a different artifact" not in str(exc):
                 raise
-            enqueue_verified_rip_results(
+            admitted = enqueue_verified_rip_results(
                 pipeline_store,
                 **enqueue_arguments,
                 media_id_overrides={
                     completed_job.job_id: _rip_recovery_media_id(completed_job)
                     for completed_job in completed_jobs
                 },
+            )
+        from mkv_episode_matcher.backend.family_scan import register_scan_handoff
+
+        try:
+            register_scan_handoff(store, pipeline_store, orchestration_job_id, admitted)
+        except Exception as exc:
+            logger.error(
+                "Family scan handoff could not be saved: {}", type(exc).__name__
             )
     except (OSError, PipelineQueueError) as exc:
         for result in results:
@@ -5140,6 +5368,10 @@ def execute_rip_job(
             )
 
         config = get_config_manager().load()
+        if job.state in {"queued", "running", "paused"}:
+            store.snapshot_family_scan_default(
+                job, getattr(config, "automatic_family_scan", False)
+            )
         executable = resolve_makemkv_path(
             Path(request.makemkv_executable)
             if request.makemkv_executable
@@ -5163,6 +5395,11 @@ def execute_rip_job(
                 # exact-count, separately confirmed API boundary. The queue
                 # chooses one single-open operation per eligible drive.
                 physical_disc_execution_enabled=True,
+                ignore_short_failures_under_seconds=getattr(
+                    config,
+                    "auto_delete_short_rip_seconds",
+                    DEFAULT_AUTO_DELETE_SHORT_RIP_SECONDS,
+                ),
             ),
             queue_runner=queue_runner,
             completion_sink=enqueue_results,
@@ -5688,6 +5925,9 @@ def apply_episode_release(  # noqa: C901
                 "season": None,
                 "episode_assignments": list(public_assignments(catalog)),
             }
+            _sync_contract_routing_assessment(
+                revised["media_context"], store, payload.get("disc_fingerprint")
+            )
             path = contract_root / (
                 f"{item.media_id}.reviewed-{catalog.catalog_id}-{uuid4().hex[:8]}.json"
             )
@@ -5939,6 +6179,9 @@ def classify_unmatched_disc(
                 **context,
                 "content_hint": request.classification,
             }
+            _sync_contract_routing_assessment(
+                revised["media_context"], store, payload.get("disc_fingerprint")
+            )
             path = contract_root / f"{item.media_id}.classified-{uuid4().hex[:8]}.json"
             path.write_text(
                 json.dumps(revised, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -6133,21 +6376,6 @@ def apply_manual_episode_identification(  # noqa: C901 - guarded review boundary
             status_code=400,
             detail="Enter a filename without an extension; .mkv is added automatically",
         )
-    match = None
-    if request.content_type == "episode":
-        match = re.fullmatch(
-            r"(.+?)\s+-\s+S(\d{1,2})E(\d{1,3})\s+-\s+(.+)",
-            cleaned,
-            flags=re.IGNORECASE,
-        )
-        if match is None:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "Use: Series Name - S03E02 - Episode Title "
-                    "(without the .mkv extension)"
-                ),
-            )
     try:
         item = store.get(media_id)
         if (
@@ -6167,6 +6395,9 @@ def apply_manual_episode_identification(  # noqa: C901 - guarded review boundary
                 "special_feature_manual_assignment_required",
                 "gemini_descriptive_review_required",
                 "catalogue_candidate_help_available",
+                "provisional_content_identity_review_required",
+                "descriptive_extra_identity_review_required",
+                "movie_identification_required",
             }
         ):
             raise PipelineQueueError(
@@ -6177,11 +6408,35 @@ def apply_manual_episode_identification(  # noqa: C901 - guarded review boundary
         title_index = payload.get("title_index")
         if not isinstance(title_index, int) or isinstance(title_index, bool):
             raise PipelineQueueError("Verified rip title identity is unavailable")
+
+        match = None
+        effective_content_type = request.content_type
+        if effective_content_type == "episode":
+            match = re.fullmatch(
+                r"(.+?)\s+-\s+S(\d{1,2})E(\d{1,3})\s+-\s+(.+)",
+                cleaned,
+                flags=re.IGNORECASE,
+            )
+            if match is None:
+                if item.review_code in {
+                    "provisional_content_identity_review_required",
+                    "descriptive_extra_identity_review_required",
+                    "movie_identification_required",
+                }:
+                    effective_content_type = "movie"
+                else:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            "Use: Series Name - S03E02 - Episode Title "
+                            "(without the .mkv extension)"
+                        ),
+                    )
         if request.evidence_source == "catalogue_candidate":
             candidate = _pipeline_catalogue_candidate_help(item)
             if (
                 item.review_code != "catalogue_candidate_help_available"
-                or request.content_type != "episode"
+                or effective_content_type != "episode"
                 or candidate is None
             ):
                 raise PipelineQueueError(
@@ -6219,7 +6474,7 @@ def apply_manual_episode_identification(  # noqa: C901 - guarded review boundary
             }
             if (
                 item.review_code != "gemini_descriptive_review_required"
-                or request.content_type != "episode"
+                or effective_content_type != "episode"
                 or cleaned.casefold() not in {name.casefold() for name in displayed}
             ):
                 raise PipelineQueueError(
@@ -6227,27 +6482,99 @@ def apply_manual_episode_identification(  # noqa: C901 - guarded review boundary
                 )
         revised = dict(payload)
         context = dict(revised.get("media_context", {}))
-        if request.content_type == "bonus":
-            series_name = str(context.get("series_name") or "").strip()
+        if effective_content_type == "movie":
+            assignments = list(context.get("special_feature_assignments") or [])
+            assignment = next(
+                (
+                    entry
+                    for entry in assignments
+                    if isinstance(entry, dict)
+                    and entry.get("title_index") == title_index
+                ),
+                None,
+            )
+            if assignment is None:
+                assignment = {"title_index": title_index}
+                assignments.append(assignment)
+
+            year_match = re.search(r"\((\d{4})\)", cleaned)
+            if year_match:
+                movie_year = int(year_match.group(1))
+                clean_title = re.sub(r"\s*\(\d{4}\).*", "", cleaned).strip()
+            else:
+                movie_year = context.get("special_feature_library_year")
+                clean_title = re.sub(
+                    r"\s+-\s+(?:pt|part|cd|disc)\s*\d+$",
+                    "",
+                    cleaned,
+                    flags=re.IGNORECASE,
+                ).strip()
+
+            assignment.update(
+                title_index=title_index,
+                classification="matched-feature",
+                fallback_name_policy="none",
+                media_kind="movie",
+                library_kind="movie",
+                jellyfin_folder="other",
+                matched_title=cleaned,
+                user_reviewed_name=True,
+                provisional_match=False,
+                identity_verification_status="exact_verified",
+            )
+            context.update(
+                episode_assignments=[],
+                special_feature_library_title=clean_title or cleaned,
+                special_feature_library_year=movie_year,
+                special_feature_assignments=assignments,
+                episode_assignment_source="manual-movie-review",
+                identification_policy_version=2,
+            )
+        elif effective_content_type == "bonus":
+            series_name = str(
+                context.get("special_feature_library_title")
+                or context.get("series_name")
+                or ""
+            ).strip()
             if not series_name or series_name.casefold() in {"unmatched", "unknown"}:
                 raise PipelineQueueError(
-                    "Canonical TV series context is required for a bonus title"
+                    "Canonical series or movie context is required for a bonus title"
                 )
+            library_kind = (
+                "movie"
+                if context.get("special_feature_library_title")
+                and not context.get("series_name")
+                else "tv"
+            )
+            assignments = list(context.get("special_feature_assignments") or [])
+            assignment = next(
+                (
+                    entry
+                    for entry in assignments
+                    if isinstance(entry, dict)
+                    and entry.get("title_index") == title_index
+                ),
+                None,
+            )
+            if assignment is None:
+                assignment = {"title_index": title_index}
+                assignments.append(assignment)
+            assignment.update(
+                title_index=title_index,
+                classification="matched-feature",
+                fallback_name_policy="none",
+                media_kind="extra",
+                library_kind=library_kind,
+                jellyfin_folder="Extras",
+                matched_title=cleaned,
+                user_reviewed_name=True,
+                provisional_match=False,
+                identity_verification_status="exact_verified",
+            )
             context.update(
                 episode_assignments=[],
                 special_feature_library_title=series_name,
-                special_feature_assignments=[
-                    {
-                        "title_index": title_index,
-                        "classification": "matched-feature",
-                        "fallback_name_policy": "none",
-                        "media_kind": "extra",
-                        "library_kind": "tv",
-                        "jellyfin_folder": "Extras",
-                        "matched_title": cleaned,
-                        "user_reviewed_name": True,
-                    }
-                ],
+                special_feature_assignments=assignments,
                 episode_assignment_source="manual-bonus-review",
                 identification_policy_version=2,
             )
@@ -6286,6 +6613,9 @@ def apply_manual_episode_identification(  # noqa: C901 - guarded review boundary
                 ),
                 identification_policy_version=2,
             )
+        _sync_contract_routing_assessment(
+            context, store, revised.get("disc_fingerprint")
+        )
         revised["media_context"] = context
         if not contract_root.is_dir():
             raise PipelineQueueError("Pipeline contract root is unavailable")
@@ -7416,6 +7746,7 @@ def authorize_transcode_batch(
             tv_library_root=config.jellyfin_tv_root,
             movie_library_root=config.jellyfin_movie_root,
             allow_version_coexistence=config.automatic_organization_enabled,
+            retain_original_media_ids=plan.retain_original_media_ids,
         )
         threading.Thread(
             target=_run_authorized_transcode_batch,

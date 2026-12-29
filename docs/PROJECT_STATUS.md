@@ -9,6 +9,32 @@
 > *Note: A full snapshot of all uncommitted files as of 2026-08-23 has been safely saved to the local branch `emergency-backup-20260823`. If you accidentally destroy the working tree, you can recover from that branch.*
 
 
+## 2026-12-27 - Port Family Review, External GPU/AI Server, and Family Plan sharing into v1.4.x
+
+Ported the complete Family Filter / Family Review, Render Progress Tracker, External GPU / AI
+Server + local CPU fallback, and opt-in fingerprint-keyed Family Plan catalogue sharing features
+from the stale legacy `mkv-episode-matcher` (`v1.3.6`) checkout onto the active `ripweaver-test`
+worktree (`codex/windows-drive-provisional-fallback`, `v1.4.x`) while preserving all `v1.4.x`
+features (`Media Triage`, disc routing, movie extras identity, and downstream processing controls).
+
+- **Added modules:** `core/external_ai.py`, `disc/family_plan_catalogue.py`, `media/family_*.py`,
+  `backend/family_review_store.py`, `backend/family_scan.py`, `backend/routers/family.py`,
+  `frontend/src/components/FamilyEditorView.tsx`, `frontend/src/components/FamilyTimeline.tsx`,
+  docs (`FAMILY_FILTER_CLI.md`, `FAMILY_FILTER_PLAN.md`, `PVE_FAMILY_ANALYZER_HANDOFF.md`,
+  `RIPWEAVER_FAMILY_PLAN_SERVER_CONTRACT.md`), and corresponding unit/API tests.
+- **Merged integrations:** `core/models.py`, `core/providers/asr.py`, `core/engine.py`,
+  `disc/catalogue_contributions.py`, `disc/ripweaver_catalogue.py`, `disc/orchestration_store.py`,
+  `backend/dependencies.py`, `backend/catalogue_worker.py`, `backend/routers/catalogue.py`,
+  `backend/transcode_authorization.py`, `pipeline_adapters.py`, `backend/automatic_rip.py`,
+  `backend/main.py`, `backend/routers/rip.py`, `backend/routers/system.py`, `cli.py`,
+  `media/handbrake.py`, `frontend/src/App.tsx`, `frontend/src/components/Sidebar.tsx`, and
+  `frontend/src/components/SettingsView.tsx`.
+- **Worktree guardrails:** Updated `AGENTS.md` in both `mkv-episode-matcher` (marked legacy
+  read-only reference checkout) and `ripweaver-test` (active `v1.4.x` test worktree) with a
+  mandatory `git rev-parse` / branch / tag pre-edit gate.
+- **Companion server repo:** `ripweaver-catalogue` branch `codex/family-plans` (pushed) holds
+  the matching server endpoints, Alembic migration `0005`, and validation tests.
+
 ## 2026-09-02 - Media triage metadata parsing, wrapper folder exclusion, and episode safety
 
 Media triage folder scanning and queue ingestion now accurately resolve television series,

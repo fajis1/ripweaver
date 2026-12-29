@@ -1,13 +1,16 @@
 import hashlib
 import json
+import shlex
 import shutil
 import string
+import sys
 import threading
 import time
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from loguru import logger
+from pydantic import BaseModel
 
 from mkv_episode_matcher import __version__
 from mkv_episode_matcher.backend.control_access import require_local_control
@@ -54,7 +57,16 @@ def _find_executable(
     for name in names:
         discovered = shutil.which(name)
         if discovered:
-            return str(Path(discovered).resolve())
+            path = Path(discovered)
+            if path.is_file():
+                if path.is_symlink() and "winget" in str(path).casefold():
+                    return str(path.absolute())
+                return str(path.resolve())
+    from mkv_episode_matcher.backend.tool_installer import find_winget_link
+
+    winget_hit = find_winget_link(names)
+    if winget_hit:
+        return winget_hit
     for candidate in candidates:
         if candidate.is_file():
             return str(candidate.resolve())
@@ -128,6 +140,7 @@ def discover_tools(*, config=None):
             "ffmpeg_path",
             "ffprobe_path",
             "tesseract_path",
+            "mkvmerge_path",
         ):
             candidate = getattr(config, field, None)
             try:
@@ -166,8 +179,59 @@ def discover_tools(*, config=None):
                 ("tesseract.exe", "tesseract"),
                 (program_files / "Tesseract-OCR" / "tesseract.exe",),
             ),
+            "mkvmerge_path": configured.get("mkvmerge_path")
+            or _find_executable(
+                ("mkvmerge.exe", "mkvmerge"),
+                (
+                    program_files / "MKVToolNix" / "mkvmerge.exe",
+                    program_files_x86 / "MKVToolNix" / "mkvmerge.exe",
+                ),
+            ),
         }
     }
+
+
+class ToolInstallRequest(BaseModel):
+    tool_id: str
+    confirm_install: bool = False
+
+
+@router.get("/tools/catalog", dependencies=[Depends(require_local_control)])
+def get_tools_catalog():
+    """List allowlisted external tools with detection status and install commands."""
+    from mkv_episode_matcher.backend.tool_installer import get_tool_install_manager
+    from mkv_episode_matcher.core.config_manager import get_config_manager
+
+    discovered = discover_tools(config=get_config_manager().load())["tools"]
+    return get_tool_install_manager().get_catalog(discovered)
+
+
+@router.post("/tools/install", dependencies=[Depends(require_local_control)])
+def start_tool_install(request: ToolInstallRequest):
+    """Install one allowlisted external tool or Family runtime after confirmation."""
+    from mkv_episode_matcher.backend.tool_installer import (
+        ToolInstallBusyError,
+        ToolInstallError,
+        get_tool_install_manager,
+    )
+
+    try:
+        return get_tool_install_manager().start_install(
+            request.tool_id,
+            confirm_install=request.confirm_install,
+        )
+    except ToolInstallBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except ToolInstallError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
+@router.get("/tools/install/status", dependencies=[Depends(require_local_control)])
+def get_tool_install_status():
+    """Return status of the latest external tool installation request."""
+    from mkv_episode_matcher.backend.tool_installer import get_tool_install_manager
+
+    return get_tool_install_manager().get_status()
 
 
 @router.get("/folders")
@@ -247,8 +311,42 @@ def _validate_executable_paths(config) -> dict[str, str]:
         "ffmpeg_path": {"ffmpeg.exe", "ffmpeg"},
         "ffprobe_path": {"ffprobe.exe", "ffprobe"},
         "tesseract_path": {"tesseract.exe", "tesseract"},
+        "mkvmerge_path": {"mkvmerge.exe", "mkvmerge"},
     }
     errors = {}
+    analyzer = config.family_analyzer_path
+    if analyzer is not None and (
+        not analyzer.is_absolute()
+        or not analyzer.is_file()
+        or (sys.platform == "win32" and analyzer.suffix.lower() != ".exe")
+    ):
+        errors["family_analyzer_path"] = (
+            "Select an existing local analyzer executable by absolute path."
+        )
+    if config.family_timing_python is not None:
+        from mkv_episode_matcher.media.family_filter import FamilyFilterError
+        from mkv_episode_matcher.media.family_local_analysis import timing_command
+
+        try:
+            timing_command(config.family_timing_python, config.family_crisper_snapshot)
+        except FamilyFilterError:
+            errors["family_timing_python"] = (
+                "Select the Python executable in the timing runtime."
+            )
+    if config.family_audio_sep_python is not None:
+        from mkv_episode_matcher.media.family_filter import FamilyFilterError
+        from mkv_episode_matcher.media.family_setup import separator_command
+
+        try:
+            separator_command(
+                config.family_audio_sep_python,
+                backend="auto",
+                model_filename=config.family_audio_sep_model,
+            )
+        except FamilyFilterError:
+            errors["family_audio_sep_python"] = (
+                "Select the Python executable in the audio separator runtime."
+            )
     for field, names in expected_names.items():
         path = getattr(config, field)
         if path is None:
@@ -286,7 +384,149 @@ def get_config():
     return _public_config(manager.load())
 
 
-@router.post("/config")
+@router.post("/gemini/models/refresh", dependencies=[Depends(require_local_control)])
+def refresh_gemini_models():
+    from mkv_episode_matcher.core.environment import load_environment_settings
+    from mkv_episode_matcher.media.gemini_catalog import (
+        GeminiCatalogError,
+        list_gemini_models,
+    )
+
+    settings = load_environment_settings()
+    api_key = settings.gemini_primary_api_key or settings.gemini_paid_api_key
+    try:
+        return {"models": list_gemini_models(api_key)}
+    except GeminiCatalogError as exc:
+        raise HTTPException(
+            status_code=502 if api_key else 409, detail=str(exc)
+        ) from None
+
+
+@router.get("/family/setup", dependencies=[Depends(require_local_control)])
+def get_family_setup():
+    from mkv_episode_matcher.media.family_setup import (
+        detected_separator_tools,
+        detected_speech_replace_tools,
+        detected_timing_tools,
+    )
+    from mkv_episode_matcher.media.family_vision import VISION_MODEL
+
+    if getattr(sys, "frozen", False):
+        launcher = (
+            "& '" + sys.executable.replace("'", "''") + "'"
+            if sys.platform == "win32"
+            else shlex.quote(sys.executable)
+        )
+    else:
+        launcher = "uv run --no-sync mkv-match"
+    return {
+        "detected": detected_timing_tools(),
+        "timing_install_command": f"{launcher} family-filter install-timing --confirm-install",
+        "vision_install_command": f"ollama pull {VISION_MODEL}",
+        "separator_detected": detected_separator_tools(),
+        "speech_replace_detected": detected_speech_replace_tools(),
+        "separator_install_commands": {
+            "cpu": f"{launcher} family-filter install-separator --backend cpu --confirm-install",
+            "directml": f"{launcher} family-filter install-separator --backend directml --confirm-install",
+            "cuda": f"{launcher} family-filter install-separator --backend cuda --confirm-install",
+            "coreml": f"{launcher} family-filter install-separator --backend coreml --confirm-install",
+        },
+    }
+
+
+class FamilySetupCheck(BaseModel):
+    timing_python: Path | None = None
+    crisper_snapshot: Path | None = None
+
+
+@router.post("/family/setup/check", dependencies=[Depends(require_local_control)])
+def check_family_setup(request: FamilySetupCheck):
+    from mkv_episode_matcher.media.family_filter import FamilyFilterError
+    from mkv_episode_matcher.media.family_setup import (
+        check_timing_runtime,
+        check_vision_runtime,
+    )
+
+    status = {"timing": "Choose an isolated timing runtime.", "vision": ""}
+    if request.timing_python:
+        try:
+            check_timing_runtime(request.timing_python, request.crisper_snapshot)
+            status["timing"] = "CrisperWhisper and Nyra are available offline."
+        except FamilyFilterError:
+            status["timing"] = (
+                "Timing packages or model weights are missing. Complete timing setup first."
+            )
+    try:
+        check_vision_runtime()
+        status["vision"] = "The local Qwen vision model is ready."
+    except FamilyFilterError as exc:
+        status["vision"] = str(exc)
+    return status
+
+
+class ExternalAICheckRequest(BaseModel):
+    external_asr_url: str | None = None
+    external_ollama_url: str | None = None
+    external_llm_url: str | None = None
+    external_audio_sep_url: str | None = None
+    external_vision_scout_url: str | None = None
+    external_speech_replace_url: str | None = None
+
+
+@router.post("/external-ai/check", dependencies=[Depends(require_local_control)])
+def check_external_ai_servers(request: ExternalAICheckRequest):
+    """Run non-waking health and model-list probes against trusted external AI URLs."""
+    from mkv_episode_matcher.core.external_ai import (
+        probe_external_asr_server,
+        probe_external_audio_sep,
+        probe_external_ollama,
+        probe_external_openai_llm,
+        probe_external_speech_replace,
+        probe_external_vision_scout,
+        validate_trusted_ai_url,
+    )
+
+    result: dict[str, dict | None] = {
+        "asr": None,
+        "ollama": None,
+        "llm": None,
+        "audio_sep": None,
+        "vision_scout": None,
+        "speech_replace": None,
+    }
+    for key, raw, prober in (
+        ("asr", request.external_asr_url, probe_external_asr_server),
+        ("ollama", request.external_ollama_url, probe_external_ollama),
+        ("llm", request.external_llm_url, probe_external_openai_llm),
+        ("audio_sep", request.external_audio_sep_url, probe_external_audio_sep),
+        (
+            "vision_scout",
+            request.external_vision_scout_url,
+            probe_external_vision_scout,
+        ),
+        (
+            "speech_replace",
+            request.external_speech_replace_url,
+            probe_external_speech_replace,
+        ),
+    ):
+        if raw is None or not raw.strip():
+            continue
+        try:
+            url = validate_trusted_ai_url(raw)
+        except ValueError as exc:
+            result[key] = {
+                "reachable": False,
+                "models": [],
+                "error": str(exc),
+            }
+            continue
+        if url:
+            result[key] = prober(url)
+    return result
+
+
+@router.post("/config", dependencies=[Depends(require_local_control)])
 def update_config(config_data: dict):
     """Update non-secret configuration and locally store submitted credentials."""
     from mkv_episode_matcher.core.config_manager import (
@@ -303,6 +543,7 @@ def update_config(config_data: dict):
         "open_subtitles_password": "opensubtitles-password",
         "gemini_primary_api_key": "gemini-primary",
         "gemini_paid_api_key": "gemini-paid",
+        "doesthedogdie_api_key": "doesthedogdie",
     }
     manager = get_config_manager()
     try:
@@ -330,6 +571,9 @@ def update_config(config_data: dict):
         for credential, value in credential_updates.items():
             store_credential(credential, value)
         manager.save(new_config)
+        from mkv_episode_matcher.core.providers.asr import clear_asr_provider_cache
+
+        clear_asr_provider_cache()
         return {
             "status": "success",
             "config": _public_config(manager.load()),

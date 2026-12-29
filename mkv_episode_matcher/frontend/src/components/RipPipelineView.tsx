@@ -248,6 +248,10 @@ interface OrchestrationJob {
 interface JobDashboard {
   automatic_processing_enabled: boolean;
   automatic_eject_after_rip: boolean;
+  automatic_family_scan?: boolean;
+  default_family_scan_mode?: string;
+  family_analyzer_configured?: boolean;
+  waiting_family_scan_count?: number;
   watcher_attached: boolean;
   jobs: OrchestrationJob[];
 }
@@ -342,10 +346,12 @@ const opticalDriveNumberForIndex = (
 };
 
 type DiscContentType = '' | 'tv' | 'movie' | 'extras' | 'mixed';
+type FamilyScanModeChoice = '' | 'guided_vision' | 'coarse_to_fine' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
 
 interface DiscSetup {
   contentType: DiscContentType;
   handbrakeProfile: string;
+  familyScanMode: FamilyScanModeChoice;
   addMissingOnly: boolean;
   automaticProfile: string;
 }
@@ -355,6 +361,8 @@ interface PublicConfig {
   remember_last_handbrake_profile?: boolean;
   makemkv_path?: string;
   automatic_eject_after_rip?: boolean;
+  automatic_family_scan?: boolean;
+  family_scan_mode?: 'guided_vision' | 'coarse_to_fine' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
   automatic_gemini_ambiguity_fallback?: boolean;
   retained_source_ttl_days?: number;
   short_title_review_seconds?: number;
@@ -410,6 +418,7 @@ interface PipelineQueueItem {
   staged_source_available: boolean;
   pipeline_media_available: boolean;
   provisional_match: boolean;
+  provisional_name?: string | null;
   gemini_confidence: number | null;
   gemini_series_proposal: {
     series_name: string;
@@ -982,11 +991,14 @@ const pipelineStageClass = (item: PipelineQueueItem, stage: typeof pipelineStage
 interface RipPipelineViewProps {
   onOpenSettings?: () => void;
   onOpenDashboard?: () => void;
+  onOpenQueue?: (mediaId?: string) => void;
+  focusMediaId?: string | null;
+  onFocusMediaHandled?: () => void;
   queueOnly?: boolean;
   attentionOnly?: boolean;
 }
 
-const RipPipelineView = ({ onOpenSettings, onOpenDashboard, queueOnly = false, attentionOnly = false }: RipPipelineViewProps) => {
+const RipPipelineView = ({ onOpenSettings, onOpenDashboard, onOpenQueue, focusMediaId = null, onFocusMediaHandled, queueOnly = false, attentionOnly = false }: RipPipelineViewProps) => {
   const [reportText, setReportText] = useState('');
   const [seriesName, setSeriesName] = useState('');
   const [season, setSeason] = useState('1');
@@ -1066,6 +1078,8 @@ const RipPipelineView = ({ onOpenSettings, onOpenDashboard, queueOnly = false, a
   const [handbrakeProfiles, setHandbrakeProfiles] = useState<StoredProfile[]>([]);
   const [automaticGeminiFallback, setAutomaticGeminiFallback] = useState(false);
   const [automaticEjectAfterCompletion, setAutomaticEjectAfterCompletion] = useState(false);
+  const [automaticFamilyScan, setAutomaticFamilyScan] = useState(false);
+  const [togglingFamilyPlanning, setTogglingFamilyPlanning] = useState(false);
   const [discGeminiFallback, setDiscGeminiFallback] = useState(false);
   const [jellyfinRoots, setJellyfinRoots] = useState({ tv: '', movie: '' });
   const [retainedSourceTtlDays, setRetainedSourceTtlDays] = useState(30);
@@ -1272,6 +1286,7 @@ const RipPipelineView = ({ onOpenSettings, onOpenDashboard, queueOnly = false, a
       }
       setRememberLastProfile(config.remember_last_handbrake_profile !== false);
       setAutomaticEjectAfterCompletion(Boolean(config.automatic_eject_after_rip));
+      setAutomaticFamilyScan(Boolean(config.automatic_family_scan));
       setAutomaticGeminiFallback(Boolean(config.automatic_gemini_ambiguity_fallback));
       setDiscGeminiFallback(Boolean(config.automatic_gemini_ambiguity_fallback));
       setJellyfinRoots({ tv: config.jellyfin_tv_root || '', movie: config.jellyfin_movie_root || '' });
@@ -1289,6 +1304,7 @@ const RipPipelineView = ({ onOpenSettings, onOpenDashboard, queueOnly = false, a
   const getDiscSetup = (discId: string): DiscSetup => discSetups[discId] ?? {
     contentType: '',
     handbrakeProfile: '',
+    familyScanMode: '',
     addMissingOnly: false,
     automaticProfile: defaultProfile,
   };
@@ -1302,6 +1318,7 @@ const RipPipelineView = ({ onOpenSettings, onOpenDashboard, queueOnly = false, a
         ...(current[discId] ?? {
           contentType: '',
           handbrakeProfile: '',
+          familyScanMode: '',
           addMissingOnly: false,
           automaticProfile: defaultProfile,
         }),
@@ -1320,6 +1337,7 @@ const RipPipelineView = ({ onOpenSettings, onOpenDashboard, queueOnly = false, a
           frozen[key] = {
             contentType: '',
             handbrakeProfile: '',
+            familyScanMode: '',
             addMissingOnly: false,
             automaticProfile: defaultProfile,
           };
@@ -1847,6 +1865,13 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
 
   const renderShortTitleReview = (item: PipelineQueueItem) => {
     if (!item.short_title || item.duration_seconds === null) return null;
+    if (item.state === 'discarded' || !item.staged_source_available) {
+      return (
+        <div className="max-w-2xl rounded-lg border border-[var(--border-color)] bg-black/15 px-3 py-2 text-xs text-[var(--text-muted)]">
+          Short title · {formatCollisionDuration(item.duration_seconds)} — Staged MKV deleted and excluded from future rips.
+        </div>
+      );
+    }
     const disposition = (pipelineQueue?.title_dispositions ?? []).find((candidate) => (
       item.disc_fingerprint !== null
       && item.title_index !== null
@@ -1870,6 +1895,16 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                 : ' Choose what RipWeaver should do before matching it.'}
         </div>
         <div className="mt-3 flex flex-wrap gap-2">
+          {item.staged_source_available && (
+            <button
+              type="button"
+              className="btn btn-primary text-xs"
+              disabled={controlling || openingReviewId === item.media_id}
+              onClick={() => void playReview(item.media_id)}
+            >
+              {openingReviewId === item.media_id ? 'Opening video…' : '▶ Play video'}
+            </button>
+          )}
           <button type="button" className="btn btn-secondary text-xs" disabled={controlling || ignored} onClick={() => setShortTitleDisposition(item, 'ignore_matching')}>Keep file · ignore matching</button>
           <button type="button" className="btn btn-secondary text-xs" disabled={controlling || included} onClick={() => setShortTitleDisposition(item, 'match_normally')}>Use for matching</button>
           <button type="button" className="btn text-xs border border-amber-400/50 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25" disabled={controlling || markedForDeletion} onClick={() => setShortTitleDisposition(item, 'mark_for_deletion')}>Mark for deletion review</button>
@@ -2178,10 +2213,14 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
   ) => {
     const newName = (reviewedName || renameDrafts[item.media_id] || '').trim();
     const isBonus = evidenceSource === 'catalogue_candidate' ? false : Boolean(bonusReviewModes[item.media_id]);
+    const isMovie = item.assessed_composition === 'movie' || item.assessed_role === 'movie' || item.review_code === 'provisional_content_identity_review_required' || item.review_code === 'descriptive_extra_identity_review_required' || item.review_code === 'movie_identification_required';
+    const contentType = isBonus ? 'bonus' : isMovie ? 'movie' : 'episode';
     if (!newName) return;
     const destinationSummary = isBonus
-      ? `the canonical series Extras folder as "${newName}.mkv"`
-      : `the reviewed episode identity "${newName}.mkv"`;
+      ? `the Extras folder as "${newName}.mkv"`
+      : isMovie
+        ? `the movie library as "${newName}.mkv"`
+        : `the reviewed episode identity "${newName}.mkv"`;
     const provenanceNotice = evidenceSource === 'catalogue_candidate'
       ? ' This remains server-assisted evidence, so it cannot vote toward catalogue consensus or earn a contribution credit.'
       : evidenceSource === 'provider_candidate'
@@ -2194,7 +2233,7 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
       const response = await fetch(`/rip/pipeline/items/${encodeURIComponent(item.media_id)}/manual-episode-identification`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ new_name: newName, content_type: isBonus ? 'bonus' : 'episode', evidence_source: evidenceSource, confirm_identification: true }),
+        body: JSON.stringify({ new_name: newName, content_type: contentType, evidence_source: evidenceSource, confirm_identification: true }),
       });
       const payload = await response.json();
       if (!response.ok) throw new Error(typeof payload.detail === 'string' ? payload.detail : 'Manual episode identification could not be saved.');
@@ -2205,8 +2244,10 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
       setReviewNotice(evidenceSource === 'catalogue_candidate'
         ? 'Accepted the single-upload community candidate as server-assisted evidence. It will continue locally but cannot reinforce its own catalogue vote.'
         : isBonus
-          ? 'Saved the reviewed TV bonus identity. It will use the canonical series Extras folder in the media library.'
-          : 'Saved the reviewed episode identity and returned the staged rip to the automatic pipeline. The .mkv extension is preserved.');
+          ? 'Saved the reviewed bonus identity. It will use the Extras folder in the media library.'
+          : isMovie
+            ? `Saved reviewed movie title "${newName}". It will proceed to transcoding and organization.`
+            : 'Saved the reviewed episode identity and returned the staged rip to the automatic pipeline. The .mkv extension is preserved.');
     } catch (requestError) {
       const message = requestError instanceof Error ? requestError.message : 'Manual episode identification could not be saved.';
       setError(message);
@@ -2462,6 +2503,7 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
           drive_index: drive.drive_index,
           content_hint: setup.contentType || null,
           handbrake_profile_id: setup.handbrakeProfile || null,
+          family_scan_mode: setup.familyScanMode || null,
           library_policy: setup.addMissingOnly ? 'missing-only' : 'review-conflicts',
           catalogue_lookup_mode: catalogueLookupMode,
           support_prompt_version: catalogueLookupMode === 'manual'
@@ -2730,6 +2772,7 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
             drive_index: currentDrive.drive_index,
             content_hint: setup.contentType || null,
             handbrake_profile_id: setup.handbrakeProfile || null,
+            family_scan_mode: setup.familyScanMode || null,
             library_policy: setup.addMissingOnly ? 'missing-only' : 'review-conflicts',
             confirm_read: true,
             timeout_seconds: 300,
@@ -3142,9 +3185,11 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
       const preparedMatchingScope = pipelineQueue?.disc_matching_scopes?.find((scope) => (
         discFingerprint && scope.disc_fingerprint === discFingerprint
       ));
+      const recoveryIndexes = preparedRecoveryScope?.required_title_indexes;
+      const matchingIndexes = preparedMatchingScope?.relevant_title_indexes;
       const expectedTitleIndexes = new Set(
-        preparedRecoveryScope?.required_title_indexes
-        ?? preparedMatchingScope?.relevant_title_indexes
+        (recoveryIndexes && recoveryIndexes.length > 0 ? recoveryIndexes : undefined)
+        ?? (matchingIndexes && matchingIndexes.length > 0 ? matchingIndexes : undefined)
         ?? job?.preview?.jobs
           .filter((item) => item.drive_index === drive.drive_index)
           .map((item) => item.title_index)
@@ -3272,6 +3317,7 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
         body: JSON.stringify({
           content_hint: next.contentType || null,
           handbrake_profile_id: next.handbrakeProfile || null,
+          family_scan_mode: next.familyScanMode || null,
         }),
       });
       if (!response.ok) {
@@ -3438,6 +3484,44 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
     .filter((item) => !showLikelyRemovableOnly || item.likely_removable)
     .sort((left, right) => Number(right.likely_removable) - Number(left.likely_removable));
   const visibleAttentionDiscGroups = attentionOnly ? attentionDiscGroups(visiblePipelineItems) : [];
+
+  useEffect(() => {
+    if (!queueOnly || !focusMediaId || !pipelineQueue) return;
+    const match = visiblePipelineItems.find((item) => item.media_id === focusMediaId);
+    if (!match) return;
+    let groupKey = 'Other';
+    if (queueGroupBy === 'disc') {
+      groupKey = match.disc_fingerprint ? `Disc: ${match.disc_fingerprint}` : (match.media_id.startsWith('triage') ? 'Triage (Loose Files)' : 'Unknown Disc');
+    } else if (queueGroupBy === 'status') {
+      if (match.state === 'review_required' || match.state === 'failed') groupKey = 'Needs Human Intervention';
+      else if (match.state === 'running') groupKey = 'Currently Processing';
+      else if (match.state === 'queued') groupKey = 'Queued';
+      else if (match.state === 'completed') groupKey = 'Completed';
+    } else if (queueGroupBy === 'error') {
+      if (match.state !== 'review_required' && match.state !== 'failed') groupKey = 'Running smoothly';
+      else if (match.review_code?.includes('match') || match.review_code?.includes('identify')) groupKey = 'Matching / Naming Errors';
+      else if (match.review_code?.includes('transcode') || match.review_code?.includes('HandBrake')) groupKey = 'Encoding Errors';
+      else if (match.review_code) groupKey = `Error: ${match.review_code}`;
+      else groupKey = 'Unknown Errors';
+    } else if (queueGroupBy === 'folder') {
+      groupKey = match.media_id.startsWith('triage') ? 'Media Triage Folder' : (match.location_relative ? `Folder: ${match.location_relative.split('/')[0]}` : 'MakeMKV Rips');
+    }
+    setExpandedGroups((current) => {
+      if (current.has(groupKey)) return current;
+      const next = new Set(current);
+      next.add(groupKey);
+      return next;
+    });
+    const timer = window.setTimeout(() => {
+      const element = document.getElementById(pipelineItemElementId(focusMediaId));
+      if (element) {
+        element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        element.focus({ preventScroll: true });
+      }
+      onFocusMediaHandled?.();
+    }, 80);
+    return () => window.clearTimeout(timer);
+  }, [focusMediaId, onFocusMediaHandled, pipelineQueue, queueGroupBy, queueOnly, visiblePipelineItems]);
 
     // Build groups for queueOnly mode based on queueGroupBy
     const getQueueGroups = (): AttentionDiscGroup[] => {
@@ -3922,6 +4006,72 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
     )),
   );
 
+  const familyPlanningEnabled = Boolean(
+    jobDashboard?.automatic_family_scan ?? automaticFamilyScan
+  );
+  const waitingFamilyScanCount = jobDashboard?.waiting_family_scan_count ?? 0;
+
+  const toggleFamilyPlanning = async () => {
+    const nextValue = !familyPlanningEnabled;
+    if (
+      !nextValue
+      && waitingFamilyScanCount > 0
+      && !window.confirm(
+        `Disable Family Planning and release ${waitingFamilyScanCount} waiting ${waitingFamilyScanCount === 1 ? 'movie' : 'movies'} straight to normal transcoding without applying any Family edits?`,
+      )
+    ) {
+      return;
+    }
+    setTogglingFamilyPlanning(true);
+    setError('');
+    try {
+      const response = await fetch('/rip/family-scan/default', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: nextValue, release_waiting: !nextValue }),
+      });
+      const payload = await responsePayload(response);
+      if (!response.ok) {
+        throw new Error(
+          typeof payload.detail === 'string'
+            ? payload.detail
+            : 'Family Planning setting could not be updated.'
+        );
+      }
+      const enabled = Boolean(payload.automatic_family_scan);
+      setAutomaticFamilyScan(enabled);
+      setJobDashboard((current) =>
+        current
+          ? {
+              ...current,
+              automatic_family_scan: enabled,
+              waiting_family_scan_count:
+                typeof payload.waiting_family_scan_count === 'number'
+                  ? payload.waiting_family_scan_count
+                  : current.waiting_family_scan_count,
+              family_analyzer_configured:
+                typeof payload.family_analyzer_configured === 'boolean'
+                  ? payload.family_analyzer_configured
+                  : current.family_analyzer_configured,
+            }
+          : current
+      );
+      if (Array.isArray(payload.released_media_ids) && payload.released_media_ids.length > 0) {
+        setReviewNotice(
+          `Family Planning turned off. Released ${payload.released_media_ids.length} waiting ${payload.released_media_ids.length === 1 ? 'movie' : 'movies'} straight to normal transcoding without Family edits.`,
+        );
+      }
+    } catch (requestError) {
+      setError(
+        requestError instanceof Error
+          ? requestError.message
+          : 'Family Planning setting could not be updated.'
+      );
+    } finally {
+      setTogglingFamilyPlanning(false);
+    }
+  };
+
   return (
     <>
       {queueOnly && pipelineQueue && (
@@ -3950,6 +4100,24 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
         </div>
         {pipelineQueue && (
           <div className="flex flex-wrap items-center justify-end gap-2 rounded-xl border border-[var(--border-color)] bg-black/15 p-3">
+            <button
+              type="button"
+              disabled={togglingFamilyPlanning}
+              aria-pressed={familyPlanningEnabled}
+              onClick={() => void toggleFamilyPlanning()}
+              title="Toggle automatic Family Planning scans for newly ripped movies."
+              className={`rounded-xl px-5 py-2.5 text-sm font-bold transition-all duration-200 ${
+                familyPlanningEnabled
+                  ? 'bg-emerald-600 hover:bg-emerald-500 border border-emerald-400/70 text-white shadow-lg shadow-emerald-600/25'
+                  : 'bg-transparent hover:bg-white/10 border border-[var(--border-color)] text-[var(--text-muted)] hover:text-white'
+              }`}
+            >
+              {togglingFamilyPlanning
+                ? 'Family Planning…'
+                : familyPlanningEnabled && waitingFamilyScanCount > 0
+                  ? `Family Planning: ON (${waitingFamilyScanCount} waiting)`
+                  : `Family Planning: ${familyPlanningEnabled ? 'ON' : 'OFF'}`}
+            </button>
             <span className={`mr-1 text-sm font-semibold ${pipelineQueue.paused ? 'text-amber-200' : 'text-green-200'}`}>
               {pipelineQueue.paused && pipelineQueue.startup_resume_in_seconds
                 ? `Queue resumes in ${pipelineQueue.startup_resume_in_seconds}s`
@@ -4314,6 +4482,14 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                 .map((item) => item.title_index));
               const skippedDiscTitles = (pipelineQueue?.title_dispositions ?? [])
                 .filter((item) => driveFingerprint && item.disc_fingerprint === driveFingerprint && item.disposition === 'skip');
+              const isCollapsedShortSkip = (reason: string) =>
+                reason === 'short_title_auto_deleted' || reason === 'reviewed_short_title';
+              const autoDeletedShortTitles = skippedDiscTitles.filter(
+                (item) => isCollapsedShortSkip(item.reason),
+              );
+              const forceIgnoredDiscTitles = skippedDiscTitles.filter(
+                (item) => !isCollapsedShortSkip(item.reason),
+              );
               const safelyPresentTitleIndexes = new Set([
                 ...organizedTitleIndexes,
                 ...drivePipelineItems
@@ -4420,8 +4596,8 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                       ? `rip complete · identification ${identificationActiveItems.some((item) => item.state === 'running') ? 'running' : 'queued'}`
                     : outstandingDiscReviewItems.length > 0
                       ? `rip complete · ${outstandingDiscReviewItems.length} saved ${outstandingDiscReviewItems.length === 1 ? 'result needs' : 'results need'} review`
-                      : skippedDiscTitles.length > 0
-                        ? `rip complete with ${skippedDiscTitles.length} force-ignored ${skippedDiscTitles.length === 1 ? 'title' : 'titles'}`
+                      : forceIgnoredDiscTitles.length > 0
+                        ? `rip complete with ${forceIgnoredDiscTitles.length} force-ignored ${forceIgnoredDiscTitles.length === 1 ? 'title' : 'titles'}`
                         : 'rip complete · all relevant titles safely present'
                 : identificationNeedsAttention
                   ? 'identification needs attention'
@@ -4441,7 +4617,7 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                         : 'rip complete · downstream processing continues'
                       : queuedWithoutExecutor
                         ? drivePreparing
-                          ? 'queued · retrying drive check'
+                          ? 'queued · verifying disc before rip'
                           : 'queued · waiting for rip worker'
                       : driveRipping
                         ? 'ripping'
@@ -4463,7 +4639,7 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                 ? 'text-red-300'
                 : driveRipping
                   ? 'text-blue-300'
-                  : drivePreparing || discIdentityNeedsVerification || identificationNeedsAttention || outstandingDiscDownstreamItems.length > 0 || skippedDiscTitles.length > 0
+                  : drivePreparing || discIdentityNeedsVerification || identificationNeedsAttention || outstandingDiscDownstreamItems.length > 0 || forceIgnoredDiscTitles.length > 0
                     ? 'text-amber-300'
                     : driveRipComplete
                       ? 'text-green-300'
@@ -4475,7 +4651,7 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                   ? 'border-red-500/60 bg-red-500/10'
                   : driveRipping
                     ? 'border-blue-400/60 bg-blue-500/10'
-                  : drivePreparing || discIdentityNeedsVerification || identificationNeedsAttention || outstandingDiscDownstreamItems.length > 0 || skippedDiscTitles.length > 0
+                  : drivePreparing || discIdentityNeedsVerification || identificationNeedsAttention || outstandingDiscDownstreamItems.length > 0 || forceIgnoredDiscTitles.length > 0
                     ? 'border-amber-400/60 bg-amber-500/10'
                   : driveRipComplete
                     ? 'border-green-400/60 bg-green-500/10'
@@ -4488,12 +4664,12 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2 font-semibold text-white">
                         <span>Optical drive {opticalDriveNumber(drive)}{drive.display_name ? ` · ${drive.display_name}` : ''}{drive.disc_label ? ` — ${drive.disc_label}` : ''}</span>
-                        {skippedDiscTitles.length > 0 && <span className="rounded-full border border-amber-300/50 bg-amber-400/15 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-200">⚠ {skippedDiscTitles.length} force-ignored {skippedDiscTitles.length === 1 ? 'title' : 'titles'}</span>}
+                        {forceIgnoredDiscTitles.length > 0 && <span className="rounded-full border border-amber-300/50 bg-amber-400/15 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-200">⚠ {forceIgnoredDiscTitles.length} force-ignored {forceIgnoredDiscTitles.length === 1 ? 'title' : 'titles'}</span>}
                       </div>
-                      <div className={`text-xs font-bold uppercase ${driveNeedsAction || driveFailed ? 'text-red-300' : driveRipping ? 'text-blue-200' : drivePreparing || discIdentityNeedsVerification || identificationNeedsAttention || outstandingDiscDownstreamItems.length > 0 || skippedDiscTitles.length > 0 ? 'text-amber-300' : driveRipComplete ? 'text-green-300' : drive.has_disc ? 'text-blue-300' : 'text-slate-400'}`}>{drive.has_disc ? driveStatus : 'empty tray'}</div>
+                      <div className={`text-xs font-bold uppercase ${driveNeedsAction || driveFailed ? 'text-red-300' : driveRipping ? 'text-blue-200' : drivePreparing || discIdentityNeedsVerification || identificationNeedsAttention || outstandingDiscDownstreamItems.length > 0 || forceIgnoredDiscTitles.length > 0 ? 'text-amber-300' : driveRipComplete ? 'text-green-300' : drive.has_disc ? 'text-blue-300' : 'text-slate-400'}`}>{drive.has_disc ? driveStatus : 'empty tray'}</div>
                     </div>
                   </div>
-                  {drive.has_disc && <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {drive.has_disc && <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <label className="space-y-1">
                       <span className="text-xs font-semibold text-white">Disc contains</span>
                       <select className="w-full rounded-lg bg-[var(--bg-primary)] border border-[var(--border-color)] p-2 text-sm text-white" value={setup.contentType} onChange={(event) => { void persistDiscSetup(drive, { contentType: event.target.value as DiscContentType }); }}>
@@ -4512,20 +4688,56 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                         {handbrakeProfiles.map((profile) => <option key={profile.profile_id} value={profile.profile_id}>{profile.display_name}{profile.built_in ? '' : ' (custom)'}</option>)}
                       </select>
                     </label>
+                    <label className="space-y-1">
+                      <span className="text-xs font-semibold text-white">Family scan mode (entire disc)</span>
+                      <select
+                        className="w-full rounded-lg bg-[var(--bg-primary)] border border-[var(--border-color)] p-2 text-sm text-white"
+                        value={setup.familyScanMode}
+                        onChange={(event) => {
+                          void persistDiscSetup(drive, { familyScanMode: event.target.value as FamilyScanModeChoice });
+                        }}
+                      >
+                        <option value="">Use global default ({jobDashboard?.default_family_scan_mode || 'balanced'})</option>
+                        <option value="guided_vision">Guided Vision + Coarse Safety Net</option>
+                        <option value="coarse_to_fine">Coarse-to-Fine Local (no internet)</option>
+                        <option value="split_dialogue_vision">Split Dialogue + Vision (P100 8B best)</option>
+                        <option value="balanced">Balanced (1 frame / 2s + dedup)</option>
+                        <option value="fast_vision">Fast Vision (1 frame / 3s + dedup)</option>
+                        <option value="thorough">Thorough (1 frame / 1s)</option>
+                        <option value="audio_only">Audio &amp; Dialogue Only</option>
+                      </select>
+                    </label>
                   </div>}
                   {drive.has_disc && <div className="text-xs text-[var(--text-muted)]">Optional hints: leave blank for automatic classification and the default transcode profile. A content hint changes search priority but still permits fallback.</div>}
-                  {drive.has_disc && skippedDiscTitles.length > 0 && (
+                  {drive.has_disc && forceIgnoredDiscTitles.length > 0 && (
                     <div className="rounded-lg border border-amber-400/40 bg-amber-500/15 p-3 text-sm text-amber-100">
-                      <div className="font-semibold">{skippedDiscTitles.length} disc {skippedDiscTitles.length === 1 ? 'title is' : 'titles are'} being forcefully ignored</div>
+                      <div className="font-semibold">{forceIgnoredDiscTitles.length} disc {forceIgnoredDiscTitles.length === 1 ? 'title is' : 'titles are'} being forcefully ignored</div>
                       <div className="mt-1 text-xs text-amber-100/75">No staged MKV exists for an excluded unreadable title, so RipWeaver cannot identify or manually name it yet. Restore it to prepare another read attempt.</div>
                       <div className="mt-3 flex flex-wrap gap-2">
-                        {skippedDiscTitles.map((skipped) => (
+                        {forceIgnoredDiscTitles.map((skipped) => (
                           <button key={`${skipped.disc_fingerprint}-${skipped.title_index}`} type="button" className="btn btn-secondary text-xs" disabled={controlling || preparingDrive === drive.drive_index} onClick={() => restoreSkippedDiscTitle(skipped, drive, job)}>
                             Restore title {skipped.title_index} and prepare retry
                           </button>
                         ))}
                       </div>
                     </div>
+                  )}
+                  {drive.has_disc && autoDeletedShortTitles.length > 0 && (
+                    <details className="rounded-lg border border-[var(--border-color)] bg-black/15 px-3 py-2 text-xs text-[var(--text-muted)]">
+                      <summary className="cursor-pointer select-none font-medium text-white/80 hover:text-white">
+                        {autoDeletedShortTitles.length} short {autoDeletedShortTitles.length === 1 ? 'title' : 'titles'} {autoDeletedShortTitles.every((item) => item.reason === 'short_title_auto_deleted') ? '(< 60s) automatically removed' : 'removed / skipped'}
+                      </summary>
+                      <div className="mt-2 space-y-2">
+                        <p>These clips were short non-feature titles (auto-deleted under 60s or reviewed and removed) and are excluded from future rips. Restore an individual title only if you want to include it in a future rip.</p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {autoDeletedShortTitles.map((skipped) => (
+                            <button key={`${skipped.disc_fingerprint}-${skipped.title_index}`} type="button" className="btn btn-secondary text-xs py-1 px-2" disabled={controlling || preparingDrive === drive.drive_index} onClick={() => restoreSkippedDiscTitle(skipped, drive, job)}>
+                              Restore title {skipped.title_index}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </details>
                   )}
                   {drive.has_disc && drivePreparing && !job && (
                     <div className="rounded-lg border border-amber-400/30 bg-amber-400/10 p-3 text-sm text-amber-100">
@@ -4744,9 +4956,14 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                       )}
                     </div>
                   )}
-                  {drive.has_disc && (discResultItems.length > 0 || skippedDiscTitles.length > 0 || missingInventoryTitleIndexes.length > 0 || unavailableInventoryTitleIndexes.length > 0) && (
+                  {(() => {
+                    const visibleDiscResultItems = discResultItems.filter(
+                      (item) => !(item.state === 'discarded' && item.short_title && !item.staged_source_available),
+                    );
+                    if (!(drive.has_disc && (visibleDiscResultItems.length > 0 || forceIgnoredDiscTitles.length > 0 || missingInventoryTitleIndexes.length > 0 || unavailableInventoryTitleIndexes.length > 0))) return null;
+                    return (
                     <details open={driveRipComplete || Boolean(failedRipJob) || undefined} className="rounded-lg border border-blue-400/30 bg-blue-500/10 p-3 text-sm text-blue-100">
-                      <summary className="cursor-pointer font-semibold">All ripped titles and identification results ({discResultItems.length})</summary>
+                      <summary className="cursor-pointer font-semibold">All ripped titles and identification results ({visibleDiscResultItems.length})</summary>
                       <div className="mt-3 space-y-2">
                         {missingInventoryTitleIndexes.length > 0 && (
                           <div className="rounded border border-amber-300/35 bg-amber-500/10 p-2 text-xs text-amber-100">{reripJob ? 'Current inventory titles not safely present yet' : 'Planned titles awaiting their first rip'}: {missingInventoryTitleIndexes.join(', ')}.</div>
@@ -4754,7 +4971,7 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                         {unavailableInventoryTitleIndexes.length > 0 && (
                           <div className="rounded border border-red-300/35 bg-red-500/10 p-2 text-xs text-red-100">Previously reported but absent from the current inventory: {unavailableInventoryTitleIndexes.join(', ')}.</div>
                         )}
-                        {discResultItems.map((item) => {
+                        {visibleDiscResultItems.map((item) => {
                           const skipped = typeof item.title_index === 'number' && skippedTitleIndexes.has(item.title_index);
                           const skipReason = skippedDiscTitles.find((candidate) => candidate.title_index === item.title_index)?.reason;
                           const attempts = item.identification_attempts ?? [];
@@ -4797,13 +5014,24 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                                 </div>
                               )}
                               {item.short_title && <div className="mt-2">{renderShortTitleReview(item)}</div>}
+                              {!skipped && ['queued', 'running'].includes(item.state) && onOpenQueue && (
+                                <button
+                                  type="button"
+                                  className="btn btn-primary mt-2 text-xs"
+                                  onClick={() => onOpenQueue(item.media_id)}
+                                >
+                                  {item.stage === 'transcode'
+                                    ? 'View transcode progress in Queue'
+                                    : `View ${item.stage} progress in Queue`}
+                                </button>
+                              )}
                               {!skipped && item.state === 'review_required' && job && (
                                 <button type="button" className="btn btn-secondary mt-2 text-xs" onClick={() => selectDriveJob(job, pipelineItemElementId(item.media_id))}>Open review</button>
                               )}
                             </div>
                           );
                         })}
-                        {skippedDiscTitles.map((item) => (
+                        {forceIgnoredDiscTitles.map((item) => (
                           <div key={`result-skip-${item.disc_fingerprint}-${item.title_index}`} className="rounded border border-amber-300/35 bg-amber-500/10 p-2">
                             <div className="font-semibold text-amber-50">Title {item.title_index} · forcefully ignored</div>
                             <div className="mt-1 text-xs font-semibold text-amber-100">Recommendation: do not rip unless you intentionally restore this title for another relevance/read test.</div>
@@ -4812,7 +5040,8 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                         ))}
                       </div>
                     </details>
-                  )}
+                    );
+                  })()}
                   {drive.has_disc && driveAlreadyComplete && !driveRipComplete && job?.preview && (
                     <div className="rounded-lg border border-green-400/40 bg-green-500/15 p-3 text-sm text-green-100 space-y-2">
                       <div className="font-semibold">Nothing needs to be ripped</div>
@@ -4890,9 +5119,9 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                   )}
                   {drive.has_disc && queuedWithoutExecutor && !interruptedQueued && !reripJob && job && (
                     <div className="rounded-lg border border-amber-400/40 bg-amber-500/15 p-3 space-y-1">
-                      <div className="font-semibold text-amber-100">{drivePreparing ? 'Queued while the drive check retries' : 'Queued and waiting for a rip worker'}</div>
+                      <div className="font-semibold text-amber-100">{drivePreparing ? 'Verifying disc before ripping' : 'Queued and waiting for a rip worker'}</div>
                       <div className="text-xs text-amber-100/80">{drivePreparing
-                        ? 'The automatic worker is retrying the execution-time read-only inventory with bounded delays. No MakeMKV rip has claimed this drive yet.'
+                        ? 'RipWeaver is verifying the disc table of contents before ripping begins. If another drive is busy, this check will wait and retry automatically. No action is needed — ripping will start as soon as verification completes. You can also click “Review queued rip” below to inspect titles or start manually.'
                         : 'No MakeMKV process has claimed this saved request yet. Automatic restart recovery checks it after the startup safety pause. If it remains here, use “Review queued rip” to inspect the exact title list and start it with the required confirmation.'}</div>
                     </div>
                   )}
@@ -5306,7 +5535,7 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
               <h3 className="text-xl font-bold text-white">Pipeline Queue</h3>
               <select 
                 value={queueGroupBy}
-                onChange={(e) => setQueueGroupBy(e.target.value as any)}
+                onChange={(e) => setQueueGroupBy(e.target.value as 'status' | 'disc' | 'error' | 'folder')}
                 className="bg-[var(--bg-tertiary)] border border-[var(--border-color)] text-white rounded px-3 py-1 text-sm focus:outline-none focus:border-amber-500"
               >
                 <option value="status">Group by Status</option>
@@ -5701,6 +5930,105 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                       </div>
                     ) : item.review_code === 'play_all_aggregate_detected' ? (
                       <div className="mt-2">This unmatched file closely matches the combined runtime and size of already matched contiguous episodes. It is being preserved as a likely play-all aggregate and is excluded from the missing-episode count.</div>
+                    ) : ['provisional_content_identity_review_required', 'descriptive_extra_identity_review_required', 'movie_identification_required'].includes(item.review_code || '') ? (
+                      <div className="max-w-xl rounded-lg border border-amber-400/30 bg-amber-400/10 p-3 text-xs text-amber-100">
+                        <div className="font-semibold text-amber-50">Review required: name or confirm this title</div>
+                        <div className="mt-1">The staged rip has been verified and preserved. RipWeaver pauses here so you can confirm or rename this title before HandBrake transcoding and media library organization. No rerip is needed.</div>
+                        {(item.provisional_name || item.display_name) && (
+                          <div className="mt-3 rounded-lg border border-amber-300/40 bg-black/25 p-3 text-sm">
+                            <div className="font-semibold text-amber-50">Gemini suggested candidate for human review</div>
+                            <div className="mt-1 text-xs text-amber-100/80">
+                              Gemini analyzed the audio transcript and context and proposed: <span className="font-semibold text-white">“{item.provisional_name || item.display_name}”</span>
+                              {item.gemini_confidence !== null && item.gemini_confidence !== undefined ? ` · ${Math.round(item.gemini_confidence * 100)}% confidence` : ''}.
+                            </div>
+                            {item.match_summary && (
+                              <div className="mt-2 rounded bg-black/20 p-2 text-xs italic text-[var(--text-muted)]">
+                                “{item.match_summary}”
+                              </div>
+                            )}
+                            <div className="mt-3 flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                className="btn btn-primary text-xs"
+                                disabled={reviewingItemId === item.media_id}
+                                onClick={() => saveManualEpisodeIdentification(item, item.provisional_name || item.display_name || undefined)}
+                              >
+                                Confirm “{item.provisional_name || item.display_name}” and continue
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-secondary text-xs"
+                                onClick={() => setRenameDrafts((current) => ({ ...current, [item.media_id]: item.provisional_name || item.display_name || '' }))}
+                              >
+                                Copy to edit box
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                        <div className="mt-3 rounded border border-blue-400/30 bg-blue-500/10 p-2 text-[11px] text-blue-200">
+                          <span className="font-semibold text-blue-100">Multi-part disc tip: </span>
+                          If this title is part of a two-sided disc or multi-part movie, Plex and Jellyfin automatically join multi-part files when named with a part suffix: e.g. <span className="font-mono text-white">The Three Musketeers (1993) - pt1</span> (for Side A) and <span className="font-mono text-white">The Three Musketeers (1993) - pt2</span> (for Side B).
+                        </div>
+                        <div className="mt-3 flex flex-wrap items-center gap-2">
+                          {item.staged_source_available && (
+                            <button
+                              type="button"
+                              className="btn btn-primary text-xs"
+                              disabled={openingReviewId === item.media_id}
+                              onClick={() => playReview(item.media_id)}
+                            >
+                              {openingReviewId === item.media_id ? 'Opening staged rip…' : reviewPlaybackOpened.has(item.media_id) ? 'Open staged rip again' : 'Play staged rip for review'}
+                            </button>
+                          )}
+                          <input
+                            className="input-field min-w-80 text-xs"
+                            value={renameDrafts[item.media_id] || ''}
+                            onChange={(event) => setRenameDrafts((current) => ({ ...current, [item.media_id]: event.target.value }))}
+                            placeholder={bonusReviewModes[item.media_id] ? 'Bonus feature title' : 'e.g. The Three Musketeers (1993) - pt1'}
+                            aria-label="Reviewed filename without .mkv"
+                          />
+                          <label className="flex items-center gap-1.5 text-xs text-amber-200">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(bonusReviewModes[item.media_id])}
+                              onChange={(event) => setBonusReviewModes((current) => ({ ...current, [item.media_id]: event.target.checked }))}
+                            />
+                            Bonus content (Extras)
+                          </label>
+                          <button
+                            type="button"
+                            className="btn btn-primary text-xs"
+                            disabled={reviewingItemId === item.media_id || !renameDrafts[item.media_id]?.trim()}
+                            onClick={() => saveManualEpisodeIdentification(item)}
+                          >
+                            Save reviewed name and continue
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary text-xs"
+                            disabled={controlling}
+                            onClick={() => controlPipeline('resume', item.media_id)}
+                          >
+                            Retry item
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary text-xs"
+                            disabled={controlling}
+                            onClick={() => dismissPipelineItems([item.media_id])}
+                          >
+                            Leave out of active queue
+                          </button>
+                          <button
+                            type="button"
+                            className="btn text-xs border border-red-400/50 bg-red-500/15 text-red-100 hover:bg-red-500/25"
+                            disabled={controlling}
+                            onClick={() => deleteQueuedStagedSource(item)}
+                          >
+                            Delete staged rip permanently
+                          </button>
+                        </div>
+                      </div>
                     ) : ['special_feature_evidence_required', 'gemini_evidence_required', 'gemini_analysis_running', 'gemini_analysis_interrupted', 'gemini_analysis_failed', 'gemini_audio_evidence_insufficient', 'gemini_catalog_unavailable', 'gemini_provider_failed', 'gemini_credential_rejected', 'gemini_rate_limited', 'gemini_provider_unavailable', 'gemini_request_rejected', 'gemini_network_failed', 'gemini_response_invalid', 'gemini_series_resolution_uncertain', 'gemini_descriptive_review_required', 'special_feature_manual_assignment_required'].includes(item.review_code || '') ? (
                       <div className="max-w-md rounded-lg border border-amber-400/30 bg-amber-400/10 p-3 text-xs text-amber-100">
                         <div>This title still needs a confident identification. It remains held; unrelated titles can continue through the queue.</div>
@@ -5823,6 +6151,23 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
                             <button type="button" className="btn btn-primary text-xs" disabled={submittingSeriesRecovery === item.disc_fingerprint} onClick={() => analyzeHeldItemAsTv(item)}>Analyze as TV series</button>
                           )}
                           <button type="button" className="btn btn-secondary text-xs" disabled={reviewingItemId === item.media_id || item.review_code === 'gemini_analysis_running'} onClick={() => chooseAmbiguityResolution(item.media_id, 'gemini')}>{item.review_code === 'gemini_descriptive_review_required' ? 'Retry bonus-feature analysis' : item.review_code?.includes('failed') || item.review_code?.startsWith('gemini_') ? 'Retry local evidence and Gemini' : 'Use Gemini after local evidence'}</button>
+                          <div className="mt-2 flex w-full flex-wrap items-center gap-2">
+                            <input
+                              className="input-field min-w-72 text-xs"
+                              value={renameDrafts[item.media_id] || ''}
+                              onChange={(event) => setRenameDrafts((current) => ({ ...current, [item.media_id]: event.target.value }))}
+                              placeholder={bonusReviewModes[item.media_id] ? 'Bonus feature title' : 'Reviewed title without .mkv'}
+                              aria-label="Reviewed title without .mkv"
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-primary text-xs"
+                              disabled={reviewingItemId === item.media_id || !renameDrafts[item.media_id]?.trim()}
+                              onClick={() => saveManualEpisodeIdentification(item)}
+                            >
+                              Save reviewed name and continue
+                            </button>
+                          </div>
                           <button type="button" className="btn btn-secondary text-xs" disabled={reviewingItemId === item.media_id} onClick={() => chooseAmbiguityResolution(item.media_id, 'manual')}>Choose name manually</button>
                           <button type="button" className="btn btn-secondary text-xs" disabled={reviewingItemId === item.media_id} onClick={() => chooseAmbiguityResolution(item.media_id, 'hold')}>Leave on hold</button>
                           <button type="button" className="btn btn-secondary text-xs" disabled={controlling} onClick={() => dismissPipelineItems([item.media_id])}>Remove from queue — keep staged rip</button>
@@ -6522,27 +6867,55 @@ Enter content hint (tv, movie, extras) or leave blank for unknown:`);
             </div>
           )}
 
-          {(preview.skipped_titles ?? []).length > 0 && (
-            <div className="rounded-xl border border-amber-400/40 bg-amber-500/10 p-4">
-              <div className="font-bold text-amber-100">Titles remembered as skipped</div>
-              <div className="mt-1 text-sm text-amber-100/75">
-                These exact fingerprint/title combinations are excluded because of an explicit saved decision, such as removable content or a repeatedly unreadable title.
-              </div>
-              <div className="mt-3 space-y-2">
-                {preview.skipped_titles.map((skipped) => (
-                  <div key={`${skipped.disc_fingerprint}-${skipped.title_index}`} className="flex flex-wrap items-center justify-between gap-3 rounded border border-amber-300/25 bg-black/15 p-3">
-                    <div>
-                      <div className="font-semibold text-amber-50">Title {skipped.title_index} · {skipped.reason.replaceAll('_', ' ')}</div>
-                      <div className="mt-1 text-xs text-amber-100/70">It will not be sent to MakeMKV while this saved decision remains active.</div>
+          {(() => {
+            const allSkipped = preview.skipped_titles ?? [];
+            const isShortSkip = (reason: string) =>
+              reason === 'short_title_auto_deleted' || reason === 'reviewed_short_title';
+            const autoShort = allSkipped.filter((item) => isShortSkip(item.reason));
+            const otherSkipped = allSkipped.filter((item) => !isShortSkip(item.reason));
+            return (
+              <>
+                {otherSkipped.length > 0 && (
+                  <div className="rounded-xl border border-amber-400/40 bg-amber-500/10 p-4">
+                    <div className="font-bold text-amber-100">Titles remembered as skipped</div>
+                    <div className="mt-1 text-sm text-amber-100/75">
+                      These exact fingerprint/title combinations are excluded because of an explicit saved decision, such as removable content or a repeatedly unreadable title.
                     </div>
-                    <button type="button" className="btn btn-secondary text-xs" disabled={controlling} onClick={() => restoreSkippedDiscTitle(skipped)}>
-                      Restore title to future rips
-                    </button>
+                    <div className="mt-3 space-y-2">
+                      {otherSkipped.map((skipped) => (
+                        <div key={`${skipped.disc_fingerprint}-${skipped.title_index}`} className="flex flex-wrap items-center justify-between gap-3 rounded border border-amber-300/25 bg-black/15 p-3">
+                          <div>
+                            <div className="font-semibold text-amber-50">Title {skipped.title_index} · {skipped.reason.replaceAll('_', ' ')}</div>
+                            <div className="mt-1 text-xs text-amber-100/70">It will not be sent to MakeMKV while this saved decision remains active.</div>
+                          </div>
+                          <button type="button" className="btn btn-secondary text-xs" disabled={controlling} onClick={() => restoreSkippedDiscTitle(skipped)}>
+                            Restore title to future rips
+                          </button>
+                        </div>
+                      ))}
+                    </div>
                   </div>
-                ))}
-              </div>
-            </div>
-          )}
+                )}
+                {autoShort.length > 0 && (
+                  <details className="rounded-lg border border-[var(--border-color)] bg-black/15 px-3 py-2 text-xs text-[var(--text-muted)]">
+                    <summary className="cursor-pointer select-none font-medium text-white/80 hover:text-white">
+                      {autoShort.length} short {autoShort.length === 1 ? 'title' : 'titles'} {autoShort.every((item) => item.reason === 'short_title_auto_deleted') ? '(< 60s) automatically removed' : 'removed / skipped'}
+                    </summary>
+                    <div className="mt-2 space-y-2">
+                      <p>These clips were short non-feature titles (auto-deleted under 60s or reviewed and removed) and are excluded from future rips. Restore an individual title only if you want to include it in a future rip.</p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {autoShort.map((skipped) => (
+                          <button key={`${skipped.disc_fingerprint}-${skipped.title_index}`} type="button" className="btn btn-secondary text-xs py-1 px-2" disabled={controlling} onClick={() => restoreSkippedDiscTitle(skipped)}>
+                            Restore title {skipped.title_index}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </details>
+                )}
+              </>
+            );
+          })()}
 
           {preview.skipped_discs.length > 0 && (
             <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4">

@@ -488,12 +488,30 @@ class IdentifyStageAdapter:
             year = context.get("special_feature_library_year")
             feature_title = _safe_feature_component(assignment.get("matched_title"))
             if media_kind == "movie":
-                movie_name = (
-                    f"{feature_title} ({year})"
-                    if isinstance(year, int) and not isinstance(year, bool)
-                    else feature_title
+                part_match = re.search(
+                    r"(\s+-\s+(?:pt|part|cd|disc)\s*\d+)$",
+                    feature_title,
+                    flags=re.IGNORECASE,
                 )
-                relative = Path(movie_name) / f"{movie_name}.mkv"
+                if part_match:
+                    base = feature_title[: part_match.start()].strip()
+                    part_suffix = part_match.group(1)
+                else:
+                    base = feature_title.strip()
+                    part_suffix = ""
+
+                if (
+                    isinstance(year, int)
+                    and not isinstance(year, bool)
+                    and f"({year})" not in base
+                ):
+                    movie_base = f"{base} ({year})"
+                else:
+                    movie_base = base
+
+                movie_name = f"{movie_base}{part_suffix}"
+                movie_folder = movie_base
+                relative = Path(movie_folder) / f"{movie_name}.mkv"
                 identification = [
                     assignment.get("identification_method")
                     or "gemini-descriptive-movie"
@@ -524,6 +542,11 @@ class IdentifyStageAdapter:
                     "confidence": assignment.get("gemini_confidence", 1.0),
                     "episode_id": None,
                     "library_kind": "tv" if tv_library else "movie",
+                    "family_main_feature": (
+                        media_kind == "movie"
+                        and not tv_library
+                        and not bool(assignment.get("provisional_match"))
+                    ),
                     "library_relative": relative.as_posix(),
                     "identification_order": identification,
                     "handbrake_profile_id": context.get("handbrake_profile_id"),
@@ -778,6 +801,7 @@ class TranscodeStageAdapter:
         movie_library_root: Path | None = None,
         allow_version_coexistence: bool = False,
         timeout_seconds: int = 21600,
+        retain_original_media_ids: frozenset[str] = frozenset(),
     ):
         self.handbrake = handbrake.resolve()
         self.ffprobe = ffprobe.resolve()
@@ -796,6 +820,7 @@ class TranscodeStageAdapter:
         )
         self.allow_version_coexistence = allow_version_coexistence
         self.timeout_seconds = timeout_seconds
+        self.retain_original_media_ids = retain_original_media_ids
 
     def _preflight_library_collision(
         self, payload: dict[str, Any], relative: PurePosixPath
@@ -977,6 +1002,9 @@ class TranscodeStageAdapter:
                 "encoded_size_bytes": result.output_bytes,
                 "original_source_path": str(source),
                 "original_source_size_bytes": source.stat().st_size,
+                "retain_family_original": (
+                    item.media_id in self.retain_original_media_ids
+                ),
                 "library_relative": relative.as_posix(),
                 "episode_id": payload.get("episode_id"),
                 "library_kind": payload.get("library_kind"),
@@ -1038,7 +1066,9 @@ class OrganizeStageAdapter:
             raise PipelineQueueError("Library root is unavailable")
         try:
             resolution_label = jellyfin_resolution_label(
-                payload.get("encoded_height"), payload.get("encoded_field_order")
+                payload.get("encoded_height"),
+                payload.get("encoded_field_order"),
+                width=payload.get("encoded_width"),
             )
             relative = add_jellyfin_version_label(relative, resolution_label)
         except OrganizationPlanError as exc:
@@ -1064,10 +1094,14 @@ class OrganizeStageAdapter:
         original_source = None
         original_size = None
         original_source_unavailable = False
-        if self.deletion_staging_root is not None and {
-            "original_source_path",
-            "original_source_size_bytes",
-        }.issubset(payload):
+        if (
+            self.deletion_staging_root is not None
+            and payload.get("retain_family_original") is not True
+            and {
+                "original_source_path",
+                "original_source_size_bytes",
+            }.issubset(payload)
+        ):
             try:
                 original_source = Path(str(payload["original_source_path"])).resolve()
                 original_size = int(payload["original_source_size_bytes"])

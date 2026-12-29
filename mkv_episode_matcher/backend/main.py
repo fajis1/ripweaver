@@ -15,6 +15,7 @@ from mkv_episode_matcher.backend.dependencies import (
     get_catalogue_contribution_store,
     get_drive_watcher,
     get_engine,
+    get_family_plan_store,
     get_orchestration_store,
     get_pipeline_contract_root,
     get_pipeline_queue_store,
@@ -25,9 +26,12 @@ from mkv_episode_matcher.backend.downstream_worker import (
     DownstreamWorker,
     downstream_processing_enabled,
 )
+from mkv_episode_matcher.backend.family_scan import FamilyScanWorker
 from mkv_episode_matcher.backend.routers import (
     acquisition,
     catalogue,
+    family,
+    join,
     match,
     rip,
     scan,
@@ -55,6 +59,7 @@ from mkv_episode_matcher.pipeline_queue import (
 )
 
 _downstream_worker: DownstreamWorker | None = None
+_family_scan_worker: FamilyScanWorker | None = None
 _catalogue_contribution_worker: CatalogueContributionWorker | None = None
 _transcode_sweeper_thread: threading.Thread | None = None
 UVICORN_GRACEFUL_SHUTDOWN_SECONDS = 15
@@ -148,7 +153,9 @@ def _start_catalogue_contribution_worker() -> None:
         logger.info("Automatic catalogue contribution worker remained held")
         return
     _catalogue_contribution_worker = CatalogueContributionWorker(
-        get_catalogue_contribution_store(), get_pipeline_queue_store()
+        get_catalogue_contribution_store(),
+        get_pipeline_queue_store(),
+        family_plan_store=get_family_plan_store(),
     )
     _catalogue_contribution_worker.start()
 
@@ -241,6 +248,8 @@ app.include_router(system.router)
 app.include_router(catalogue.router)
 app.include_router(rip.router)
 app.include_router(acquisition.router)
+app.include_router(family.router)
+app.include_router(join.router)
 app.include_router(triage.router)
 
 
@@ -339,6 +348,10 @@ async def startup_event():
     # then applies a one-minute safety grace period before processing resumes.
     pipeline_store = get_pipeline_queue_store()
     _reconcile_downstream_at_startup(pipeline_store)
+    get_orchestration_store().reconcile_family_scans()
+    global _family_scan_worker
+    _family_scan_worker = FamilyScanWorker(get_orchestration_store(), pipeline_store)
+    _family_scan_worker.start()
     _arm_startup_queue_resume(config, pipeline_store)
     if start_windows_drive_events():
         logger.info("Windows optical-drive event watcher attached")
@@ -425,8 +438,11 @@ async def startup_event():
 
 @app.on_event("shutdown")
 async def shutdown_event():
-    global _catalogue_contribution_worker, _downstream_worker, _transcode_sweeper_thread
+    global _catalogue_contribution_worker, _downstream_worker, _family_scan_worker, _transcode_sweeper_thread
     cancel_startup_queue_resume()
+    if _family_scan_worker is not None:
+        _family_scan_worker.stop()
+        _family_scan_worker = None
     if _catalogue_contribution_worker is not None:
         _catalogue_contribution_worker.stop()
         _catalogue_contribution_worker = None
