@@ -34,6 +34,8 @@ from mkv_episode_matcher.media.handbrake import (
     HandBrakeError,
     HandBrakeJob,
     HandBrakeProfile,
+    _bitrate_for_profile,
+    _bitrate_for_source_height,
     _configured_audio_layouts,
     _quality_for_profile,
     _quality_for_source_height,
@@ -92,7 +94,12 @@ def _ffmpeg_thread_flags(render_threads: int) -> tuple[list[str], list[str]]:
         raise FamilyFilterError("Render threads must be between 0 (auto) and 64")
     filter_threads = 0 if render_threads == 0 else max(1, render_threads // 2)
     return (
-        ["-threads", str(render_threads), "-filter_complex_threads", str(filter_threads)],
+        [
+            "-threads",
+            str(render_threads),
+            "-filter_complex_threads",
+            str(filter_threads),
+        ],
         ["-threads", str(render_threads)],
     )
 
@@ -123,9 +130,7 @@ def _parse_positive_float(raw: str) -> float | None:
     return value if value > 0 else None
 
 
-def _parse_ffmpeg_telemetry(
-    line: str, state: dict[str, float | None]
-) -> int | None:
+def _parse_ffmpeg_telemetry(line: str, state: dict[str, float | None]) -> int | None:
     us = _parse_ffmpeg_progress_us(line)
     if us is not None:
         return us
@@ -470,9 +475,7 @@ def _join_transition_segments(
             f"{cur_v}{next_v}xfade=transition=fade:duration={d_s:.3f}"
             f":offset={offset_s:.3f},settb=1/90000{out_v}"
         )
-        graph.append(
-            f"{cur_a}{next_a}acrossfade=d={d_s:.3f}:c1=qsin:c2=qsin{out_a}"
-        )
+        graph.append(f"{cur_a}{next_a}acrossfade=d={d_s:.3f}:c1=qsin:c2=qsin{out_a}")
         running_ms = running_ms + seg_len - junction.duration_ms
         cur_v = out_v
         cur_a = out_a
@@ -1117,6 +1120,46 @@ def _encoder_table(
     }
 
 
+def _vbr_encoder_table(
+    bitrate_kbps: int, preset: str, pix: str | None
+) -> dict[str, tuple[list[str], str, str]]:
+    sdr_or_10 = pix if pix in ("yuv420p", "yuv420p10le") else "yuv420p"
+    maxrate = round(bitrate_kbps * 1.5)
+    bufsize = bitrate_kbps * 2
+    common = [
+        "-b:v",
+        f"{bitrate_kbps}k",
+        "-maxrate",
+        f"{maxrate}k",
+        "-bufsize",
+        f"{bufsize}k",
+    ]
+    amf = ["-rc", "vbr_peak", *common, "-quality", preset]
+    nvenc = ["-rc", "vbr", *common, "-preset", _NVENC_PRESETS.get(preset, "p4")]
+    qsv = [*common, "-preset", _QSV_PRESETS.get(preset, "medium")]
+    cpu = [*common, "-preset", preset]
+    return {
+        "vce_h265": (["-c:v", "hevc_amf", *amf], "hevc", "yuv420p"),
+        "vce_h265_10bit": (
+            ["-c:v", "hevc_amf", "-profile", "main10", "-bitdepth", "10", *amf],
+            "hevc",
+            "p010le",
+        ),
+        "vce_h264": (["-c:v", "h264_amf", *amf], "h264", "yuv420p"),
+        "nvenc_h265": (
+            ["-c:v", "hevc_nvenc", *nvenc],
+            "hevc",
+            pix if pix in ("yuv420p", "p010le") else "yuv420p",
+        ),
+        "nvenc_h264": (["-c:v", "h264_nvenc", *nvenc], "h264", "yuv420p"),
+        "qsv_h265": (["-c:v", "hevc_qsv", *qsv], "hevc", "yuv420p"),
+        "qsv_h264": (["-c:v", "h264_qsv", *qsv], "h264", "yuv420p"),
+        "x265": (["-c:v", "libx265", *cpu], "hevc", sdr_or_10),
+        "x264": (["-c:v", "libx264", *cpu], "h264", "yuv420p"),
+        "svt_av1": (["-c:v", "libsvtav1", *cpu], "av1", sdr_or_10),
+    }
+
+
 def _is_hdr(video: dict) -> bool:
     return (
         video.get("color_transfer") in _HDR_TRANSFERS
@@ -1130,14 +1173,24 @@ def _ffmpeg_video_options_for_profile(
 ) -> tuple[list[str], str, int | None]:
     """Translate a RipWeaver HandBrake profile to FFmpeg video options."""
     height = int(video["height"])
-    quality = round(
-        _quality_for_source_height(profile, height)
-        if profile.resolution_policy == "source"
-        else _quality_for_profile(profile)
-    )
-    entry = _encoder_table(
-        str(quality), profile.encoder_preset, video.get("pix_fmt")
-    ).get(profile.encoder)
+    if profile.rate_control == "vbr":
+        bitrate = (
+            _bitrate_for_source_height(profile, height)
+            if profile.resolution_policy == "source"
+            else _bitrate_for_profile(profile)
+        )
+        entry = _vbr_encoder_table(
+            bitrate, profile.encoder_preset, video.get("pix_fmt")
+        ).get(profile.encoder)
+    else:
+        quality = round(
+            _quality_for_source_height(profile, height)
+            if profile.resolution_policy == "source"
+            else _quality_for_profile(profile)
+        )
+        entry = _encoder_table(
+            str(quality), profile.encoder_preset, video.get("pix_fmt")
+        ).get(profile.encoder)
     if entry is None:
         raise FamilyFilterError("This HandBrake encoder has no single-pass equivalent")
     options, codec, pix_fmt = entry

@@ -158,7 +158,9 @@ interface RenderProfileOption {
   built_in: boolean;
   encoder: string;
   encoder_preset: string;
+  rate_control?: 'quality' | 'vbr';
   effective_quality: number;
+  effective_bitrate_kbps?: number;
   selective_decomb: boolean;
   nlmeans_preset: 'ultralight' | 'light' | 'medium' | 'strong' | null;
   nlmeans_tune: 'none' | 'film' | 'grain' | 'highmotion' | 'animation' | 'tape' | 'sprite';
@@ -3216,7 +3218,16 @@ function FamilyEditorView() {
             <span>Mutes: <strong className="text-amber-300">{detail.session.mute_count}</strong> ({(detail.session.total_muted_ms / 1000).toFixed(1)}s)</span>
             <span>Skips: <strong className="text-rose-300">{detail.session.skip_count}</strong> ({(detail.session.total_removed_ms / 1000).toFixed(1)}s)</span>
             {activeProfile && (
-              <span>Output: <strong className="text-white">{activeProfile.encoder} · Q{activeProfile.effective_quality}</strong> ({activeProfile.encoder_preset})</span>
+              <span>
+                Output:{' '}
+                <strong className="text-white">
+                  {activeProfile.encoder} ·{' '}
+                  {activeProfile.rate_control === 'vbr' && activeProfile.effective_bitrate_kbps
+                    ? `VBR ${activeProfile.effective_bitrate_kbps} kbps`
+                    : `Q${activeProfile.effective_quality}`}
+                </strong>{' '}
+                ({activeProfile.encoder_preset})
+              </span>
             )}
             {isStandalone && (
               <span>Video: <strong className="text-white">{detail.session.skip_count > 0 ? (selectedPreset === '__lossless__' ? 'FFV1 lossless re-encode' : 'H.264 compatible re-encode') : 'Stream copy (no video re-encode)'}</strong></span>
@@ -3357,7 +3368,11 @@ function FamilyEditorView() {
                 <optgroup label="RipWeaver HandBrake Profiles">
                   {renderOptions.profiles.map((prof) => (
                     <option key={prof.profile_id} value={prof.profile_id}>
-                      {prof.display_name} ({prof.encoder}, Q{prof.effective_quality})
+                      {prof.display_name} ({prof.encoder},{' '}
+                      {prof.rate_control === 'vbr' && prof.effective_bitrate_kbps
+                        ? `VBR ${prof.effective_bitrate_kbps} kbps`
+                        : `Q${prof.effective_quality}`}
+                      )
                       {prof.profile_id === renderOptions.default_handbrake_profile_id ? ' — default' : ''}
                     </option>
                   ))}

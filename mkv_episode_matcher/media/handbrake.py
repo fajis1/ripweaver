@@ -91,6 +91,9 @@ _NLMEANS_TUNES = {
     "sprite",
 }
 _CONTENT_KINDS = {"unknown", "live_action", "animation"}
+_RATE_CONTROL_MODES = {"quality", "vbr"}
+_MIN_VIDEO_BITRATE_KBPS = 250
+_MAX_VIDEO_BITRATE_KBPS = 100_000
 _AUDIO_PREFERENCES = {
     "default": None,
     "stereo": 2,
@@ -144,11 +147,17 @@ class HandBrakeProfile:
 
     encoder: str = "vce_h265"
     encoder_preset: str = "quality"
+    rate_control: str = "quality"
     quality: float = 26.0
     quality_480p: float = 26.0
     quality_720p: float = 25.0
     quality_1080p: float = 24.0
     quality_2160p: float = 22.0
+    bitrate_kbps: int = 4000
+    bitrate_480p_kbps: int = 1800
+    bitrate_720p_kbps: int = 3000
+    bitrate_1080p_kbps: int = 5000
+    bitrate_2160p_kbps: int = 14000
     selective_decomb: bool = True
     content_kind: str = "unknown"
     nlmeans_preset: str | None = None
@@ -386,12 +395,33 @@ def _validate_audio_profile(profile: HandBrakeProfile) -> None:
         raise HandBrakeError("Audio layout bitrate is outside safe bounds")
 
 
+def _validate_rate_control(profile: HandBrakeProfile) -> None:
+    if profile.rate_control not in _RATE_CONTROL_MODES:
+        raise HandBrakeError("Unsupported rate control mode")
+    for bitrate in (
+        profile.bitrate_kbps,
+        profile.bitrate_480p_kbps,
+        profile.bitrate_720p_kbps,
+        profile.bitrate_1080p_kbps,
+        profile.bitrate_2160p_kbps,
+    ):
+        if (
+            isinstance(bitrate, bool)
+            or not isinstance(bitrate, int)
+            or not _MIN_VIDEO_BITRATE_KBPS <= bitrate <= _MAX_VIDEO_BITRATE_KBPS
+        ):
+            raise HandBrakeError(
+                "Video VBR bitrate must be between 250 and 100000 kbps"
+            )
+
+
 def _validate_profile(profile: HandBrakeProfile) -> None:
     presets = _ENCODER_PRESETS.get(profile.encoder)
     if presets is None:
         raise HandBrakeError("Unsupported HandBrake video encoder")
     if profile.encoder_preset not in presets:
         raise HandBrakeError("Unsupported preset for the selected video encoder")
+    _validate_rate_control(profile)
     if any(
         not 0 <= quality <= 51
         for quality in (
@@ -539,6 +569,28 @@ def _quality_for_source_height(profile: HandBrakeProfile, height: int | None) ->
     return profile.quality_2160p
 
 
+def _bitrate_for_profile(profile: HandBrakeProfile) -> int:
+    return {
+        "source": profile.bitrate_kbps,
+        "480p": profile.bitrate_480p_kbps,
+        "720p": profile.bitrate_720p_kbps,
+        "1080p": profile.bitrate_1080p_kbps,
+        "2160p": profile.bitrate_2160p_kbps,
+    }[profile.resolution_policy]
+
+
+def _bitrate_for_source_height(profile: HandBrakeProfile, height: int | None) -> int:
+    if height is None:
+        return profile.bitrate_kbps
+    if height <= 480:
+        return profile.bitrate_480p_kbps
+    if height <= 720:
+        return profile.bitrate_720p_kbps
+    if height <= 1080:
+        return profile.bitrate_1080p_kbps
+    return profile.bitrate_2160p_kbps
+
+
 def build_handbrake_command(
     executable: Path,
     job: HandBrakeJob,
@@ -559,6 +611,25 @@ def build_handbrake_command(
     audio_tracks, audio_encoders, audio_mixdowns, audio_bitrates = _audio_options(
         profile, source_audio_track_count, audio_track_indices
     )
+    rate_args = (
+        (
+            "--vb",
+            str(
+                _bitrate_for_source_height(profile, source_height)
+                if profile.resolution_policy == "source"
+                else _bitrate_for_profile(profile)
+            ),
+        )
+        if profile.rate_control == "vbr"
+        else (
+            "--quality",
+            str(
+                _quality_for_source_height(profile, source_height)
+                if profile.resolution_policy == "source"
+                else _quality_for_profile(profile)
+            ),
+        )
+    )
     command = [
         str(executable.resolve()),
         "--input",
@@ -571,12 +642,7 @@ def build_handbrake_command(
         profile.encoder,
         "--encoder-preset",
         profile.encoder_preset,
-        "--quality",
-        str(
-            _quality_for_source_height(profile, source_height)
-            if profile.resolution_policy == "source"
-            else _quality_for_profile(profile)
-        ),
+        *rate_args,
         *_video_options(profile),
         "--audio",
         audio_tracks,

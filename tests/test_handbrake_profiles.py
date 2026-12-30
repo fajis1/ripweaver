@@ -118,3 +118,46 @@ def test_default_profile_selection_rejects_unknown_profile(tmp_path, monkeypatch
     assert exc_info.value.detail == (
         "Default HandBrake profile was not saved (HandBrakeProfileStoreError)"
     )
+
+
+def test_vbr_profile_round_trip_and_legacy_defaults(tmp_path):
+    path = tmp_path / "profiles.json"
+    store = HandBrakeProfileStore(path)
+    saved = rip.save_handbrake_profile(
+        rip.SaveHandBrakeProfileRequest(
+            profile_id="vbr-amd",
+            display_name="AMD VBR",
+            profile=rip.HandBrakeProfileInput(
+                encoder="vce_h265",
+                encoder_preset="quality",
+                rate_control="vbr",
+                quality=24,
+                bitrate_480p_kbps=1900,
+                bitrate_720p_kbps=3200,
+                bitrate_1080p_kbps=5500,
+                bitrate_2160p_kbps=15000,
+            ),
+        ),
+        store,
+    )
+    assert saved["profile"]["rate_control"] == "vbr"
+    assert saved["profile"]["bitrate_1080p_kbps"] == 5500
+
+    # Legacy JSON entry lacking rate_control / bitrate fields still loads cleanly.
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    for key in (
+        "rate_control",
+        "bitrate_kbps",
+        "bitrate_480p_kbps",
+        "bitrate_720p_kbps",
+        "bitrate_1080p_kbps",
+        "bitrate_2160p_kbps",
+    ):
+        raw[0]["profile"].pop(key, None)
+    legacy_path = tmp_path / "legacy-profiles.json"
+    legacy_path.write_text(json.dumps(raw), encoding="utf-8")
+    loaded = {
+        item.profile_id: item for item in HandBrakeProfileStore(legacy_path).list()
+    }
+    assert loaded["vbr-amd"].profile.rate_control == "quality"
+    assert loaded["vbr-amd"].profile.bitrate_1080p_kbps == 5000

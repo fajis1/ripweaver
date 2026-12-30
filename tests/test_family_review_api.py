@@ -1828,3 +1828,113 @@ def test_render_options_uses_pipeline_history_and_existing_folder_without_leakin
     assert opts["suggested_year"] == ""
     assert opts["matched_existing_folder"] == "Transformers - Dark of the Moon"
     assert str(tmp_path) not in json.dumps(opts)
+
+
+def test_ffmpeg_video_options_for_vbr_profile_and_render_options(tmp_path):
+    from types import SimpleNamespace
+
+    from mkv_episode_matcher.backend import family_review_store as frs
+    from mkv_episode_matcher.media.family_render import (
+        _ffmpeg_video_options_for_profile,
+    )
+    from mkv_episode_matcher.media.handbrake import HandBrakeProfile
+    from mkv_episode_matcher.media.handbrake_profiles import (
+        HandBrakeProfileStore,
+        StoredHandBrakeProfile,
+    )
+
+    amd_vbr = HandBrakeProfile(
+        encoder="vce_h265",
+        encoder_preset="quality",
+        rate_control="vbr",
+        bitrate_480p_kbps=1800,
+        bitrate_720p_kbps=3000,
+        bitrate_1080p_kbps=5000,
+        bitrate_2160p_kbps=14000,
+    )
+    opts_amd, codec_amd, scale_amd = _ffmpeg_video_options_for_profile(
+        {"height": 1080, "pix_fmt": "yuv420p"}, amd_vbr
+    )
+    assert codec_amd == "hevc"
+    assert scale_amd is None
+    assert opts_amd[:10] == [
+        "-c:v",
+        "hevc_amf",
+        "-rc",
+        "vbr_peak",
+        "-b:v",
+        "5000k",
+        "-maxrate",
+        "7500k",
+        "-bufsize",
+        "10000k",
+    ]
+    assert "-qvbr_quality_level" not in opts_amd
+
+    x264_vbr = HandBrakeProfile(
+        encoder="x264",
+        encoder_preset="medium",
+        rate_control="vbr",
+        bitrate_480p_kbps=1800,
+    )
+    opts_x264, codec_x264, _ = _ffmpeg_video_options_for_profile(
+        {"height": 480, "pix_fmt": "yuv420p"}, x264_vbr
+    )
+    assert codec_x264 == "h264"
+    assert opts_x264[:8] == [
+        "-c:v",
+        "libx264",
+        "-b:v",
+        "1800k",
+        "-maxrate",
+        "2700k",
+        "-bufsize",
+        "3600k",
+    ]
+
+    store = _make_store(tmp_path)
+    words_path, evidence_path, meta_path, _ = _write_fixtures(tmp_path)
+    opened = store.open_local_session(
+        label="VBR Movie (2020)",
+        words_path=words_path,
+        evidence_path=evidence_path,
+        metadata_path=meta_path,
+        source_path=None,
+        ffprobe=None,
+    )
+
+    class FakeProfiles(HandBrakeProfileStore):
+        def __init__(self):
+            pass
+
+        def list(self):
+            return (StoredHandBrakeProfile("amd-vbr", "AMD VBR", False, amd_vbr),)
+
+    cfg = SimpleNamespace(
+        default_handbrake_profile="amd-vbr",
+        default_handbrake_profile_480p=None,
+        default_handbrake_profile_720p=None,
+        default_handbrake_profile_1080p=None,
+        default_handbrake_profile_2160p=None,
+        jellyfin_movie_root=None,
+        jellyfin_tv_root=None,
+    )
+    orig_probe = frs._probe
+    try:
+        frs._probe = lambda _exe, _p: {
+            "streams": [
+                {"codec_type": "video", "height": 1080, "field_order": "progressive"}
+            ]
+        }
+        res = store.get_render_options(
+            opened["session_id"],
+            ffprobe=Path("ffprobe"),
+            config=cfg,
+            profile_store=FakeProfiles(),
+            handbrake_available=True,
+        )
+    finally:
+        frs._probe = orig_probe
+
+    assert res["profiles"][0]["rate_control"] == "vbr"
+    assert res["profiles"][0]["effective_bitrate_kbps"] == 4000

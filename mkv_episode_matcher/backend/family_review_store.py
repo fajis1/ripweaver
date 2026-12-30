@@ -55,6 +55,8 @@ from mkv_episode_matcher.media.family_setup import tool_environment
 from mkv_episode_matcher.media.family_words import WordTimeline, WordTiming
 from mkv_episode_matcher.media.handbrake import (
     HandBrakeProfile,
+    _bitrate_for_profile,
+    _bitrate_for_source_height,
     _quality_for_profile,
     _quality_for_source_height,
 )
@@ -115,6 +117,12 @@ def _effective_quality(profile: HandBrakeProfile, height: int | None) -> float:
     if profile.resolution_policy == "source":
         return _quality_for_source_height(profile, height)
     return _quality_for_profile(profile)
+
+
+def _effective_bitrate(profile: HandBrakeProfile, height: int | None) -> int:
+    if profile.resolution_policy == "source":
+        return _bitrate_for_source_height(profile, height)
+    return _bitrate_for_profile(profile)
 
 
 def _probe_video_shape(ffprobe: Path | None, source_raw: str | None) -> tuple:
@@ -3804,7 +3812,9 @@ class FamilyReviewStore:
                     "built_in": item.built_in,
                     "encoder": item.profile.encoder,
                     "encoder_preset": item.profile.encoder_preset,
+                    "rate_control": item.profile.rate_control,
                     "effective_quality": _effective_quality(item.profile, height),
+                    "effective_bitrate_kbps": _effective_bitrate(item.profile, height),
                     "selective_decomb": item.profile.selective_decomb,
                     "nlmeans_preset": item.profile.nlmeans_preset,
                     "nlmeans_tune": item.profile.nlmeans_tune,

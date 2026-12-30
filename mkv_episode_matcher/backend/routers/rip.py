@@ -895,11 +895,17 @@ class PipelineSettingsRequest(BaseModel):
 class HandBrakeProfileInput(BaseModel):
     encoder: str
     encoder_preset: str
+    rate_control: str = Field(default="quality", pattern=r"^(quality|vbr)$")
     quality: float = Field(ge=0, le=51)
     quality_480p: float = Field(default=26, ge=0, le=51)
     quality_720p: float = Field(default=25, ge=0, le=51)
     quality_1080p: float = Field(default=24, ge=0, le=51)
     quality_2160p: float = Field(default=22, ge=0, le=51)
+    bitrate_kbps: int = Field(default=4000, ge=250, le=100_000)
+    bitrate_480p_kbps: int = Field(default=1800, ge=250, le=100_000)
+    bitrate_720p_kbps: int = Field(default=3000, ge=250, le=100_000)
+    bitrate_1080p_kbps: int = Field(default=5000, ge=250, le=100_000)
+    bitrate_2160p_kbps: int = Field(default=14000, ge=250, le=100_000)
     selective_decomb: bool = True
     content_kind: str = "unknown"
     nlmeans_preset: str | None = None

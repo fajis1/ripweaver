@@ -203,11 +203,17 @@ interface StoredProfile {
     profile: {
         encoder: string;
         encoder_preset: string;
+        rate_control?: 'quality' | 'vbr';
         quality: number;
         quality_480p: number;
         quality_720p: number;
         quality_1080p: number;
         quality_2160p: number;
+        bitrate_kbps?: number;
+        bitrate_480p_kbps?: number;
+        bitrate_720p_kbps?: number;
+        bitrate_1080p_kbps?: number;
+        bitrate_2160p_kbps?: number;
         selective_decomb: boolean;
         content_kind: string;
         nlmeans_preset: string | null;
@@ -464,7 +470,8 @@ const SettingsView: React.FC<SettingsViewProps> = ({
     };
     const savedConfig = useRef('');
     const [profileDraft, setProfileDraft] = useState({
-        profile_id: '', display_name: '', encoder: 'vce_h265', encoder_preset: 'quality', quality: 24, quality_480p: 26, quality_720p: 25, quality_1080p: 24, quality_2160p: 22,
+        profile_id: '', display_name: '', encoder: 'vce_h265', encoder_preset: 'quality', rate_control: 'quality' as 'quality' | 'vbr', quality: 24, quality_480p: 26, quality_720p: 25, quality_1080p: 24, quality_2160p: 22,
+        bitrate_kbps: 4000, bitrate_480p_kbps: 1800, bitrate_720p_kbps: 3000, bitrate_1080p_kbps: 5000, bitrate_2160p_kbps: 14000,
         selective_decomb: true, content_kind: 'unknown', nlmeans_preset: '', nlmeans_tune: 'none',
         audio_preference: 'default', audio_primary_layout: 'stereo', audio_secondary_layout: 'highest', audio_default_language: 'default', audio_language: 'default', audio_selection: 'all_matching', additional_audio: 'selected_only', subtitle_language: 'eng', subtitle_selection: 'all_matching', subtitle_default: 'none', resolution_policy: 'source', frame_rate_policy: 'source', compatibility_audio_bitrate: 256, audio_bitrate_stereo: 256, audio_bitrate_2_1: 320, audio_bitrate_5_1: 512, audio_bitrate_7_1: 640, stereo_first: true, retain_subtitles: true,
     });
@@ -564,6 +571,12 @@ const SettingsView: React.FC<SettingsViewProps> = ({
     const editProfile = (item: StoredProfile, duplicate: boolean) => {
         setProfileDraft({
             ...item.profile,
+            rate_control: item.profile.rate_control === 'vbr' ? 'vbr' : 'quality',
+            bitrate_kbps: item.profile.bitrate_kbps ?? 4000,
+            bitrate_480p_kbps: item.profile.bitrate_480p_kbps ?? 1800,
+            bitrate_720p_kbps: item.profile.bitrate_720p_kbps ?? 3000,
+            bitrate_1080p_kbps: item.profile.bitrate_1080p_kbps ?? 5000,
+            bitrate_2160p_kbps: item.profile.bitrate_2160p_kbps ?? 14000,
             audio_primary_layout: item.profile.audio_primary_layout || (item.profile.stereo_first ? 'stereo' : item.profile.audio_preference),
             audio_secondary_layout: item.profile.audio_secondary_layout || (item.profile.stereo_first ? item.profile.audio_preference : 'stereo'),
             audio_bitrate_stereo: item.profile.audio_bitrate_stereo ?? 256,
@@ -623,11 +636,17 @@ const SettingsView: React.FC<SettingsViewProps> = ({
                 profile: {
                     encoder: profileDraft.encoder,
                     encoder_preset: profileDraft.encoder_preset,
+                    rate_control: profileDraft.rate_control,
                     quality: profileDraft.quality,
                     quality_480p: profileDraft.quality_480p,
                     quality_720p: profileDraft.quality_720p,
                     quality_1080p: profileDraft.quality_1080p,
                     quality_2160p: profileDraft.quality_2160p,
+                    bitrate_kbps: profileDraft.bitrate_kbps,
+                    bitrate_480p_kbps: profileDraft.bitrate_480p_kbps,
+                    bitrate_720p_kbps: profileDraft.bitrate_720p_kbps,
+                    bitrate_1080p_kbps: profileDraft.bitrate_1080p_kbps,
+                    bitrate_2160p_kbps: profileDraft.bitrate_2160p_kbps,
                     selective_decomb: profileDraft.selective_decomb,
                     content_kind: profileDraft.content_kind,
                     nlmeans_preset: profileDraft.nlmeans_preset || null,
@@ -2185,7 +2204,7 @@ const SettingsView: React.FC<SettingsViewProps> = ({
                             return <div key={item.profile_id} className={`rounded-lg border p-3 ${isDefault ? 'border-green-400/60 bg-green-500/10' : 'border-[var(--border-color)]'}`}>
                                 <label className="flex cursor-pointer items-start gap-3">
                                     <input type="radio" name="default-handbrake-profile" className="mt-1" checked={isDefault} onChange={() => void chooseDefaultProfile(item)} />
-                                    <span className="min-w-0"><span className="font-semibold text-white">{item.display_name}</span>{isDefault && <span className="ml-2 rounded-full bg-green-500/20 px-2 py-1 text-[10px] font-bold uppercase text-green-200">Current default</span>}<span className="block text-xs text-[var(--text-muted)]">{item.profile.encoder} · preset {item.profile.encoder_preset} · resolution-based CQ{item.built_in ? ' · built in' : ' · custom'}</span></span>
+                                    <span className="min-w-0"><span className="font-semibold text-white">{item.display_name}</span>{isDefault && <span className="ml-2 rounded-full bg-green-500/20 px-2 py-1 text-[10px] font-bold uppercase text-green-200">Current default</span>}<span className="block text-xs text-[var(--text-muted)]">{item.profile.encoder} · preset {item.profile.encoder_preset} · {item.profile.rate_control === 'vbr' ? 'resolution-based VBR' : 'resolution-based CQ'}{item.built_in ? ' · built in' : ' · custom'}</span></span>
                                 </label>
                                 <div className="mt-2 flex flex-wrap gap-1 text-[10px] font-semibold uppercase">
                                     {(['480p', '720p', '1080p', '2160p'] as const).filter((scope) => config[`default_handbrake_profile_${scope}` as keyof Config] === item.profile_id).map((scope) => <span key={scope} className="rounded-full bg-blue-500/20 px-2 py-1 text-blue-200">{scope === '2160p' ? '4K' : scope} default</span>)}
@@ -2213,7 +2232,8 @@ const SettingsView: React.FC<SettingsViewProps> = ({
                             <label className="space-y-1"><span className="text-xs text-[var(--text-muted)]">Encoder preset</span><select value={profileDraft.encoder_preset} onChange={(event) => setProfileDraft({ ...profileDraft, encoder_preset: event.target.value })} className="w-full bg-[var(--bg-tertiary)] border border-[var(--border-color)] rounded-lg px-3 py-2 text-white">
                                 {(profileDraft.encoder === 'x264' || profileDraft.encoder === 'x265' ? ['ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow', 'slower', 'veryslow'] : profileDraft.encoder === 'svt_av1' ? Array.from({ length: 14 }, (_, index) => String(index)) : profileDraft.encoder.startsWith('nvenc_') ? ['fast', 'medium', 'slow'] : ['speed', 'balanced', 'quality']).map((preset) => <option key={preset} value={preset}>{preset}</option>)}
                             </select></label>
-                            <div className="col-span-full text-xs text-[var(--text-muted)]">Quality is selected automatically from the four resolution-specific values below based on the detected source height.</div>
+                            <label className="space-y-1 col-span-full md:col-span-1"><span className="text-xs text-[var(--text-muted)]">Rate control</span><select value={profileDraft.rate_control} onChange={(event) => setProfileDraft({ ...profileDraft, rate_control: event.target.value as 'quality' | 'vbr' })} className="w-full bg-[var(--bg-tertiary)] border border-[var(--border-color)] rounded-lg px-3 py-2 text-white"><option value="quality">Constant Quality (CQ / CRF)</option><option value="vbr">Variable Bitrate (VBR — peak-constrained)</option></select></label>
+                            <div className="col-span-full text-xs text-[var(--text-muted)]">{profileDraft.rate_control === 'vbr' ? 'Target bitrate is selected automatically from the four resolution-specific VBR values below based on detected source height. AMD VCN uses peak-constrained VBR (vbr_peak) in both HandBrake and Family 1-Pass renders.' : 'Quality is selected automatically from the four resolution-specific values below based on the detected source height.'}</div>
                             <label className="space-y-1"><span className="text-xs text-[var(--text-muted)]">Content type</span><select value={profileDraft.content_kind} onChange={(event) => setProfileDraft({ ...profileDraft, content_kind: event.target.value, nlmeans_preset: event.target.value === 'live_action' ? profileDraft.nlmeans_preset : '', nlmeans_tune: event.target.value === 'live_action' ? profileDraft.nlmeans_tune : 'none' })} className="w-full bg-[var(--bg-tertiary)] border border-[var(--border-color)] rounded-lg px-3 py-2 text-white"><option value="unknown">Unknown / general</option><option value="live_action">Live action</option><option value="animation">Animation</option></select></label>
                             <label className="space-y-1"><span className="text-xs text-[var(--text-muted)]">NLMeans denoise</span><select disabled={profileDraft.content_kind !== 'live_action'} value={profileDraft.nlmeans_preset} onChange={(event) => setProfileDraft({ ...profileDraft, nlmeans_preset: event.target.value, nlmeans_tune: event.target.value ? 'film' : 'none' })} className="w-full disabled:opacity-50 bg-[var(--bg-tertiary)] border border-[var(--border-color)] rounded-lg px-3 py-2 text-white"><option value="">Off</option><option value="ultralight">Ultralight</option><option value="light">Light</option><option value="medium">Medium</option><option value="strong">Strong</option></select></label>
                             <label className="space-y-1"><span className="text-xs text-[var(--text-muted)]">NLMeans tune</span><select disabled={!profileDraft.nlmeans_preset} value={profileDraft.nlmeans_tune} onChange={(event) => setProfileDraft({ ...profileDraft, nlmeans_tune: event.target.value })} className="w-full disabled:opacity-50 bg-[var(--bg-tertiary)] border border-[var(--border-color)] rounded-lg px-3 py-2 text-white">{['none', 'film', 'grain', 'highmotion', 'animation', 'tape', 'sprite'].map((tune) => <option key={tune} value={tune}>{tune}</option>)}</select></label>
@@ -2259,12 +2279,21 @@ const SettingsView: React.FC<SettingsViewProps> = ({
                                 </div>
                             </div>}
                         </div>
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
-                            <label className="space-y-1"><span className="text-xs text-[var(--text-muted)]">Preferred CQ 480p</span><input type="number" min="0" max="51" step="0.5" value={profileDraft.quality_480p} onChange={(event) => setProfileDraft({ ...profileDraft, quality_480p: Number(event.target.value) })} className="w-full bg-[var(--bg-tertiary)] border border-[var(--border-color)] rounded-lg px-3 py-2 text-white" /></label>
-                            <label className="space-y-1"><span className="text-xs text-[var(--text-muted)]">Preferred CQ 720p</span><input type="number" min="0" max="51" step="0.5" value={profileDraft.quality_720p} onChange={(event) => setProfileDraft({ ...profileDraft, quality_720p: Number(event.target.value) })} className="w-full bg-[var(--bg-tertiary)] border border-[var(--border-color)] rounded-lg px-3 py-2 text-white" /></label>
-                            <label className="space-y-1"><span className="text-xs text-[var(--text-muted)]">Preferred CQ 1080p</span><input type="number" min="0" max="51" step="0.5" value={profileDraft.quality_1080p} onChange={(event) => setProfileDraft({ ...profileDraft, quality_1080p: Number(event.target.value) })} className="w-full bg-[var(--bg-tertiary)] border border-[var(--border-color)] rounded-lg px-3 py-2 text-white" /></label>
-                            <label className="space-y-1"><span className="text-xs text-[var(--text-muted)]">Preferred CQ 4K</span><input type="number" min="0" max="51" step="0.5" value={profileDraft.quality_2160p} onChange={(event) => setProfileDraft({ ...profileDraft, quality_2160p: Number(event.target.value) })} className="w-full bg-[var(--bg-tertiary)] border border-[var(--border-color)] rounded-lg px-3 py-2 text-white" /></label>
-                        </div>
+                        {profileDraft.rate_control === 'vbr' ? (
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
+                                <label className="space-y-1"><span className="text-xs text-[var(--text-muted)]">Target VBR 480p (kbps)</span><input type="number" min="250" max="100000" step="100" value={profileDraft.bitrate_480p_kbps} onChange={(event) => setProfileDraft({ ...profileDraft, bitrate_480p_kbps: Number(event.target.value) })} className="w-full bg-[var(--bg-tertiary)] border border-[var(--border-color)] rounded-lg px-3 py-2 text-white" /></label>
+                                <label className="space-y-1"><span className="text-xs text-[var(--text-muted)]">Target VBR 720p (kbps)</span><input type="number" min="250" max="100000" step="100" value={profileDraft.bitrate_720p_kbps} onChange={(event) => setProfileDraft({ ...profileDraft, bitrate_720p_kbps: Number(event.target.value) })} className="w-full bg-[var(--bg-tertiary)] border border-[var(--border-color)] rounded-lg px-3 py-2 text-white" /></label>
+                                <label className="space-y-1"><span className="text-xs text-[var(--text-muted)]">Target VBR 1080p (kbps)</span><input type="number" min="250" max="100000" step="100" value={profileDraft.bitrate_1080p_kbps} onChange={(event) => setProfileDraft({ ...profileDraft, bitrate_1080p_kbps: Number(event.target.value) })} className="w-full bg-[var(--bg-tertiary)] border border-[var(--border-color)] rounded-lg px-3 py-2 text-white" /></label>
+                                <label className="space-y-1"><span className="text-xs text-[var(--text-muted)]">Target VBR 4K (kbps)</span><input type="number" min="250" max="100000" step="100" value={profileDraft.bitrate_2160p_kbps} onChange={(event) => setProfileDraft({ ...profileDraft, bitrate_2160p_kbps: Number(event.target.value) })} className="w-full bg-[var(--bg-tertiary)] border border-[var(--border-color)] rounded-lg px-3 py-2 text-white" /></label>
+                            </div>
+                        ) : (
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
+                                <label className="space-y-1"><span className="text-xs text-[var(--text-muted)]">Preferred CQ 480p</span><input type="number" min="0" max="51" step="0.5" value={profileDraft.quality_480p} onChange={(event) => setProfileDraft({ ...profileDraft, quality_480p: Number(event.target.value) })} className="w-full bg-[var(--bg-tertiary)] border border-[var(--border-color)] rounded-lg px-3 py-2 text-white" /></label>
+                                <label className="space-y-1"><span className="text-xs text-[var(--text-muted)]">Preferred CQ 720p</span><input type="number" min="0" max="51" step="0.5" value={profileDraft.quality_720p} onChange={(event) => setProfileDraft({ ...profileDraft, quality_720p: Number(event.target.value) })} className="w-full bg-[var(--bg-tertiary)] border border-[var(--border-color)] rounded-lg px-3 py-2 text-white" /></label>
+                                <label className="space-y-1"><span className="text-xs text-[var(--text-muted)]">Preferred CQ 1080p</span><input type="number" min="0" max="51" step="0.5" value={profileDraft.quality_1080p} onChange={(event) => setProfileDraft({ ...profileDraft, quality_1080p: Number(event.target.value) })} className="w-full bg-[var(--bg-tertiary)] border border-[var(--border-color)] rounded-lg px-3 py-2 text-white" /></label>
+                                <label className="space-y-1"><span className="text-xs text-[var(--text-muted)]">Preferred CQ 4K</span><input type="number" min="0" max="51" step="0.5" value={profileDraft.quality_2160p} onChange={(event) => setProfileDraft({ ...profileDraft, quality_2160p: Number(event.target.value) })} className="w-full bg-[var(--bg-tertiary)] border border-[var(--border-color)] rounded-lg px-3 py-2 text-white" /></label>
+                            </div>
+                        )}
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
                             <label className="space-y-1 rounded-lg border border-[var(--border-color)] p-3"><span className="block text-xs text-[var(--text-muted)]">Maximum resolution</span><select value={profileDraft.resolution_policy} onChange={(event) => setProfileDraft({ ...profileDraft, resolution_policy: event.target.value })} className="w-full bg-[var(--bg-tertiary)] border border-[var(--border-color)] rounded-lg px-3 py-2 text-white"><option value="source">Same as source</option><option value="480p">Up to 480p</option><option value="720p">Up to 720p</option><option value="1080p">Up to 1080p</option><option value="2160p">Up to 2160p</option></select></label>
                             <label className="space-y-1 rounded-lg border border-[var(--border-color)] p-3"><span className="block text-xs text-[var(--text-muted)]">Frame-rate policy</span><select value={profileDraft.frame_rate_policy} onChange={(event) => setProfileDraft({ ...profileDraft, frame_rate_policy: event.target.value })} className="w-full bg-[var(--bg-tertiary)] border border-[var(--border-color)] rounded-lg px-3 py-2 text-white"><option value="source">Same as source timing</option><option value="vfr">Force VFR</option>{['23.976', '24', '25', '29.97', '30', '50', '59.94', '60'].map((rate) => <option key={rate} value={rate}>{rate} fps (PFR)</option>)}</select></label>

@@ -248,6 +248,55 @@ def test_profile_rejects_invalid_layout_bitrate(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("height", "resolution_policy", "expected_vb"),
+    [
+        (480, "source", "1800"),
+        (720, "source", "3000"),
+        (1080, "source", "5000"),
+        (2160, "source", "14000"),
+        (1080, "720p", "3000"),
+    ],
+)
+def test_command_uses_vbr_bitrate_instead_of_quality(
+    tmp_path, height, resolution_policy, expected_vb
+):
+    handbrake, _ = _tools(tmp_path)
+    job = _job(
+        tmp_path,
+        profile=HandBrakeProfile(
+            rate_control="vbr",
+            resolution_policy=resolution_policy,
+            bitrate_480p_kbps=1800,
+            bitrate_720p_kbps=3000,
+            bitrate_1080p_kbps=5000,
+            bitrate_2160p_kbps=14000,
+        ),
+    )
+
+    command = build_handbrake_command(handbrake, job, source_height=height)
+
+    assert "--quality" not in command
+    assert command[command.index("--vb") + 1] == expected_vb
+
+
+def test_profile_rejects_invalid_rate_control_and_video_bitrates(tmp_path):
+    with pytest.raises(HandBrakeError, match="rate control"):
+        validate_handbrake_job(
+            _job(tmp_path, profile=HandBrakeProfile(rate_control="abr"))
+        )
+    for bad_value in (200, 150_000, True):
+        with pytest.raises(HandBrakeError, match="VBR bitrate"):
+            validate_handbrake_job(
+                _job(
+                    tmp_path,
+                    profile=HandBrakeProfile(
+                        rate_control="vbr", bitrate_1080p_kbps=bad_value
+                    ),
+                )
+            )
+
+
+@pytest.mark.parametrize(
     ("primary", "secondary", "encoders", "mixdowns", "bitrates"),
     [
         ("stereo", "5.1", "av_aac,av_aac", "dpl2,5point1", "192,576"),
