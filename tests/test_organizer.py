@@ -14,6 +14,7 @@ from mkv_episode_matcher.media.organizer import (
     load_sequence_assignments,
     omit_placeholder_episode_title,
     plan_tv_organization,
+    strip_jellyfin_version_suffix,
     write_safe_organization_plan,
 )
 
@@ -191,3 +192,28 @@ def test_report_refuses_overwrite_and_omits_library_root(tmp_path):
     assert str(tmp_path) not in serialized
     with pytest.raises(OrganizationPlanError, match="refusing overwrite"):
         write_safe_organization_plan(report, plan)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Transformers - Dark of the Moon - 800p", "Transformers - Dark of the Moon"),
+        ("Transformers (2007) - 1080p", "Transformers (2007)"),
+        ("Sample Show - S01E01 - 480i", "Sample Show - S01E01"),
+        (
+            "Transformers Revenge of the Fallen - widescreen 1920x800",
+            "Transformers Revenge of the Fallen",
+        ),
+        (
+            "Transformers Revenge of the Fallen - widescreen x800",
+            "Transformers Revenge of the Fallen",
+        ),
+        ("Movie Title - 1920x800", "Movie Title"),
+        ("Movie Title - Family 1080p", "Movie Title"),
+        ("Movie Title - 1080p - Family 1080p", "Movie Title"),
+        ("Transformers - Dark of the Moon", "Transformers - Dark of the Moon"),
+        ("Movie - Part 2", "Movie - Part 2"),
+    ],
+)
+def test_strip_jellyfin_version_suffix(raw, expected):
+    assert strip_jellyfin_version_suffix(raw) == expected

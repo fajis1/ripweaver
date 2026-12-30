@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import FamilyLanguageAudit, { countLeftInLanguageHits } from './FamilyLanguageAudit';
 import FamilyTimeline, { type TimelineEdit, type TimelineWord } from './FamilyTimeline';
+import FamilyVoiceRefModal, { type VoiceRefSpan } from './FamilyVoiceRefModal';
 
 interface FamilySessionSummary {
   session_id: string;
@@ -28,6 +30,9 @@ interface FamilySessionSummary {
   completed_at?: string | null;
   completed_destination?: string | null;
   archived?: boolean;
+  default_skip_transition?: 'cut' | 'dip_to_black' | 'dissolve';
+  default_skip_transition_ms?: number;
+  surround_mute_mode?: 'front_lcr' | 'full_mix' | 'center_only';
 }
 
 interface FamilyQueueItem {
@@ -46,16 +51,22 @@ interface FamilyQueueItem {
   started_at: string | null;
   updated_at: string | null;
   error: string | null;
-  scan_mode?: 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
+  scan_mode?: 'guided_vision' | 'coarse_to_fine' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
   scan_mode_source?: 'default' | 'disc' | 'video';
-  video_scan_mode?: 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only' | null;
-  disc_scan_mode?: 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only' | null;
+  video_scan_mode?: 'guided_vision' | 'coarse_to_fine' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only' | null;
+  disc_scan_mode?: 'guided_vision' | 'coarse_to_fine' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only' | null;
   disc_item_count?: number;
+  scene_hints?: string | null;
 }
 
 interface FamilyQueueWorkerStatus {
   automatic_family_scan: boolean;
-  default_scan_mode?: 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
+  default_scan_mode?: 'guided_vision' | 'coarse_to_fine' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
+  catalogue_enabled?: boolean;
+  advisory_search_enabled?: boolean;
+  angelfin_enabled?: boolean;
+  dtdd_enabled?: boolean;
+  coarse_step_seconds?: number;
   automatic_processing_enabled: boolean;
   queue_paused: boolean;
   blocker: string | null;
@@ -69,6 +80,8 @@ interface ServerFamilyPlanItem {
   state: string;
   independent_support: number;
   duration_ms: number;
+  duration_delta_ms?: number | null;
+  compatible?: boolean;
   effective_edit_count: number;
   decision_count: number;
   include_profanity: boolean;
@@ -88,8 +101,32 @@ interface FindingItem {
   effective_start_ms: number;
   effective_end_ms: number;
   effective_action: 'mute' | 'skip' | null;
+  replacement_text?: string | null;
+  voice_ref_spans?: VoiceRefSpan[];
+  transition?: 'cut' | 'dip_to_black' | 'dissolve' | null;
+  transition_ms?: number | null;
+  flagged_text?: string | null;
   overridden: boolean;
   manual: boolean;
+}
+
+interface ReplacementSuggestion {
+  word: string;
+  syllables: number;
+  estimated_ratio: number;
+  fit: 'great' | 'tight' | 'stretch_risk';
+  reason: string;
+  source: 'dictionary' | 'local_llm';
+}
+
+interface ReplacementSuggestionPayload {
+  flagged_text: string;
+  before_text: string;
+  after_text: string;
+  duration_ms: number;
+  original_syllables: number;
+  inferred_role: string;
+  suggestions: ReplacementSuggestion[];
 }
 
 function getModality(row: Pick<FindingItem, 'category' | 'modality'>): 'video' | 'audio' {
@@ -142,9 +179,13 @@ interface RenderOptions {
   jellyfin_movie_folder_name: string | null;
   jellyfin_tv_folder_name: string | null;
   default_destination_mode: 'jellyfin' | 'custom';
+  suggested_media_kind?: 'movie' | 'tv';
   suggested_title: string;
   suggested_year: string;
   suggested_edition: string;
+  suggested_season?: number | null;
+  suggested_episode_id?: string | null;
+  matched_existing_folder?: string | null;
   profiles: RenderProfileOption[];
 }
 
@@ -156,10 +197,25 @@ interface RenderStatusState {
   error: string | null;
   stage?: string | null;
   progress_pct?: number | null;
+  fps?: number | null;
+  speed?: number | null;
+  eta_seconds?: number | null;
   destination_relative?: string | null;
   started_at?: string | null;
   updated_at?: string | null;
   finished_at?: string | null;
+}
+
+function formatEta(seconds: number | null | undefined): string | null {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return null;
+  const totalSec = Math.round(seconds);
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hours > 0) {
+    return `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 function formatElapsed(startedAt: string | null | undefined, nowMs: number): string | null {
@@ -207,19 +263,58 @@ function parseTimeInput(value: string): number | null {
   return null;
 }
 
-function keptSegments(startMs: number, endMs: number, edits: TimelineEdit[]): Array<[number, number]> {
-  const cuts = edits
+type SkipTransition = 'cut' | 'dip_to_black' | 'dissolve';
+
+const TRANSITION_LABELS: Record<SkipTransition, string> = {
+  cut: 'Hard Cut',
+  dip_to_black: 'Dip to Black',
+  dissolve: 'Dissolve',
+};
+
+function formatTransitionBadge(mode: SkipTransition, ms: number | null | undefined): string {
+  if (mode === 'cut') return 'Hard Cut';
+  const sec = ((ms ?? 500) / 1000).toFixed(1);
+  return `${mode === 'dip_to_black' ? 'Dip' : 'Dissolve'} ${sec}s`;
+}
+
+function keptSegmentsWithOverlap(
+  startMs: number,
+  endMs: number,
+  edits: TimelineEdit[],
+  defaultTransition: SkipTransition = 'cut',
+  defaultTransitionMs = 500,
+): { segs: Array<[number, number]>; overlaps: number[] } {
+  const skipEdits = edits
     .filter((e) => e.action === 'skip' && e.end_ms > startMs && e.start_ms < endMs)
-    .map((e): [number, number] => [Math.max(startMs, e.start_ms), Math.min(endMs, e.end_ms)])
-    .sort((a, b) => a[0] - b[0]);
-  const kept: Array<[number, number]> = [];
+    .sort((a, b) => a.start_ms - b.start_ms);
+  const segs: Array<[number, number]> = [];
   let cursor = startMs;
-  for (const [cs, ce] of cuts) {
-    if (cs > cursor) kept.push([cursor, cs]);
+  for (const skip of skipEdits) {
+    const cs = Math.max(startMs, skip.start_ms);
+    const ce = Math.min(endMs, skip.end_ms);
+    if (cs > cursor) segs.push([cursor, cs]);
     cursor = Math.max(cursor, ce);
   }
-  if (cursor < endMs) kept.push([cursor, endMs]);
-  return kept;
+  if (cursor < endMs) segs.push([cursor, endMs]);
+  const overlaps: number[] = [];
+  for (let i = 0; i < segs.length - 1; i += 1) {
+    const gapStart = segs[i][1];
+    const gapEnd = segs[i + 1][0];
+    const matched = skipEdits.find((s) => s.start_ms <= gapStart && s.end_ms >= gapEnd);
+    const mode = matched?.transition ?? defaultTransition;
+    const reqMs = matched?.transition_ms ?? defaultTransitionMs;
+    if (mode !== 'dissolve') {
+      overlaps.push(0);
+      continue;
+    }
+    const budget = Math.min(
+      Math.floor((segs[i][1] - segs[i][0]) * 0.4),
+      Math.floor((segs[i + 1][1] - segs[i + 1][0]) * 0.4),
+    );
+    const eff = Math.min(reqMs, budget);
+    overlaps.push(eff >= 80 ? eff : 0);
+  }
+  return { segs, overlaps };
 }
 
 function clampWindow(start: number, end: number, duration: number): { start_ms: number; end_ms: number } {
@@ -250,6 +345,40 @@ function FamilyEditorView() {
   const [queueHiddenByUser, setQueueHiddenByUser] = useState(false);
   const [queueBusyKey, setQueueBusyKey] = useState<string | null>(null);
   const [queueScopeByItem, setQueueScopeByItem] = useState<Record<string, 'video' | 'disc'>>({});
+  const [hintsOpenByItem, setHintsOpenByItem] = useState<Record<string, boolean>>({});
+  const [hintsDraftByItem, setHintsDraftByItem] = useState<Record<string, string>>({});
+  const [replaceDraft, setReplaceDraft] = useState('');
+  const [replaceCache, setReplaceCache] = useState<Record<string, ReplacementSuggestionPayload>>({});
+  const [replaceBusy, setReplaceBusy] = useState(false);
+  const [transitionMsDraft, setTransitionMsDraft] = useState('500');
+  const [rightPaneTab, setRightPaneTab] = useState<'transcript' | 'language'>('transcript');
+  const [transcribeState, setTranscribeState] = useState<{
+    status: string;
+    progress_pct?: number | null;
+    stage?: string | null;
+    error?: string | null;
+    word_count?: number | null;
+  } | null>(null);
+  const [queueServerPlans, setQueueServerPlans] = useState<
+    Record<string, { loading: boolean; checked: boolean; plans: ServerFamilyPlanItem[]; reason?: string | null }>
+  >({});
+  const selectionPlayEndRef = useRef<number | null>(null);
+  const pendingSelectionPlayRef = useRef<{ startMs: number; endMs: number | null } | null>(null);
+  const spacePlayModeRef = useRef<'selection' | 'playhead'>('selection');
+  const lastNavIndexRef = useRef<number | null>(null);
+  const filteredFindingsRef = useRef<FindingItem[]>([]);
+
+  useEffect(() => {
+    lastNavIndexRef.current = null;
+    setSelectedFindingIds([]);
+  }, [activeId]);
+
+  const rememberIndexBeforeDelete = useCallback((findingId: string) => {
+    const idx = filteredFindingsRef.current.findIndex((f) => f.finding_id === findingId);
+    if (idx >= 0) {
+      lastNavIndexRef.current = idx;
+    }
+  }, []);
   const [showMerge, setShowMerge] = useState(false);
   const [mergePath, setMergePath] = useState('');
   const [showRender, setShowRender] = useState(false);
@@ -274,6 +403,7 @@ function FamilyEditorView() {
   const [overrideNlmeans, setOverrideNlmeans] = useState<NlmeansChoice>('none');
   const [overrideNlmeansTune, setOverrideNlmeansTune] = useState<NlmeansTuneChoice>('none');
   const [allowIncomplete, setAllowIncomplete] = useState(false);
+  const [renderThreads, setRenderThreads] = useState(0);
   const [renderState, setRenderState] = useState<RenderStatusState | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -284,7 +414,7 @@ function FamilyEditorView() {
   const [openSource, setOpenSource] = useState('');
 
   const [sortMode, setSortMode] = useState<'uncertain' | 'timeline'>('uncertain');
-  const [filterMode, setFilterMode] = useState<'all' | 'video' | 'audio' | 'uncertain' | 'profanity' | 'restored'>('all');
+  const [filterMode, setFilterMode] = useState<'all' | 'video' | 'audio' | 'replaced' | 'uncertain' | 'profanity' | 'restored'>('all');
 
   const [activeFindingId, setActiveFindingId] = useState<string | null>(null);
   const [draftRange, setDraftRange] = useState<{ start_ms: number; end_ms: number } | null>(null);
@@ -292,6 +422,9 @@ function FamilyEditorView() {
   const [viewWindow, setViewWindow] = useState<{ start_ms: number; end_ms: number } | null>(null);
   const [previewMode, setPreviewMode] = useState<'original' | 'edited'>('edited');
   const [previewWindow, setPreviewWindow] = useState<{ start_ms: number; end_ms: number } | null>(null);
+  const [previewLoadState, setPreviewLoadState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  const [previewMeta, setPreviewMeta] = useState<{ audio_mode: string; detail: string } | null>(null);
+  const activePreviewUrlRef = useRef<string | null>(null);
   const [peaks, setPeaks] = useState<number[]>([]);
   const [playheadMs, setPlayheadMs] = useState<number | null>(null);
 
@@ -299,6 +432,9 @@ function FamilyEditorView() {
   const [wordSearch, setWordSearch] = useState('');
   const [jumpInput, setJumpInput] = useState('');
   const [selAnchor, setSelAnchor] = useState<number | null>(null);
+  const [wordMenu, setWordMenu] = useState<{ word: TimelineWord; x: number; y: number } | null>(null);
+  const [selectedFindingIds, setSelectedFindingIds] = useState<string[]>([]);
+  const [voiceModalOpen, setVoiceModalOpen] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement>(null);
 
@@ -370,7 +506,7 @@ function FamilyEditorView() {
 
   const handleQueueScanModeChange = async (
     item: FamilyQueueItem,
-    nextMode: '' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only',
+    nextMode: '' | 'guided_vision' | 'coarse_to_fine' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only',
     scope: 'video' | 'disc',
   ) => {
     const key = `${item.job_id}:${item.media_id}`;
@@ -406,6 +542,281 @@ function FamilyEditorView() {
       await loadQueue();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not update scan mode.');
+    } finally {
+      setQueueBusyKey(null);
+    }
+  };
+
+  const handleSaveQueueSceneHints = async (
+    item: FamilyQueueItem,
+    hintsText: string,
+    customStatusNote?: string,
+  ) => {
+    const key = `${item.job_id}:${item.media_id}`;
+    setQueueBusyKey(key);
+    setError(null);
+    setStatusNote(null);
+    try {
+      const res = await fetch(
+        `/family/queue/${encodeURIComponent(item.job_id)}/${encodeURIComponent(item.media_id)}/scene-hints`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ scene_hints: hintsText.trim() || null }),
+        },
+      );
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(
+          typeof payload.detail === 'string'
+            ? payload.detail
+            : 'Could not save scene hints.',
+        );
+      }
+      setStatusNote(
+        customStatusNote ??
+          (hintsText.trim()
+            ? `Saved offline scene hints for ${item.display_title}.`
+            : `Cleared scene hints for ${item.display_title}.`),
+      );
+      setHintsDraftByItem((prev) => ({ ...prev, [key]: hintsText.trim() }));
+      await loadQueue();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not save scene hints.');
+    } finally {
+      setQueueBusyKey(null);
+    }
+  };
+
+  const checkQueueItemServerPlans = useCallback(
+    async (item: FamilyQueueItem, refresh = false) => {
+      const key = `${item.job_id}:${item.media_id}`;
+      setQueueServerPlans((prev) => ({
+        ...prev,
+        [key]: { loading: true, checked: prev[key]?.checked ?? false, plans: prev[key]?.plans ?? [] },
+      }));
+      try {
+        const res = await fetch(
+          `/family/queue/${encodeURIComponent(item.job_id)}/${encodeURIComponent(item.media_id)}/server-plans${refresh ? '?refresh=true' : ''}`,
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.supported) {
+          setQueueServerPlans((prev) => ({
+            ...prev,
+            [key]: {
+              loading: false,
+              checked: true,
+              plans: [],
+              reason: typeof data.reason === 'string' ? data.reason : null,
+            },
+          }));
+          return;
+        }
+        setQueueServerPlans((prev) => ({
+          ...prev,
+          [key]: {
+            loading: false,
+            checked: true,
+            plans: Array.isArray(data.plans) ? data.plans : [],
+            reason: null,
+          },
+        }));
+      } catch {
+        setQueueServerPlans((prev) => ({
+          ...prev,
+          [key]: { loading: false, checked: true, plans: [], reason: null },
+        }));
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!queueWorker?.catalogue_enabled) return;
+    for (const item of queueItems) {
+      if (item.state !== 'waiting' && item.state !== 'failed') continue;
+      const key = `${item.job_id}:${item.media_id}`;
+      if (queueServerPlans[key]?.loading || queueServerPlans[key]?.checked) continue;
+      void checkQueueItemServerPlans(item, false);
+    }
+  }, [checkQueueItemServerPlans, queueItems, queueServerPlans, queueWorker?.catalogue_enabled]);
+
+  const handleApplyQueueServerPlan = async (
+    item: FamilyQueueItem,
+    planItem: ServerFamilyPlanItem,
+    runAudioTranscript: boolean,
+  ) => {
+    const key = `${item.job_id}:${item.media_id}`;
+    setQueueBusyKey(key);
+    setError(null);
+    setStatusNote(null);
+    try {
+      const res = await fetch(
+        `/family/queue/${encodeURIComponent(item.job_id)}/${encodeURIComponent(item.media_id)}/apply-server-plan`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            plan: planItem.plan,
+            run_audio_transcript: runAudioTranscript,
+          }),
+        },
+      );
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(typeof payload.detail === 'string' ? payload.detail : 'Could not apply server plan.');
+      }
+      const sid = String(payload.session_id);
+      await loadSessions(sid);
+      setActiveId(sid);
+      if (payload.detail) setDetail(payload.detail);
+      setShowOpen(false);
+      await loadQueue();
+      if (payload.transcribing) {
+        setRightPaneTab('language');
+        setTranscribeState({
+          status: 'running',
+          stage: 'Starting fast audio transcription…',
+          progress_pct: 0,
+        });
+        setStatusNote(`Applied community plan ${planItem.plan_id} and started fast audio transcript.`);
+      } else {
+        setStatusNote(
+          payload.transcribe_note
+            ? `Applied community plan ${planItem.plan_id}. (${payload.transcribe_note})`
+            : `Applied community plan ${planItem.plan_id} — ready to review.`,
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not apply server plan.');
+    } finally {
+      setQueueBusyKey(null);
+    }
+  };
+
+  const fetchTranscribeStatus = useCallback(async (sid: string) => {
+    try {
+      const res = await fetch(`/family/sessions/${encodeURIComponent(sid)}/transcribe-status`);
+      if (!res.ok) return;
+      const data = await res.json();
+      setTranscribeState(data);
+    } catch {
+      // Retry next tick
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!activeId) {
+      setTranscribeState(null);
+      return;
+    }
+    void fetchTranscribeStatus(activeId);
+  }, [activeId, fetchTranscribeStatus]);
+
+  const prevTranscribeStatusRef = useRef<string | null>(null);
+  useEffect(() => {
+    const prev = prevTranscribeStatusRef.current;
+    const curr = transcribeState?.status ?? null;
+    prevTranscribeStatusRef.current = curr;
+    if (prev === 'running' && curr === 'completed' && activeId) {
+      void fetch(`/family/sessions/${encodeURIComponent(activeId)}`)
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (data) setDetail(data);
+        })
+        .catch(() => undefined);
+      setStatusNote(
+        typeof transcribeState?.word_count === 'number'
+          ? `Fast audio transcript ready (${transcribeState.word_count.toLocaleString()} words).`
+          : 'Fast audio transcript ready.',
+      );
+    }
+  }, [activeId, transcribeState?.status, transcribeState?.word_count]);
+
+  useEffect(() => {
+    if (!activeId || transcribeState?.status !== 'running') return;
+    const timer = window.setInterval(() => {
+      void fetchTranscribeStatus(activeId);
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [activeId, fetchTranscribeStatus, transcribeState?.status]);
+
+  const handleStartAudioTranscribe = async () => {
+    if (!activeId) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch(`/family/sessions/${encodeURIComponent(activeId)}/transcribe-audio`, {
+        method: 'POST',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(typeof data.detail === 'string' ? data.detail : 'Could not start audio transcription.');
+      }
+      setTranscribeState(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not start audio transcription.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleFetchAngelFin = async (
+    item: FamilyQueueItem,
+    referenceText: string,
+  ) => {
+    const key = `${item.job_id}:${item.media_id}`;
+    setQueueBusyKey(key);
+    setError(null);
+    setStatusNote(null);
+    try {
+      const trimmed = referenceText.trim();
+      const bodyRef = trimmed && !trimmed.startsWith('{') && !trimmed.startsWith('[')
+        ? trimmed
+        : null;
+      const res = await fetch(
+        `/family/queue/${encodeURIComponent(item.job_id)}/${encodeURIComponent(item.media_id)}/fetch-angelfin`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reference: bodyRef }),
+        },
+      );
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(
+          typeof payload.detail === 'string'
+            ? payload.detail
+            : 'Could not fetch AngelFin filter.',
+        );
+      }
+      if (typeof payload.scene_hints === 'string') {
+        setHintsDraftByItem((prev) => ({ ...prev, [key]: payload.scene_hints }));
+      }
+      const title =
+        typeof payload.title === 'string' && payload.title.trim()
+          ? payload.title.trim()
+          : item.display_title;
+      const edition =
+        typeof payload.edition_name === 'string' && payload.edition_name.trim()
+          ? ` · ${payload.edition_name.trim()}`
+          : '';
+      const entryCount =
+        typeof payload.total_entries === 'number' ? `${payload.total_entries} entries` : 'filter';
+      const author =
+        typeof payload.author === 'string' && payload.author.trim()
+          ? ` by ${payload.author.trim()}`
+          : '';
+      const license =
+        typeof payload.license === 'string' && payload.license.trim()
+          ? ` (${payload.license.trim()})`
+          : ' (CC-BY-4.0)';
+      setStatusNote(
+        `Fetched AngelFin ${entryCount} for ${title}${edition}${author}${license}.`,
+      );
+      await loadQueue();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not fetch AngelFin filter.');
     } finally {
       setQueueBusyKey(null);
     }
@@ -567,8 +978,8 @@ function FamilyEditorView() {
     return () => window.clearTimeout(timer);
   }, [viewWindow]);
 
-  const applyRevision = useCallback(async (body: Record<string, unknown>, note?: string) => {
-    if (!activeId) return;
+  const applyRevision = useCallback(async (body: Record<string, unknown>, note?: string): Promise<SessionDetail | null> => {
+    if (!activeId) return null;
     setBusy(true);
     setError(null);
     setStatusNote(null);
@@ -594,8 +1005,10 @@ function FamilyEditorView() {
           : '';
       if (note) setStatusNote(`${note}${swallowSuffix}`);
       else if (swallowSuffix) setStatusNote(`Updated${swallowSuffix}.`);
+      return payload as SessionDetail;
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Edit failed.');
+      return null;
     } finally {
       setBusy(false);
     }
@@ -633,9 +1046,20 @@ function FamilyEditorView() {
       const data: RenderOptions = await res.json();
       setRenderOptions(data);
       setDestinationMode(data.default_destination_mode);
+      if (data.suggested_media_kind === 'tv' && data.jellyfin_tv_available) {
+        setMediaKind('tv');
+      } else if (data.suggested_media_kind === 'movie' && data.jellyfin_movie_available) {
+        setMediaKind('movie');
+      }
       setLibraryTitle(data.suggested_title || '');
       setLibraryYear(data.suggested_year || '');
       setEditionLabel(data.suggested_edition || 'Family');
+      if (typeof data.suggested_season === 'number' && data.suggested_season >= 1) {
+        setSeasonNumber(String(data.suggested_season));
+      }
+      if (typeof data.suggested_episode_id === 'string' && data.suggested_episode_id.trim()) {
+        setEpisodeId(data.suggested_episode_id.trim().toUpperCase());
+      }
       const def = data.profiles.find((p) => p.profile_id === data.default_handbrake_profile_id) ?? data.profiles[0];
       if (def) {
         setSelectedPreset(def.profile_id);
@@ -706,6 +1130,7 @@ function FamilyEditorView() {
           ...destFields,
           render_mode: selectedPreset === '__lossless__' ? 'lossless' : 'compatible',
           profile: selectedPreset === '__lossless__' ? 'lossless' : 'compatible',
+          render_threads: renderThreads,
           confirm_render: true,
           allow_incomplete: allowIncomplete,
         }
@@ -717,6 +1142,7 @@ function FamilyEditorView() {
           selective_decomb: overrideDecomb,
           nlmeans_preset: overrideNlmeans,
           nlmeans_tune: overrideNlmeans === 'none' ? 'none' : overrideNlmeansTune,
+          render_threads: renderThreads,
           confirm_render: true,
           allow_incomplete: allowIncomplete,
         };
@@ -733,6 +1159,9 @@ function FamilyEditorView() {
         error: payload.error ?? null,
         stage: payload.stage ?? null,
         progress_pct: typeof payload.progress_pct === 'number' ? payload.progress_pct : 0,
+        fps: typeof payload.fps === 'number' ? payload.fps : null,
+        speed: typeof payload.speed === 'number' ? payload.speed : null,
+        eta_seconds: typeof payload.eta_seconds === 'number' ? payload.eta_seconds : null,
         destination_relative: payload.destination_relative ?? null,
         started_at: payload.started_at ?? null,
         updated_at: payload.updated_at ?? null,
@@ -755,6 +1184,9 @@ function FamilyEditorView() {
         error: payload.error ?? null,
         stage: payload.stage ?? null,
         progress_pct: typeof payload.progress_pct === 'number' ? payload.progress_pct : null,
+        fps: typeof payload.fps === 'number' ? payload.fps : null,
+        speed: typeof payload.speed === 'number' ? payload.speed : null,
+        eta_seconds: typeof payload.eta_seconds === 'number' ? payload.eta_seconds : null,
         destination_relative: payload.destination_relative ?? null,
         started_at: payload.started_at ?? null,
         updated_at: payload.updated_at ?? null,
@@ -964,6 +1396,26 @@ function FamilyEditorView() {
                 Live
               </span>
             )}
+            {queueWorker?.dtdd_enabled && (
+              <a
+                href="https://www.doesthedogdie.com"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[11px] text-amber-200 underline hover:text-white"
+              >
+                Powered by DoesTheDogDie.com
+              </a>
+            )}
+            {queueWorker?.angelfin_enabled && (
+              <a
+                href="https://angelfin.media"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[11px] text-indigo-300 underline hover:text-white"
+              >
+                Filters via AngelFin (CC-BY-4.0)
+              </a>
+            )}
           </div>
           <div className="flex items-center gap-2">
             <button
@@ -1089,6 +1541,38 @@ function FamilyEditorView() {
                       )}
                     </div>
                   </div>
+                  {(item.state === 'waiting' || item.state === 'failed') && (() => {
+                    const sp = queueServerPlans[itemKey];
+                    const compat = (sp?.plans ?? []).filter((p) => p.compatible !== false);
+                    if (!compat.length) return null;
+                    const best = compat[0];
+                    return (
+                      <div className="rounded-lg border border-emerald-400/45 bg-emerald-500/10 px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <div className="text-emerald-100">
+                          <span className="font-semibold">Community Family Plan found</span>{' '}
+                          <span className="font-mono text-[10px] opacity-80">{best.plan_id}</span> · {best.state} ({best.independent_support} support) · {best.effective_edit_count} edits ({best.decision_count} decisions)
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={isBusyItem}
+                            className="px-2 py-0.5 rounded bg-emerald-500/90 hover:bg-emerald-400 text-slate-950 font-semibold disabled:opacity-40"
+                            onClick={() => void handleApplyQueueServerPlan(item, best, true)}
+                          >
+                            Apply Plan + Fast Audio Transcript
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusyItem}
+                            className="px-2 py-0.5 rounded bg-[var(--bg-tertiary)] hover:bg-slate-600 text-white disabled:opacity-40"
+                            onClick={() => void handleApplyQueueServerPlan(item, best, false)}
+                          >
+                            Apply Only (Instant)
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
                   {(item.state === 'waiting' || item.state === 'scanning' || item.state === 'failed') && (() => {
                     const selectedScope = queueScopeByItem[itemKey] ?? 'video';
                     const effectiveSource = item.scan_mode_source ?? 'default';
@@ -1110,7 +1594,7 @@ function FamilyEditorView() {
                           disabled={isBusyItem}
                           value={selectedValue}
                           onChange={(event) => {
-                            const val = event.target.value as '' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
+                            const val = event.target.value as '' | 'guided_vision' | 'coarse_to_fine' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
                             void handleQueueScanModeChange(item, val, selectedScope);
                           }}
                           className="rounded bg-[var(--bg-primary)] border border-[var(--border-color)] px-2 py-0.5 text-[11px] text-white"
@@ -1120,6 +1604,8 @@ function FamilyEditorView() {
                               ? `Use default (${queueWorker?.default_scan_mode ?? 'balanced'})`
                               : `Inherit (${item.disc_scan_mode ?? queueWorker?.default_scan_mode ?? 'balanced'})`}
                           </option>
+                          <option value="guided_vision">Guided Vision + Coarse Net</option>
+                          <option value="coarse_to_fine">Coarse-to-Fine Local</option>
                           <option value="split_dialogue_vision">Split Dialogue + Vision (P100 8B best)</option>
                           <option value="balanced">Balanced (1 frame / 2s + dedup)</option>
                           <option value="fast_vision">Fast Vision (1 frame / 3s + dedup)</option>
@@ -1145,10 +1631,139 @@ function FamilyEditorView() {
                         <span className="px-1.5 py-0.5 rounded bg-slate-700/70 text-slate-200 text-[10px]">
                           {sourceBadge}: {item.scan_mode ?? queueWorker?.default_scan_mode ?? 'balanced'}
                         </span>
+                        <button
+                          type="button"
+                          disabled={isBusyItem}
+                          className={`px-2 py-0.5 rounded border text-[10px] ${
+                            item.scene_hints
+                              ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200'
+                              : 'border-[var(--border-color)] text-[var(--text-muted)] hover:text-white'
+                          }`}
+                          onClick={() => {
+                            const nextOpen = !hintsOpenByItem[itemKey];
+                            setHintsOpenByItem((prev) => ({ ...prev, [itemKey]: nextOpen }));
+                            if (nextOpen && hintsDraftByItem[itemKey] === undefined) {
+                              setHintsDraftByItem((prev) => ({
+                                ...prev,
+                                [itemKey]: item.scene_hints ?? '',
+                              }));
+                            }
+                          }}
+                        >
+                          {item.scene_hints ? 'Scene hints ✓' : 'Scene hints'}
+                        </button>
                         {item.state === 'scanning' && (
                           <span className="text-[10px] text-amber-200/80">
                             Applies if retried/restarted; finished vision chunks stay cached.
                           </span>
+                        )}
+                        {hintsOpenByItem[itemKey] && (
+                          <div className="w-full pt-1 space-y-1.5">
+                            <textarea
+                              rows={3}
+                              disabled={isBusyItem}
+                              value={hintsDraftByItem[itemKey] ?? item.scene_hints ?? ''}
+                              onChange={(event) =>
+                                setHintsDraftByItem((prev) => ({
+                                  ...prev,
+                                  [itemKey]: event.target.value,
+                                }))
+                              }
+                              placeholder="Parents Guide bullets, MM:SS-MM:SS ranges, flt_... ID, angelfin.media URL, or AngelFin filter JSON"
+                              className="w-full rounded bg-[var(--bg-primary)] border border-[var(--border-color)] px-2 py-1 text-[11px] text-white"
+                            />
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={isBusyItem}
+                                className="btn btn-primary text-[11px] py-0.5 px-2"
+                                onClick={() =>
+                                  void handleSaveQueueSceneHints(
+                                    item,
+                                    hintsDraftByItem[itemKey] ?? item.scene_hints ?? '',
+                                  )
+                                }
+                              >
+                                Save Hints
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusyItem}
+                                className="btn btn-secondary text-[11px] py-0.5 px-2"
+                                onClick={() =>
+                                  void handleFetchAngelFin(
+                                    item,
+                                    hintsDraftByItem[itemKey] ?? item.scene_hints ?? '',
+                                  )
+                                }
+                              >
+                                Fetch from AngelFin
+                              </button>
+                              <label className="btn btn-secondary text-[11px] py-0.5 px-2 cursor-pointer">
+                                Import AngelFin JSON…
+                                <input
+                                  type="file"
+                                  accept=".json,application/json"
+                                  className="hidden"
+                                  disabled={isBusyItem}
+                                  onChange={(event) => {
+                                    const file = event.target.files?.[0];
+                                    event.target.value = '';
+                                    if (!file) return;
+                                    const reader = new FileReader();
+                                    reader.onload = () => {
+                                      const text = typeof reader.result === 'string' ? reader.result : '';
+                                      if (!text.trim()) return;
+                                      let summaryNote: string | undefined;
+                                      try {
+                                        const parsed = JSON.parse(text) as {
+                                          entries?: unknown[];
+                                          segments?: unknown[];
+                                          work?: { title?: string };
+                                        };
+                                        const list = Array.isArray(parsed?.entries)
+                                          ? parsed.entries
+                                          : Array.isArray(parsed?.segments)
+                                            ? parsed.segments
+                                            : null;
+                                        if (list) {
+                                          const title =
+                                            typeof parsed.work?.title === 'string' && parsed.work.title.trim()
+                                              ? parsed.work.title.trim()
+                                              : item.display_title;
+                                          summaryNote = `Loaded AngelFin filter (${list.length} entries) for ${title}.`;
+                                        }
+                                      } catch {
+                                        // Plain-text hints are saved as-is.
+                                      }
+                                      setHintsDraftByItem((prev) => ({
+                                        ...prev,
+                                        [itemKey]: text,
+                                      }));
+                                      void handleSaveQueueSceneHints(item, text, summaryNote);
+                                    };
+                                    reader.readAsText(file);
+                                  }}
+                                />
+                              </label>
+                              <a
+                                href="https://angelfin.media"
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-[11px] text-indigo-300 underline hover:text-white"
+                              >
+                                Get filters at angelfin.media →
+                              </a>
+                              <button
+                                type="button"
+                                disabled={isBusyItem}
+                                className="btn btn-secondary text-[11px] py-0.5 px-2"
+                                onClick={() => void handleSaveQueueSceneHints(item, '')}
+                              >
+                                Clear
+                              </button>
+                            </div>
+                          </div>
                         )}
                       </div>
                     );
@@ -1185,6 +1800,9 @@ function FamilyEditorView() {
 
   const focusRange = (startMs: number, endMs: number, fid: string | null) => {
     if (!detail) return;
+    spacePlayModeRef.current = 'selection';
+    selectionPlayEndRef.current = null;
+    setSelectedFindingIds([]);
     setActiveFindingId(fid);
     setDraftRange({ start_ms: startMs, end_ms: Math.max(startMs + 20, endMs) });
     const win = windowAround(startMs, endMs, detail.session.duration_ms);
@@ -1197,17 +1815,36 @@ function FamilyEditorView() {
     }
   };
 
-  const handleSelectWord = (wordIndex: number, shiftKey: boolean) => {
+  const openWordMenu = useCallback((word: TimelineWord, clientX: number, clientY: number) => {
+    const x = Math.min(Math.max(8, clientX), Math.max(8, window.innerWidth - 250));
+    const y = Math.min(Math.max(8, clientY), Math.max(8, window.innerHeight - 210));
+    setWordMenu({ word, x, y });
+  }, []);
+
+  useEffect(() => {
+    if (!wordMenu) return;
+    const onClose = () => setWordMenu(null);
+    const onEsc = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setWordMenu(null);
+    };
+    window.addEventListener('click', onClose);
+    window.addEventListener('keydown', onEsc);
+    return () => {
+      window.removeEventListener('click', onClose);
+      window.removeEventListener('keydown', onEsc);
+    };
+  }, [wordMenu]);
+
+  const handleSelectWord = (word: TimelineWord, shiftKey: boolean) => {
     if (!detail) return;
-    const target = detail.words[wordIndex];
-    if (!target) return;
-    setActiveFindingId(null);
     if (shiftKey && selAnchor !== null && detail.words[selAnchor]) {
-      const lo = Math.min(selAnchor, wordIndex);
-      const hi = Math.max(selAnchor, wordIndex);
+      const lo = Math.min(selAnchor, word.index);
+      const hi = Math.max(selAnchor, word.index);
       const first = detail.words[lo];
       const last = detail.words[hi];
       const next = { start_ms: first.start_ms, end_ms: Math.max(first.start_ms + 20, last.end_ms) };
+      setActiveFindingId(null);
+      spacePlayModeRef.current = 'selection';
       setDraftRange(next);
       setPlayheadMs(next.start_ms);
       if (!viewWindow || next.start_ms < viewWindow.start_ms || next.end_ms > viewWindow.end_ms) {
@@ -1215,20 +1852,26 @@ function FamilyEditorView() {
       }
       return;
     }
-    setSelAnchor(wordIndex);
-    const next = { start_ms: target.start_ms, end_ms: Math.max(target.start_ms + 20, target.end_ms) };
-    setDraftRange(next);
-    setPlayheadMs(next.start_ms);
-    if (!viewWindow || target.start_ms < viewWindow.start_ms || target.end_ms > viewWindow.end_ms) {
-      setViewWindow(windowAround(next.start_ms, next.end_ms, detail.session.duration_ms));
+    setSelAnchor(word.index);
+    if (!viewWindow || word.start_ms < viewWindow.start_ms || word.start_ms > viewWindow.end_ms) {
+      setViewWindow(windowAround(word.start_ms, Math.max(word.start_ms + 20, word.end_ms), detail.session.duration_ms));
     }
+    handleSeek(word.start_ms);
   };
 
-  const commitDraftAction = (action: 'mute' | 'skip' | 'restore') => {
+  const commitDraftAction = (
+    action: 'mute' | 'skip' | 'restore',
+    replacementText?: string | null,
+    transitionOverride?: { mode?: SkipTransition | null; ms?: number | null },
+    voiceRefSpansOverride?: VoiceRefSpan[],
+  ) => {
     if (!draftRange) return;
     if (action === 'restore') {
       if (activeFindingId) {
-        void applyRevision({ op: 'override', finding_id: activeFindingId, decision: 'restore' }, 'Restored finding.');
+        const fid = activeFindingId;
+        rememberIndexBeforeDelete(fid);
+        setActiveFindingId(null);
+        void applyRevision({ op: 'override', finding_id: fid, decision: 'restore' }, 'Removed from timeline (Ctrl+Z to undo).');
       } else {
         void applyRevision(
           { op: 'restore_range', start_ms: draftRange.start_ms, end_ms: draftRange.end_ms },
@@ -1237,31 +1880,133 @@ function FamilyEditorView() {
       }
       return;
     }
+    const cleanReplacement =
+      action === 'mute' && typeof replacementText === 'string'
+        ? replacementText.trim() || null
+        : action === 'mute' && replacementText === null
+          ? null
+          : undefined;
+    const hasTr = action === 'skip' && transitionOverride !== undefined;
+    const trMode = hasTr ? (transitionOverride?.mode ?? null) : undefined;
+    const trMs = hasTr && trMode !== 'cut' ? (transitionOverride?.ms ?? null) : null;
     if (activeFindingId) {
+      const existingFinding = detail?.findings.find((f) => f.finding_id === activeFindingId);
+      const payload: Record<string, unknown> = {
+        op: 'override',
+        finding_id: activeFindingId,
+        decision: action,
+        start_ms: draftRange.start_ms,
+        end_ms: draftRange.end_ms,
+      };
+      if (cleanReplacement !== undefined) {
+        payload.replacement_text = cleanReplacement;
+        if (cleanReplacement) {
+          payload.voice_ref_spans =
+            voiceRefSpansOverride !== undefined
+              ? voiceRefSpansOverride
+              : (existingFinding?.voice_ref_spans ?? []);
+        } else {
+          payload.voice_ref_spans = [];
+        }
+      } else if (action === 'mute' && voiceRefSpansOverride !== undefined && existingFinding?.replacement_text) {
+        payload.replacement_text = existingFinding.replacement_text;
+        payload.voice_ref_spans = voiceRefSpansOverride;
+      }
+      if (hasTr) {
+        payload.transition = trMode;
+        payload.transition_ms = trMs;
+      }
+      const trNote = hasTr
+        ? trMode
+          ? `Set skip transition to ${formatTransitionBadge(trMode, trMs)}.`
+          : 'Reset skip transition to default.'
+        : null;
+      const voiceNote =
+        voiceRefSpansOverride !== undefined
+          ? voiceRefSpansOverride.length > 0
+            ? `Saved custom actor voice (${voiceRefSpansOverride.length} span${voiceRefSpansOverride.length === 1 ? '' : 's'}).`
+            : 'Reset actor voice to Auto (±6s).'
+          : null;
       void applyRevision(
-        {
-          op: 'override',
-          finding_id: activeFindingId,
-          decision: action,
-          start_ms: draftRange.start_ms,
-          end_ms: draftRange.end_ms,
-        },
-        `Updated to ${action.toUpperCase()} (${formatMs(draftRange.start_ms)}–${formatMs(draftRange.end_ms)}).`,
+        payload,
+        voiceNote ??
+          trNote ??
+          (cleanReplacement
+            ? `Set replacement "${cleanReplacement}" (${formatMs(draftRange.start_ms)}–${formatMs(draftRange.end_ms)}).`
+            : `Updated to ${action.toUpperCase()} (${formatMs(draftRange.start_ms)}–${formatMs(draftRange.end_ms)}).`),
       );
       return;
     }
+    const payload: Record<string, unknown> = {
+      op: 'add_manual',
+      category: draftCategory,
+      action,
+      start_ms: draftRange.start_ms,
+      end_ms: draftRange.end_ms,
+      uncertain: false,
+    };
+    if (cleanReplacement) {
+      payload.replacement_text = cleanReplacement;
+      if (voiceRefSpansOverride && voiceRefSpansOverride.length > 0) {
+        payload.voice_ref_spans = voiceRefSpansOverride;
+      }
+    }
+    if (hasTr && trMode) {
+      payload.transition = trMode;
+      payload.transition_ms = trMs;
+    }
+    const targetStart = draftRange.start_ms;
+    const targetEnd = draftRange.end_ms;
     void applyRevision(
-      {
-        op: 'add_manual',
-        category: draftCategory,
-        action,
-        start_ms: draftRange.start_ms,
-        end_ms: draftRange.end_ms,
-        uncertain: false,
-      },
-      `Added ${action.toUpperCase()} (${formatMs(draftRange.start_ms)}–${formatMs(draftRange.end_ms)}).`,
-    );
+      payload,
+      cleanReplacement
+        ? `Added REPLACE "${cleanReplacement}" (${formatMs(targetStart)}–${formatMs(targetEnd)}).`
+        : `Added ${action.toUpperCase()} (${formatMs(targetStart)}–${formatMs(targetEnd)}).`,
+    ).then((updated) => {
+      if (!updated || (!cleanReplacement && !hasTr)) return;
+      const created = updated.findings.find(
+        (row) =>
+          row.finding_id.startsWith('manual-') &&
+          row.effective_start_ms === targetStart &&
+          row.effective_end_ms === targetEnd,
+      );
+      if (created) {
+        setActiveFindingId(created.finding_id);
+      }
+    });
   };
+
+  const fetchSuggestions = useCallback(
+    async (sessionId: string, startMs: number, endMs: number, useLlm: boolean) => {
+      const spanKey = `${sessionId}:${startMs}:${endMs}`;
+      setReplaceBusy(true);
+      try {
+        const res = await fetch(
+          `/family/sessions/${encodeURIComponent(sessionId)}/suggest-replacements`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ start_ms: startMs, end_ms: endMs, use_llm: useLlm }),
+          },
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as ReplacementSuggestionPayload;
+        setReplaceCache((prev) => ({ ...prev, [spanKey]: data }));
+      } finally {
+        setReplaceBusy(false);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!activeId || !draftRange || !activeFindingId) return;
+    const found = detail?.findings.find((f) => f.finding_id === activeFindingId) ?? null;
+    if (found && getModality(found) !== 'audio') return;
+    const spanKey = `${activeId}:${draftRange.start_ms}:${draftRange.end_ms}`;
+    if (replaceCache[spanKey]) return;
+    void fetchSuggestions(activeId, draftRange.start_ms, draftRange.end_ms, false);
+  }, [activeId, activeFindingId, detail?.findings, draftRange, fetchSuggestions, replaceCache]);
 
   const handleAlignWindow = async () => {
     if (!activeId || !draftRange) return;
@@ -1292,51 +2037,214 @@ function FamilyEditorView() {
     }
   };
 
-  const handleSeek = (movieMs: number) => {
-    setPlayheadMs(movieMs);
-    const video = videoRef.current;
-    if (!video || !previewWindow || !detail) return;
-    if (movieMs < previewWindow.start_ms || movieMs > previewWindow.end_ms) return;
-    if (previewMode === 'original') {
-      video.currentTime = (movieMs - previewWindow.start_ms) / 1000;
-      return;
-    }
-    const segs = keptSegments(previewWindow.start_ms, previewWindow.end_ms, detail.effective_edits);
-    let elapsed = 0;
-    for (const [s, e] of segs) {
-      if (movieMs <= s) {
-        video.currentTime = elapsed / 1000;
+  const autoCommitActiveRange = useCallback(
+    (startMs: number, endMs: number) => {
+      if (!detail || !activeFindingId || busy) return;
+      const found = detail.findings.find((f) => f.finding_id === activeFindingId);
+      if (!found || (found.decision !== 'mute' && found.decision !== 'skip')) return;
+      if (startMs === found.effective_start_ms && endMs === found.effective_end_ms) return;
+      const payload: Record<string, unknown> = {
+        op: 'override',
+        finding_id: found.finding_id,
+        decision: found.decision,
+        start_ms: startMs,
+        end_ms: endMs,
+      };
+      if (found.decision === 'mute' && found.replacement_text) {
+        payload.replacement_text = found.replacement_text;
+        payload.voice_ref_spans = found.voice_ref_spans ?? [];
+      }
+      if (found.decision === 'skip' && found.transition) {
+        payload.transition = found.transition;
+        payload.transition_ms = found.transition === 'cut' ? null : (found.transition_ms ?? null);
+      }
+      void applyRevision(
+        payload,
+        `Trimmed ${found.decision.toUpperCase()} (${formatMs(startMs)}–${formatMs(endMs)}).`,
+      );
+    },
+    [activeFindingId, applyRevision, busy, detail],
+  );
+
+  const seekVideoToMovieMs = useCallback(
+    (movieMs: number, targetMode: 'original' | 'edited' = previewMode) => {
+      setPlayheadMs(movieMs);
+      const video = videoRef.current;
+      if (!video || !previewWindow || !detail) return;
+      if (movieMs < previewWindow.start_ms || movieMs > previewWindow.end_ms) return;
+      if (targetMode === 'original') {
+        video.currentTime = (movieMs - previewWindow.start_ms) / 1000;
         return;
       }
-      if (movieMs <= e) {
-        video.currentTime = (elapsed + (movieMs - s)) / 1000;
-        return;
+      const { segs, overlaps } = keptSegmentsWithOverlap(
+        previewWindow.start_ms,
+        previewWindow.end_ms,
+        detail.effective_edits,
+        detail.session.default_skip_transition ?? 'cut',
+        detail.session.default_skip_transition_ms ?? 500,
+      );
+      let elapsed = 0;
+      for (let i = 0; i < segs.length; i += 1) {
+        const [s, e] = segs[i];
+        if (movieMs <= s) {
+          video.currentTime = elapsed / 1000;
+          return;
+        }
+        if (movieMs <= e) {
+          video.currentTime = (elapsed + (movieMs - s)) / 1000;
+          return;
+        }
+        elapsed += e - s - (overlaps[i] ?? 0);
       }
-      elapsed += e - s;
-    }
-    video.currentTime = elapsed / 1000;
-  };
+      video.currentTime = Math.max(0, elapsed) / 1000;
+    },
+    [detail, previewMode, previewWindow],
+  );
+
+  const handleSeek = useCallback(
+    (movieMs: number) => {
+      spacePlayModeRef.current = 'playhead';
+      selectionPlayEndRef.current = null;
+      seekVideoToMovieMs(movieMs);
+    },
+    [seekVideoToMovieMs],
+  );
+
+  const videoTimeToMovieMs = useCallback(
+    (clipMs: number): number | null => {
+      if (!previewWindow || !detail) return null;
+      if (previewMode === 'original') {
+        return Math.round(previewWindow.start_ms + clipMs);
+      }
+      const { segs, overlaps } = keptSegmentsWithOverlap(
+        previewWindow.start_ms,
+        previewWindow.end_ms,
+        detail.effective_edits,
+        detail.session.default_skip_transition ?? 'cut',
+        detail.session.default_skip_transition_ms ?? 500,
+      );
+      let remaining = clipMs;
+      for (let i = 0; i < segs.length; i += 1) {
+        const [s, e] = segs[i];
+        const len = e - s - (overlaps[i] ?? 0);
+        if (remaining <= len) {
+          return Math.round(s + remaining);
+        }
+        remaining -= len;
+      }
+      return previewWindow.end_ms;
+    },
+    [detail, previewMode, previewWindow],
+  );
 
   const handleVideoTimeUpdate = () => {
     const video = videoRef.current;
-    if (!video || !previewWindow || !detail) return;
-    const clipMs = video.currentTime * 1000;
-    if (previewMode === 'original') {
-      setPlayheadMs(Math.round(previewWindow.start_ms + clipMs));
-      return;
+    if (!video) return;
+    const movieMs = videoTimeToMovieMs(video.currentTime * 1000);
+    if (movieMs === null) return;
+    setPlayheadMs(movieMs);
+    if (selectionPlayEndRef.current !== null && movieMs >= selectionPlayEndRef.current) {
+      selectionPlayEndRef.current = null;
+      video.pause();
     }
-    const segs = keptSegments(previewWindow.start_ms, previewWindow.end_ms, detail.effective_edits);
-    let remaining = clipMs;
-    for (const [s, e] of segs) {
-      const len = e - s;
-      if (remaining <= len) {
-        setPlayheadMs(Math.round(s + remaining));
+  };
+
+  const playSelectionRange = useCallback(
+    (startMs: number, endMs: number) => {
+      if (!detail) return;
+      const found = activeFindingId
+        ? detail.findings.find((f) => f.finding_id === activeFindingId) ?? null
+        : null;
+      const overlapsSkip =
+        found?.decision === 'skip' ||
+        detail.effective_edits.some(
+          (edit) => edit.action === 'skip' && edit.end_ms > startMs && edit.start_ms < endMs,
+        );
+      const needsOriginal = previewMode === 'edited' && overlapsSkip;
+      const needsNewWindow =
+        !previewWindow || startMs < previewWindow.start_ms || endMs > previewWindow.end_ms;
+      if (needsOriginal || needsNewWindow) {
+        pendingSelectionPlayRef.current = { startMs, endMs };
+        if (needsOriginal) setPreviewMode('original');
+        if (needsNewWindow) {
+          setPreviewWindow(windowAround(startMs, endMs, detail.session.duration_ms));
+        }
         return;
       }
-      remaining -= len;
+      const video = videoRef.current;
+      if (!video) return;
+      seekVideoToMovieMs(startMs);
+      selectionPlayEndRef.current = endMs;
+      void video.play().catch(() => {
+        selectionPlayEndRef.current = null;
+      });
+    },
+    [activeFindingId, detail, previewMode, previewWindow, seekVideoToMovieMs],
+  );
+
+  const playFromPlayhead = useCallback(
+    (movieMs: number) => {
+      if (!detail) return;
+      selectionPlayEndRef.current = null;
+      const needsNewWindow =
+        !previewWindow || movieMs < previewWindow.start_ms || movieMs >= previewWindow.end_ms;
+      if (needsNewWindow) {
+        pendingSelectionPlayRef.current = { startMs: movieMs, endMs: null };
+        setPreviewWindow(
+          windowAround(
+            movieMs,
+            Math.min(detail.session.duration_ms, movieMs + 2000),
+            detail.session.duration_ms,
+          ),
+        );
+        return;
+      }
+      const video = videoRef.current;
+      if (!video) return;
+      seekVideoToMovieMs(movieMs);
+      void video.play().catch(() => undefined);
+    },
+    [detail, previewWindow, seekVideoToMovieMs],
+  );
+
+  const consumePendingSelectionPlay = useCallback(() => {
+    const pending = pendingSelectionPlayRef.current;
+    const video = videoRef.current;
+    if (!pending || !video || !previewWindow || !detail) return;
+    if (
+      pending.startMs < previewWindow.start_ms ||
+      (pending.endMs !== null && pending.endMs > previewWindow.end_ms)
+    ) {
+      return;
     }
-    setPlayheadMs(previewWindow.end_ms);
-  };
+    pendingSelectionPlayRef.current = null;
+    seekVideoToMovieMs(pending.startMs);
+    selectionPlayEndRef.current = pending.endMs;
+    void video.play().catch(() => {
+      selectionPlayEndRef.current = null;
+    });
+  }, [detail, previewWindow, seekVideoToMovieMs]);
+
+  useEffect(() => {
+    let rafId = 0;
+    const tick = () => {
+      const endMs = selectionPlayEndRef.current;
+      const video = videoRef.current;
+      if (endMs !== null && video && !video.paused) {
+        const movieMs = videoTimeToMovieMs(video.currentTime * 1000);
+        if (movieMs !== null) {
+          setPlayheadMs(movieMs);
+          if (movieMs >= endMs) {
+            selectionPlayEndRef.current = null;
+            video.pause();
+          }
+        }
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [videoTimeToMovieMs]);
 
   const handleZoom = (factor: number) => {
     if (!detail || !viewWindow) return;
@@ -1352,6 +2260,79 @@ function FamilyEditorView() {
     setViewWindow(clampWindow(viewWindow.start_ms + deltaMs, viewWindow.end_ms + deltaMs, detail.session.duration_ms));
   };
 
+  const handleBatchIgnore = useCallback(
+    (ids: string[]) => {
+      if (!detail || ids.length === 0 || busy) return;
+      const firstSlot = ids
+        .map((id) => filteredFindingsRef.current.findIndex((f) => f.finding_id === id))
+        .filter((idx) => idx >= 0)
+        .sort((a, b) => a - b)[0];
+      if (firstSlot !== undefined) {
+        lastNavIndexRef.current = firstSlot;
+      }
+      setSelectedFindingIds([]);
+      setActiveFindingId(null);
+      void applyRevision(
+        { op: 'batch_override', finding_ids: ids, decision: 'restore' },
+        `Ignored ${ids.length} item${ids.length === 1 ? '' : 's'} (Ctrl+Z to undo).`,
+      );
+    },
+    [applyRevision, busy, detail],
+  );
+
+  const handleGroupSelected = useCallback(
+    (ids: string[], action: 'mute' | 'skip') => {
+      if (!detail || ids.length === 0 || busy) return;
+      setSelectedFindingIds([]);
+      setActiveFindingId(null);
+      void applyRevision(
+        { op: 'group_findings', finding_ids: ids, action },
+        `Grouped ${ids.length} item${ids.length === 1 ? '' : 's'} into 1 ${action.toUpperCase()} (Ctrl+Z to undo).`,
+      ).then((updated) => {
+        if (!updated) return;
+        const created = updated.findings.find(
+          (row) => row.finding_id.startsWith('manual-') && row.effective_action === action && !detail.findings.some((old) => old.finding_id === row.finding_id),
+        );
+        if (created) {
+          spacePlayModeRef.current = 'selection';
+          setActiveFindingId(created.finding_id);
+          setDraftRange({ start_ms: created.effective_start_ms, end_ms: created.effective_end_ms });
+          setPlayheadMs(created.effective_start_ms);
+        }
+      });
+    },
+    [applyRevision, busy, detail],
+  );
+
+  const handleMarqueeSelect = (startMs: number, endMs: number, findingIds: string[]) => {
+    if (!detail) return;
+    if (findingIds.length === 1) {
+      const only = detail.findings.find((f) => f.finding_id === findingIds[0]);
+      if (only) {
+        focusRange(only.effective_start_ms, only.effective_end_ms, only.finding_id);
+        return;
+      }
+    }
+    if (findingIds.length > 1) {
+      const matched = detail.findings.filter((f) => findingIds.includes(f.finding_id));
+      const minStart = Math.min(...matched.map((f) => f.effective_start_ms));
+      const maxEnd = Math.max(...matched.map((f) => f.effective_end_ms));
+      spacePlayModeRef.current = 'selection';
+      setActiveFindingId(null);
+      setSelectedFindingIds(findingIds);
+      setDraftRange({ start_ms: minStart, end_ms: Math.max(minStart + 20, maxEnd) });
+      setPlayheadMs(minStart);
+      return;
+    }
+    if (endMs - startMs >= 40) {
+      spacePlayModeRef.current = 'selection';
+      setSelectedFindingIds([]);
+      setActiveFindingId(null);
+      setDraftRange({ start_ms: startMs, end_ms: endMs });
+      setPlayheadMs(startMs);
+    }
+  };
+
   // Keyboard shortcuts: Space play/pause, [ / ] set edges at playhead, Ctrl+Z undo.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1362,34 +2343,88 @@ function FamilyEditorView() {
         if (detail?.session.can_undo && !busy) void applyRevision({ op: 'undo' }, 'Undid last edit.');
         return;
       }
-      if (event.key === ' ' && videoRef.current) {
+      if (event.key === ' ') {
+        const video = videoRef.current;
+        if (!video && !draftRange) return;
         event.preventDefault();
-        if (videoRef.current.paused) void videoRef.current.play();
-        else videoRef.current.pause();
+        if (video && !video.paused) {
+          selectionPlayEndRef.current = null;
+          video.pause();
+          return;
+        }
+        if (event.shiftKey && video) {
+          selectionPlayEndRef.current = null;
+          void video.play();
+          return;
+        }
+        if (spacePlayModeRef.current === 'playhead' && playheadMs !== null) {
+          playFromPlayhead(playheadMs);
+          return;
+        }
+        if (draftRange) {
+          playSelectionRange(draftRange.start_ms, draftRange.end_ms);
+        }
         return;
+      }
+      if (event.key === 'Escape' && selectedFindingIds.length > 0) {
+        setSelectedFindingIds([]);
+        return;
+      }
+      if ((event.key === 'Delete' || event.key === 'Backspace') && selectedFindingIds.length > 0 && !busy) {
+        event.preventDefault();
+        handleBatchIgnore(selectedFindingIds);
+        return;
+      }
+      if ((event.key === 'Delete' || event.key === 'Backspace') && activeFindingId && !busy) {
+        const found = detail?.findings.find((f) => f.finding_id === activeFindingId);
+        if (found && found.decision !== 'restore' && found.decision !== 'disabled') {
+          event.preventDefault();
+          const fid = activeFindingId;
+          rememberIndexBeforeDelete(fid);
+          setActiveFindingId(null);
+          void applyRevision(
+            { op: 'override', finding_id: fid, decision: 'restore' },
+            'Removed from timeline (Ctrl+Z to undo).',
+          );
+          return;
+        }
       }
       if (event.key === '[' && playheadMs !== null && draftRange) {
         event.preventDefault();
-        setDraftRange({ start_ms: Math.min(draftRange.end_ms - 20, playheadMs), end_ms: draftRange.end_ms });
+        const nextStart = Math.min(draftRange.end_ms - 20, playheadMs);
+        setDraftRange({ start_ms: nextStart, end_ms: draftRange.end_ms });
+        autoCommitActiveRange(nextStart, draftRange.end_ms);
       }
       if (event.key === ']' && playheadMs !== null && draftRange) {
         event.preventDefault();
-        setDraftRange({ start_ms: draftRange.start_ms, end_ms: Math.max(draftRange.start_ms + 20, playheadMs) });
+        const nextEnd = Math.max(draftRange.start_ms + 20, playheadMs);
+        setDraftRange({ start_ms: draftRange.start_ms, end_ms: nextEnd });
+        autoCommitActiveRange(draftRange.start_ms, nextEnd);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [applyRevision, busy, detail?.session.can_undo, draftRange, playheadMs]);
+  }, [activeFindingId, applyRevision, autoCommitActiveRange, busy, detail?.findings, detail?.session.can_undo, draftRange, handleBatchIgnore, playFromPlayhead, playSelectionRange, playheadMs, rememberIndexBeforeDelete, selectedFindingIds]);
 
-  const { videoCount, audioCount } = useMemo(() => {
-    if (!detail) return { videoCount: 0, audioCount: 0 };
+  const { videoCount, audioCount, replacedCount, ignoredCount, activeUncertainCount } = useMemo(() => {
+    if (!detail) return { videoCount: 0, audioCount: 0, replacedCount: 0, ignoredCount: 0, activeUncertainCount: 0 };
     let video = 0;
     let audio = 0;
+    let replaced = 0;
+    let ignored = 0;
+    let uncertain = 0;
     for (const row of detail.findings) {
+      if (row.decision === 'disabled') continue;
+      if (row.decision === 'restore') {
+        ignored += 1;
+        continue;
+      }
       if (getModality(row) === 'video') video += 1;
       else audio += 1;
+      if (row.decision === 'mute' && row.replacement_text) replaced += 1;
+      if (row.uncertain) uncertain += 1;
     }
-    return { videoCount: video, audioCount: audio };
+    return { videoCount: video, audioCount: audio, replacedCount: replaced, ignoredCount: ignored, activeUncertainCount: uncertain };
   }, [detail]);
 
   const swallowPreview = useMemo(() => {
@@ -1397,7 +2432,7 @@ function FamilyEditorView() {
     let forSkip = 0;
     let forMute = 0;
     for (const row of detail.findings) {
-      if (row.finding_id === activeFindingId || row.decision === 'disabled') continue;
+      if (row.finding_id === activeFindingId || row.decision === 'disabled' || row.decision === 'restore') continue;
       if (row.effective_start_ms >= draftRange.start_ms && row.effective_end_ms <= draftRange.end_ms) {
         forSkip += 1;
         if (row.decision !== 'skip') forMute += 1;
@@ -1415,6 +2450,7 @@ function FamilyEditorView() {
         modality: getModality(row),
         decision: row.decision,
         uncertain: row.uncertain,
+        replacement_text: row.replacement_text ?? null,
       })),
     [detail?.findings],
   );
@@ -1422,11 +2458,13 @@ function FamilyEditorView() {
   const filteredFindings = useMemo(() => {
     if (!detail) return [];
     const rows = detail.findings.filter((row) => {
+      if (filterMode === 'restored') return row.decision === 'restore';
+      if (row.decision === 'restore' || row.decision === 'disabled') return false;
       if (filterMode === 'video') return getModality(row) === 'video';
       if (filterMode === 'audio') return getModality(row) === 'audio';
+      if (filterMode === 'replaced') return row.decision === 'mute' && Boolean(row.replacement_text);
       if (filterMode === 'uncertain') return row.uncertain;
       if (filterMode === 'profanity') return row.category === 'profanity';
-      if (filterMode === 'restored') return row.decision === 'restore';
       return true;
     });
     return [...rows].sort((a, b) => {
@@ -1435,23 +2473,59 @@ function FamilyEditorView() {
     });
   }, [detail, filterMode, sortMode]);
 
+  useEffect(() => {
+    filteredFindingsRef.current = filteredFindings;
+  }, [filteredFindings]);
+
   const navigateFinding = (direction: 'prev' | 'next' | 'next-uncertain') => {
     if (filteredFindings.length === 0) return;
     const currentIndex = filteredFindings.findIndex((f) => f.finding_id === activeFindingId);
     let target: FindingItem | undefined;
-    if (direction === 'prev') {
-      target = filteredFindings[currentIndex <= 0 ? filteredFindings.length - 1 : currentIndex - 1];
+    if (currentIndex >= 0) {
+      lastNavIndexRef.current = currentIndex;
+      if (direction === 'prev') {
+        target = filteredFindings[currentIndex === 0 ? filteredFindings.length - 1 : currentIndex - 1];
+      } else if (direction === 'next') {
+        target = filteredFindings[currentIndex >= filteredFindings.length - 1 ? 0 : currentIndex + 1];
+      } else {
+        const ordered = [
+          ...filteredFindings.slice(currentIndex + 1),
+          ...filteredFindings.slice(0, currentIndex + 1),
+        ];
+        target = ordered.find((f) => f.uncertain);
+      }
+    } else if (lastNavIndexRef.current !== null) {
+      const slot = lastNavIndexRef.current;
+      if (direction === 'prev') {
+        target = filteredFindings[slot > 0 ? Math.min(slot - 1, filteredFindings.length - 1) : filteredFindings.length - 1];
+      } else if (direction === 'next') {
+        target = filteredFindings[slot < filteredFindings.length ? slot : 0];
+      } else {
+        const start = Math.min(Math.max(0, slot), filteredFindings.length);
+        const ordered = [
+          ...filteredFindings.slice(start),
+          ...filteredFindings.slice(0, start),
+        ];
+        target = ordered.find((f) => f.uncertain);
+      }
+    } else if (direction === 'prev') {
+      target = filteredFindings[filteredFindings.length - 1];
     } else if (direction === 'next') {
-      target = filteredFindings[currentIndex < 0 || currentIndex >= filteredFindings.length - 1 ? 0 : currentIndex + 1];
+      target = filteredFindings[0];
     } else {
-      const ordered = [
-        ...filteredFindings.slice(Math.max(0, currentIndex + 1)),
-        ...filteredFindings.slice(0, Math.max(0, currentIndex + 1)),
-      ];
-      target = ordered.find((f) => f.uncertain);
+      target = filteredFindings.find((f) => f.uncertain);
     }
-    if (target) focusRange(target.effective_start_ms, target.effective_end_ms, target.finding_id);
+    if (target) {
+      const nextIdx = filteredFindings.findIndex((f) => f.finding_id === target!.finding_id);
+      if (nextIdx >= 0) lastNavIndexRef.current = nextIdx;
+      focusRange(target.effective_start_ms, target.effective_end_ms, target.finding_id);
+    }
   };
+
+  const leftInLanguageCount = useMemo(
+    () => (detail ? countLeftInLanguageHits(detail.words, detail.effective_edits) : 0),
+    [detail],
+  );
 
   const visibleWords = useMemo(() => {
     if (!detail) return [];
@@ -1460,22 +2534,82 @@ function FamilyEditorView() {
     return detail.words.slice(wordOffset, wordOffset + WINDOW_WORDS);
   }, [detail, wordOffset, wordSearch]);
 
-  const wordStatus = (word: TimelineWord): 'mute' | 'skip' | null => {
+  const wordStatus = (
+    word: TimelineWord,
+  ): { kind: 'skip' | 'mute' | 'replace'; replacementText?: string } | null => {
     if (!detail) return null;
-    let state: 'mute' | 'skip' | null = null;
+    let state: { kind: 'skip' | 'mute' | 'replace'; replacementText?: string } | null = null;
     for (const edit of detail.effective_edits) {
       if (word.end_ms > edit.start_ms && word.start_ms < edit.end_ms) {
-        if (edit.action === 'skip') return 'skip';
-        state = 'mute';
+        if (edit.action === 'skip') return { kind: 'skip' };
+        if (edit.replacement_text) {
+          state = { kind: 'replace', replacementText: edit.replacement_text };
+        } else if (state?.kind !== 'replace') {
+          state = { kind: 'mute' };
+        }
       }
     }
     return state;
   };
 
+  const handleSurroundModeChange = async (nextMode: 'front_lcr' | 'full_mix' | 'center_only') => {
+    try {
+      const res = await fetch('/family/settings/surround-mode', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ surround_mute_mode: nextMode }),
+      });
+      if (!res.ok) throw new Error('Could not update surround mute mode.');
+      setDetail((prev) =>
+        prev
+          ? { ...prev, session: { ...prev.session, surround_mute_mode: nextMode } }
+          : prev,
+      );
+      const label =
+        nextMode === 'front_lcr'
+          ? 'Front L+C+R'
+          : nextMode === 'full_mix'
+            ? 'All Non-LFE'
+            : 'Center Only';
+      setStatusNote(`Switched surround mute to ${label} — refreshing preview…`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not update surround mute mode.');
+    }
+  };
+
   const previewUrl =
     detail && detail.session.has_source_preview && previewWindow
-      ? `/family/sessions/${encodeURIComponent(detail.session.session_id)}/preview?start_ms=${previewWindow.start_ms}&end_ms=${previewWindow.end_ms}&mode=${previewMode}&rev=${detail.session.revision_sha256.slice(0, 8)}`
+      ? `/family/sessions/${encodeURIComponent(detail.session.session_id)}/preview?start_ms=${previewWindow.start_ms}&end_ms=${previewWindow.end_ms}&mode=${previewMode}&rev=${previewMode === 'edited' ? `${detail.session.revision_sha256.slice(0, 8)}-${detail.session.default_skip_transition ?? 'cut'}-${detail.session.default_skip_transition_ms ?? 500}-${detail.session.surround_mute_mode ?? 'front_lcr'}` : 'orig'}`
       : null;
+
+  useEffect(() => {
+    activePreviewUrlRef.current = previewUrl;
+    if (!previewUrl) {
+      setPreviewLoadState('idle');
+      setPreviewMeta(null);
+      return;
+    }
+    setPreviewLoadState('loading');
+    setPreviewMeta(null);
+  }, [previewUrl, previewMode]);
+
+  const fetchPreviewMeta = useCallback(() => {
+    if (previewMode !== 'edited' || !detail || !previewWindow || !previewUrl) return;
+    const requestedUrl = previewUrl;
+    const sessionId = detail.session.session_id;
+    const { start_ms, end_ms } = previewWindow;
+    void fetch(
+      `/family/sessions/${encodeURIComponent(sessionId)}/preview-meta?start_ms=${start_ms}&end_ms=${end_ms}&mode=edited`,
+    )
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (activePreviewUrlRef.current !== requestedUrl || !data) return;
+        if (typeof data.audio_mode === 'string' && typeof data.detail === 'string') {
+          setPreviewMeta({ audio_mode: data.audio_mode, detail: data.detail });
+        }
+      })
+      .catch(() => undefined);
+  }, [detail, previewMode, previewUrl, previewWindow]);
 
   const handleJump = () => {
     if (!detail) return;
@@ -1585,6 +2719,90 @@ function FamilyEditorView() {
   const completedSessions = useMemo(() => sessions.filter((s) => Boolean(s.archived)), [sessions]);
 
   const activeFinding = detail?.findings.find((f) => f.finding_id === activeFindingId) ?? null;
+  const activeIsAudioEdit = activeFinding
+    ? getModality(activeFinding) === 'audio'
+    : draftCategory !== 'sexual_scene';
+  const activeReplacementText =
+    activeFinding?.replacement_text ??
+    (draftRange
+      ? detail?.effective_edits.find(
+          (edit) =>
+            edit.action === 'mute' &&
+            Boolean(edit.replacement_text) &&
+            edit.start_ms === draftRange.start_ms &&
+            edit.end_ms === draftRange.end_ms,
+        )?.replacement_text ?? null
+      : null);
+  const activeVoiceRefSpans: VoiceRefSpan[] =
+    activeFinding?.voice_ref_spans ??
+    (draftRange
+      ? detail?.effective_edits.find(
+          (edit) =>
+            edit.action === 'mute' &&
+            Boolean(edit.replacement_text) &&
+            edit.start_ms === draftRange.start_ms &&
+            edit.end_ms === draftRange.end_ms,
+        )?.voice_ref_spans ?? []
+      : []);
+  const activeVoiceRefSec =
+    activeVoiceRefSpans.reduce((acc, s) => acc + Math.max(0, s.end_ms - s.start_ms), 0) / 1000;
+  const draftHasUnalignedWords = useMemo(
+    () =>
+      Boolean(
+        detail &&
+          draftRange &&
+          detail.words.some(
+            (w) =>
+              !w.aligned &&
+              w.end_ms > draftRange.start_ms &&
+              w.start_ms < draftRange.end_ms,
+          ),
+      ),
+    [detail, draftRange],
+  );
+  const replaceSpanKey = activeId && draftRange && activeIsAudioEdit
+    ? `${activeId}:${draftRange.start_ms}:${draftRange.end_ms}`
+    : null;
+  const activeSuggestions = replaceSpanKey ? replaceCache[replaceSpanKey] ?? null : null;
+
+  useEffect(() => {
+    setReplaceDraft(activeReplacementText ?? '');
+  }, [activeFinding?.finding_id, activeReplacementText]);
+
+  const defaultSkipTransition: SkipTransition = detail?.session.default_skip_transition ?? 'cut';
+  const defaultSkipTransitionMs = detail?.session.default_skip_transition_ms ?? 500;
+  const activeIsSkipEdit = activeFinding
+    ? activeFinding.decision === 'skip'
+    : draftCategory === 'sexual_scene';
+  const activeSkipTransition = activeFinding?.transition ?? null;
+  const activeSkipTransitionMs = activeFinding?.transition_ms ?? null;
+  const effectiveSkipMode: SkipTransition = activeSkipTransition ?? defaultSkipTransition;
+  const effectiveSkipMs =
+    effectiveSkipMode === 'cut'
+      ? 0
+      : (activeSkipTransitionMs ?? defaultSkipTransitionMs);
+
+  useEffect(() => {
+    setTransitionMsDraft(String(activeSkipTransitionMs ?? defaultSkipTransitionMs));
+  }, [activeFinding?.finding_id, activeSkipTransitionMs, defaultSkipTransitionMs]);
+
+  const adjacentShortClipMs = useMemo(() => {
+    if (!detail || !draftRange || !activeIsSkipEdit || effectiveSkipMode === 'cut') return null;
+    const skips = detail.effective_edits
+      .filter((e) => e.action === 'skip')
+      .sort((a, b) => a.start_ms - b.start_ms);
+    let prevEnd = 0;
+    let nextStart = detail.session.duration_ms;
+    for (const s of skips) {
+      if (s.end_ms <= draftRange.start_ms) prevEnd = Math.max(prevEnd, s.end_ms);
+      else if (s.start_ms >= draftRange.end_ms) {
+        nextStart = Math.min(nextStart, s.start_ms);
+        break;
+      }
+    }
+    const minSide = Math.min(draftRange.start_ms - prevEnd, nextStart - draftRange.end_ms);
+    return minSide < Math.max(400, Math.round(effectiveSkipMs * 2.5)) ? Math.max(0, minSide) : null;
+  }, [activeIsSkipEdit, detail, draftRange, effectiveSkipMode, effectiveSkipMs]);
 
   return (
     <div className="h-full flex flex-col gap-3 overflow-hidden">
@@ -1854,7 +3072,16 @@ function FamilyEditorView() {
                     `Render stopped: ${renderState.error ?? 'Unknown error'}`}
                 </span>
               </div>
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-3">
+                {renderState.status === 'running' && typeof renderState.fps === 'number' && (
+                  <span className="font-mono text-sky-200 tabular-nums">{renderState.fps.toFixed(1)} fps</span>
+                )}
+                {renderState.status === 'running' && typeof renderState.speed === 'number' && (
+                  <span className="font-mono text-cyan-200 tabular-nums">{renderState.speed.toFixed(2)}×</span>
+                )}
+                {renderState.status === 'running' && formatEta(renderState.eta_seconds) && (
+                  <span className="font-mono text-emerald-200 tabular-nums">ETA {formatEta(renderState.eta_seconds)}</span>
+                )}
                 {elapsed && (
                   <span className="font-mono text-[var(--text-muted)]">Elapsed {elapsed}</span>
                 )}
@@ -2075,15 +3302,39 @@ function FamilyEditorView() {
                     onChange={(e) => setEditionLabel(e.target.value)}
                   />
                 </div>
-                <div className="text-[11px] text-[var(--text-muted)]">
-                  Will render &amp; verify in staging, then move to:{' '}
-                  <span className="font-mono text-emerald-200">
-                    {mediaKind === 'movie'
-                      ? `${renderOptions?.jellyfin_movie_folder_name ?? 'Movies'}/${libraryTitle.trim() || 'Title'}${libraryYear.trim() ? ` (${libraryYear.trim()})` : ''}/${libraryTitle.trim() || 'Title'}${libraryYear.trim() ? ` (${libraryYear.trim()})` : ''} - ${editionLabel.trim() || 'Family'}.mkv`
-                      : `${renderOptions?.jellyfin_tv_folder_name ?? 'TV Shows'}/${libraryTitle.trim() || 'Series'}/Season ${String(Number(seasonNumber) || 1).padStart(2, '0')}/${libraryTitle.trim() || 'Series'} - ${episodeId.trim().toUpperCase() || 'S01E01'} - ${editionLabel.trim() || 'Family'}.mkv`}
-                  </span>{' '}
-                  (never overwrites existing files; original stays untouched)
-                </div>
+                {(() => {
+                  const trimmedTitle = libraryTitle.trim();
+                  const trimmedYear = libraryYear.trim();
+                  const trimmedEdition = editionLabel.trim() || 'Family';
+                  const suggestedKind = renderOptions?.suggested_media_kind ?? 'movie';
+                  const matchesSuggested =
+                    Boolean(renderOptions?.matched_existing_folder) &&
+                    mediaKind === suggestedKind &&
+                    trimmedTitle === (renderOptions?.suggested_title ?? '').trim() &&
+                    (mediaKind === 'tv' || trimmedYear === (renderOptions?.suggested_year ?? '').trim());
+                  const movieFolder = matchesSuggested
+                    ? renderOptions!.matched_existing_folder!
+                    : `${trimmedTitle || 'Title'}${trimmedYear ? ` (${trimmedYear})` : ''}`;
+                  const tvFolder = matchesSuggested
+                    ? renderOptions!.matched_existing_folder!
+                    : trimmedTitle || 'Series';
+                  const previewPath =
+                    mediaKind === 'movie'
+                      ? `${renderOptions?.jellyfin_movie_folder_name ?? 'Movies'}/${movieFolder}/${movieFolder} - ${trimmedEdition}.mkv`
+                      : `${renderOptions?.jellyfin_tv_folder_name ?? 'TV Shows'}/${tvFolder}/Season ${String(Number(seasonNumber) || 1).padStart(2, '0')}/${tvFolder} - ${episodeId.trim().toUpperCase() || 'S01E01'} - ${trimmedEdition}.mkv`;
+                  return (
+                    <div className="text-[11px] text-[var(--text-muted)] flex flex-wrap items-center gap-1.5">
+                      <span>Will render &amp; verify in staging, then move to:</span>
+                      <span className="font-mono text-emerald-200">{previewPath}</span>
+                      {matchesSuggested && (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 text-[10px] font-medium">
+                          Matches existing Jellyfin folder
+                        </span>
+                      )}
+                      <span>(never overwrites existing files; original stays untouched)</span>
+                    </div>
+                  );
+                })()}
               </>
             ) : (
               <input
@@ -2116,6 +3367,19 @@ function FamilyEditorView() {
                 <option value="__compatible__">Compatible H.264 + FLAC</option>
                 <option value="__lossless__">Lossless FFV1 + FLAC</option>
               </optgroup>
+            </select>
+            <span className="text-[var(--text-muted)] font-medium ml-1">CPU Threads:</span>
+            <select
+              className="input text-xs w-44"
+              value={String(renderThreads)}
+              onChange={(e) => setRenderThreads(Number(e.target.value))}
+              aria-label="FFmpeg CPU Threads"
+            >
+              <option value="0">Auto (all cores — fastest)</option>
+              <option value="2">2 threads (quiet)</option>
+              <option value="4">4 threads (balanced)</option>
+              <option value="8">8 threads (high)</option>
+              <option value="12">12 threads (max)</option>
             </select>
           </div>
           {!isStandalone && activeProfile && (
@@ -2235,7 +3499,18 @@ function FamilyEditorView() {
                         : 'Family MKV passed stream and full-decode verification in staging!')}
                     {renderState.status === 'failed' && `Render stopped: ${renderState.error ?? 'Unknown error'}`}
                   </span>
-                  <span className="font-mono font-bold tabular-nums">{pctLabel}</span>
+                  <span className="flex items-center gap-2 font-mono tabular-nums">
+                    {renderState.status === 'running' && typeof renderState.fps === 'number' && (
+                      <span className="text-sky-200">{renderState.fps.toFixed(1)} fps</span>
+                    )}
+                    {renderState.status === 'running' && typeof renderState.speed === 'number' && (
+                      <span className="text-cyan-200">{renderState.speed.toFixed(2)}×</span>
+                    )}
+                    {renderState.status === 'running' && formatEta(renderState.eta_seconds) && (
+                      <span className="text-emerald-200">ETA {formatEta(renderState.eta_seconds)}</span>
+                    )}
+                    <span className="font-bold">{pctLabel}</span>
+                  </span>
                 </div>
                 <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
                   <div
@@ -2292,7 +3567,7 @@ function FamilyEditorView() {
             <span className="font-semibold text-white">v{detail.session.revision_version}</span>
             <span className="text-amber-300">{detail.session.mute_count} mutes ({(detail.session.total_muted_ms / 1000).toFixed(1)}s)</span>
             <span className="text-rose-300">{detail.session.skip_count} skips ({(detail.session.total_removed_ms / 1000).toFixed(1)}s)</span>
-            <span className="text-sky-300">{detail.session.uncertain_count} uncertain</span>
+            <span className="text-sky-300">{activeUncertainCount} uncertain</span>
             <label className="flex items-center gap-1.5 cursor-pointer">
               <input
                 type="checkbox"
@@ -2324,6 +3599,19 @@ function FamilyEditorView() {
               </div>
               <div className="flex items-center gap-1.5">
                 <button
+                  type="button"
+                  disabled={!detail.session.has_source_preview}
+                  title="Play only the span between the cyan bars (Spacebar; Shift+Space plays full window)"
+                  className="px-2.5 py-1 rounded text-xs font-medium bg-cyan-500/20 text-cyan-100 border border-cyan-400/40 hover:bg-cyan-500/30 disabled:opacity-40"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    spacePlayModeRef.current = 'selection';
+                    playSelectionRange(draftRange.start_ms, draftRange.end_ms);
+                  }}
+                >
+                  ▶ Play Selection (Space)
+                </button>
+                <button
                   className={`px-2.5 py-1 rounded text-xs font-medium ${previewMode === 'original' ? 'bg-blue-500/30 text-blue-200 border border-blue-400/50' : 'bg-[var(--bg-tertiary)] text-[var(--text-muted)]'}`}
                   onClick={() => setPreviewMode('original')}
                 >
@@ -2335,6 +3623,51 @@ function FamilyEditorView() {
                 >
                   Edited (After)
                 </button>
+                {previewMode === 'edited' && previewLoadState === 'loading' && (
+                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-violet-500/20 border border-violet-400/45 text-violet-100 text-[11px] font-medium">
+                    <span className="h-1.5 w-1.5 rounded-full bg-violet-300 animate-pulse" />
+                    Rendering Edited preview…
+                  </span>
+                )}
+                {previewMode === 'edited' && previewLoadState === 'error' && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-500/20 border border-red-400/45 text-red-200 text-[11px] font-medium">
+                    Preview failed to load
+                  </span>
+                )}
+                {previewMode === 'edited' && previewLoadState === 'ready' && previewMeta && (
+                  <div className="inline-flex items-center gap-1.5 flex-wrap">
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-medium max-w-[360px] truncate ${
+                        previewMeta.audio_mode === 'word_replace'
+                          ? 'bg-violet-500/25 border-violet-400/50 text-violet-100'
+                          : previewMeta.audio_mode === 'stem_mute_fallback'
+                            ? 'bg-amber-500/20 border-amber-400/50 text-amber-100'
+                            : previewMeta.audio_mode === 'stem_mute'
+                              ? 'bg-emerald-500/20 border-emerald-400/45 text-emerald-100'
+                              : 'bg-slate-700/60 border-slate-500/40 text-slate-200'
+                      }`}
+                      title={previewMeta.detail}
+                    >
+                      {previewMeta.audio_mode === 'word_replace' || previewMeta.audio_mode === 'stem_mute'
+                        ? `✓ ${previewMeta.detail}`
+                        : previewMeta.audio_mode === 'stem_mute_fallback'
+                          ? `⚠ ${previewMeta.detail}`
+                          : previewMeta.detail}
+                    </span>
+                    {previewMeta.audio_mode === 'stem_mute_fallback' &&
+                      activeIsAudioEdit &&
+                      activeReplacementText &&
+                      /clean speech|actor voice/i.test(previewMeta.detail) && (
+                        <button
+                          type="button"
+                          className="px-2 py-0.5 rounded-full bg-violet-500/25 border border-violet-400/50 hover:bg-violet-500/40 text-violet-100 text-[11px] font-medium"
+                          onClick={() => setVoiceModalOpen(true)}
+                        >
+                          Pick Actor Voice…
+                        </button>
+                      )}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -2345,6 +3678,25 @@ function FamilyEditorView() {
                 controls
                 src={previewUrl}
                 onTimeUpdate={handleVideoTimeUpdate}
+                onLoadedMetadata={consumePendingSelectionPlay}
+                onLoadedData={() => {
+                  setPreviewLoadState('ready');
+                  fetchPreviewMeta();
+                }}
+                onCanPlay={() => {
+                  setPreviewLoadState('ready');
+                  fetchPreviewMeta();
+                  consumePendingSelectionPlay();
+                }}
+                onError={() => {
+                  setPreviewLoadState('error');
+                }}
+                onPause={() => {
+                  selectionPlayEndRef.current = null;
+                }}
+                onEnded={() => {
+                  selectionPlayEndRef.current = null;
+                }}
                 className="w-full max-h-48 rounded-lg bg-black"
               />
             ) : (
@@ -2361,6 +3713,7 @@ function FamilyEditorView() {
               effectiveEdits={detail.effective_edits}
               findings={timelineFindings}
               activeFindingId={activeFindingId}
+              selectedFindingIds={selectedFindingIds}
               draftStartMs={draftRange.start_ms}
               draftEndMs={draftRange.end_ms}
               draftLabel={
@@ -2370,13 +3723,75 @@ function FamilyEditorView() {
               }
               playheadMs={playheadMs}
               peaks={peaks}
-              onChangeDraft={(s, e) => setDraftRange({ start_ms: s, end_ms: e })}
+              onChangeDraft={(s, e) => {
+                spacePlayModeRef.current = 'selection';
+                setDraftRange({ start_ms: s, end_ms: e });
+              }}
+              onCommitDraft={(s, e) => {
+                spacePlayModeRef.current = 'selection';
+                autoCommitActiveRange(s, e);
+              }}
               onSeek={handleSeek}
               onZoom={handleZoom}
               onPan={handlePan}
               onFitSelection={() => setViewWindow(windowAround(draftRange.start_ms, draftRange.end_ms, detail.session.duration_ms))}
-              onSelectWord={handleSelectWord}
+              onWordActionMenu={openWordMenu}
+              onMarqueeSelect={handleMarqueeSelect}
+              onSelectFinding={(fid) => {
+                const found = detail.findings.find((f) => f.finding_id === fid);
+                if (found) {
+                  focusRange(found.effective_start_ms, found.effective_end_ms, found.finding_id);
+                }
+              }}
             />
+
+            {/* Multi-select batch action bar */}
+            {selectedFindingIds.length > 0 && (() => {
+              const selRows = detail.findings.filter((f) => selectedFindingIds.includes(f.finding_id));
+              const selVid = selRows.filter((f) => getModality(f) === 'video').length;
+              const selAud = selRows.length - selVid;
+              return (
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-indigo-400/50 bg-indigo-500/15 px-3 py-2 text-xs">
+                  <span className="font-semibold text-indigo-100">
+                    Selected {selRows.length} items
+                  </span>
+                  <span className="text-indigo-200/80">
+                    ({selVid} Video · {selAud} Audio)
+                  </span>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className="px-2.5 py-1 rounded bg-rose-500/90 hover:bg-rose-400 text-white font-semibold disabled:opacity-40"
+                    onClick={() => handleGroupSelected(selectedFindingIds, 'skip')}
+                  >
+                    Group as 1 Skip
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className="px-2.5 py-1 rounded bg-amber-500/90 hover:bg-amber-400 text-slate-950 font-semibold disabled:opacity-40"
+                    onClick={() => handleGroupSelected(selectedFindingIds, 'mute')}
+                  >
+                    Group as 1 Mute
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className="px-2.5 py-1 rounded bg-emerald-600/90 hover:bg-emerald-500 text-white font-semibold disabled:opacity-40"
+                    onClick={() => handleBatchIgnore(selectedFindingIds)}
+                  >
+                    Delete / Ignore All ({selRows.length})
+                  </button>
+                  <button
+                    type="button"
+                    className="ml-auto text-[var(--text-muted)] hover:text-white underline"
+                    onClick={() => setSelectedFindingIds([])}
+                  >
+                    Clear (Esc)
+                  </button>
+                </div>
+              );
+            })()}
 
             {/* Unified Action Bar */}
             <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-[var(--border-color)] text-xs">
@@ -2386,14 +3801,24 @@ function FamilyEditorView() {
               <button
                 className="px-2 py-1 rounded bg-[var(--bg-tertiary)] hover:bg-slate-600 text-white"
                 disabled={playheadMs === null}
-                onClick={() => playheadMs !== null && setDraftRange({ start_ms: Math.min(draftRange.end_ms - 20, playheadMs), end_ms: draftRange.end_ms })}
+                onClick={() => {
+                  if (playheadMs === null) return;
+                  const nextStart = Math.min(draftRange.end_ms - 20, playheadMs);
+                  setDraftRange({ start_ms: nextStart, end_ms: draftRange.end_ms });
+                  autoCommitActiveRange(nextStart, draftRange.end_ms);
+                }}
               >
                 Start @ Playhead [
               </button>
               <button
                 className="px-2 py-1 rounded bg-[var(--bg-tertiary)] hover:bg-slate-600 text-white"
                 disabled={playheadMs === null}
-                onClick={() => playheadMs !== null && setDraftRange({ start_ms: draftRange.start_ms, end_ms: Math.max(draftRange.start_ms + 20, playheadMs) })}
+                onClick={() => {
+                  if (playheadMs === null) return;
+                  const nextEnd = Math.max(draftRange.start_ms + 20, playheadMs);
+                  setDraftRange({ start_ms: draftRange.start_ms, end_ms: nextEnd });
+                  autoCommitActiveRange(draftRange.start_ms, nextEnd);
+                }}
               >
                 End @ Playhead ]
               </button>
@@ -2421,8 +3846,13 @@ function FamilyEditorView() {
               <button className="px-3 py-1 rounded bg-rose-500/90 hover:bg-rose-400 text-white font-semibold" disabled={busy} onClick={() => commitDraftAction('skip')}>
                 Skip / Cut
               </button>
-              <button className="px-3 py-1 rounded bg-emerald-600/90 hover:bg-emerald-500 text-white font-semibold" disabled={busy} onClick={() => commitDraftAction('restore')}>
-                Keep
+              <button
+                className="px-3 py-1 rounded bg-emerald-600/90 hover:bg-emerald-500 text-white font-semibold"
+                disabled={busy}
+                title="Ignore this suggestion and remove it from timeline (Delete key)"
+                onClick={() => commitDraftAction('restore')}
+              >
+                Ignore (Del)
               </button>
               <button
                 className="px-2.5 py-1 rounded bg-sky-600/80 hover:bg-sky-500 text-white font-medium disabled:opacity-40"
@@ -2439,6 +3869,242 @@ function FamilyEditorView() {
               )}
             </div>
 
+            {activeIsAudioEdit && draftRange && activeId && (
+              <div className="rounded-lg border border-violet-500/30 bg-violet-500/5 px-3 py-2 flex flex-col gap-1.5 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-violet-200">Word Replace (optional):</span>
+                  {activeReplacementText && (
+                    <span className="px-2 py-0.5 rounded-full bg-violet-500/30 border border-violet-400/55 text-violet-100 font-semibold">
+                      Replaced → &ldquo;{activeReplacementText}&rdquo;
+                    </span>
+                  )}
+                  {(activeSuggestions?.flagged_text || activeFinding?.flagged_text) && (
+                    <span className="font-mono text-rose-200 bg-rose-500/15 px-1.5 py-0.5 rounded">
+                      &ldquo;{activeSuggestions?.flagged_text || activeFinding?.flagged_text}&rdquo;
+                    </span>
+                  )}
+                  {draftHasUnalignedWords && (
+                    <button
+                      type="button"
+                      disabled={busy || !detail.session.has_source_preview}
+                      title="Selected word(s) use approximate Whisper timing (dashed border). Click to run Nyra alignment ±1 min."
+                      className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/50 text-amber-100 hover:bg-amber-500/30 font-medium disabled:opacity-40"
+                      onClick={() => void handleAlignWindow()}
+                    >
+                      ⚠ Approx timing — Tighten ±1m (Nyra)
+                    </button>
+                  )}
+                  {activeSuggestions && (
+                    <span className="text-[var(--text-muted)]">
+                      {activeSuggestions.original_syllables} syl · {activeSuggestions.duration_ms} ms · {activeSuggestions.inferred_role}
+                    </span>
+                  )}
+                  <label className="ml-auto inline-flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                    <span>Surround:</span>
+                    <select
+                      value={detail?.session.surround_mute_mode ?? 'front_lcr'}
+                      onChange={(e) =>
+                        void handleSurroundModeChange(
+                          e.target.value as 'front_lcr' | 'full_mix' | 'center_only',
+                        )
+                      }
+                      title="Which surround channels to run vocal-stem muting on (Front L+C+R stops voices panned into L/R)"
+                      className="rounded bg-[var(--bg-primary)] border border-[var(--border-color)] px-1.5 py-0.5 text-[11px] text-white"
+                    >
+                      <option value="front_lcr">Front L+C+R</option>
+                      <option value="full_mix">All Non-LFE</option>
+                      <option value="center_only">Center Only</option>
+                    </select>
+                  </label>
+                  <button
+                    type="button"
+                    disabled={replaceBusy}
+                    className="px-2 py-0.5 rounded bg-[var(--bg-tertiary)] text-cyan-200 hover:bg-slate-600 disabled:opacity-50"
+                    onClick={() => void fetchSuggestions(activeId, draftRange.start_ms, draftRange.end_ms, true)}
+                  >
+                    {replaceBusy ? 'Thinking…' : 'More AI ideas'}
+                  </button>
+                </div>
+                {activeSuggestions && activeSuggestions.suggestions.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {activeSuggestions.suggestions.map((sug) => {
+                      const fitStyle =
+                        sug.fit === 'great'
+                          ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-100 hover:bg-emerald-500/25'
+                          : sug.fit === 'tight'
+                            ? 'border-amber-400/50 bg-amber-500/15 text-amber-100 hover:bg-amber-500/25'
+                            : 'border-slate-500/50 bg-slate-700/40 text-slate-200 hover:bg-slate-600/50';
+                      return (
+                        <button
+                          key={`${sug.source}-${sug.word}`}
+                          type="button"
+                          title={`${sug.reason} (${sug.estimated_ratio.toFixed(2)}× est. timing · ${sug.source})`}
+                          className={`px-2 py-0.5 rounded border text-[11px] transition ${fitStyle}`}
+                          onClick={() => {
+                            setReplaceDraft(sug.word);
+                            commitDraftAction('mute', sug.word);
+                          }}
+                        >
+                          {sug.word}{' '}
+                          <span className="opacity-70 font-mono text-[10px]">
+                            {sug.syllables}s · {sug.estimated_ratio.toFixed(2)}×
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    maxLength={60}
+                    value={replaceDraft}
+                    onChange={(event) => setReplaceDraft(event.target.value)}
+                    placeholder='Custom word or short phrase (e.g. "butt", or select full phrase)…'
+                    className="flex-1 min-w-[180px] rounded bg-[var(--bg-primary)] border border-[var(--border-color)] px-2 py-1 text-xs text-white"
+                  />
+                  <button
+                    type="button"
+                    disabled={busy || !replaceDraft.trim()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-violet-600/90 hover:bg-violet-500 text-white font-semibold disabled:opacity-40"
+                    onClick={() => commitDraftAction('mute', replaceDraft)}
+                  >
+                    {busy && <span className="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />}
+                    {busy ? 'Applying…' : 'Apply Replace'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy || !(activeReplacementText || replaceDraft.trim())}
+                    title="Pick specific nearby words spoken by this actor to clone their voice accurately"
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border font-medium disabled:opacity-40 ${
+                      activeVoiceRefSpans.length > 0
+                        ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-100 hover:bg-emerald-500/30'
+                        : 'bg-slate-800 border-violet-400/45 text-violet-100 hover:bg-violet-500/20'
+                    }`}
+                    onClick={() => setVoiceModalOpen(true)}
+                  >
+                    {activeVoiceRefSpans.length > 0
+                      ? `Actor Voice: ${activeVoiceRefSec.toFixed(1)}s (${activeVoiceRefSpans.length})`
+                      : 'Pick Actor Voice…'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy || !activeReplacementText}
+                    className="px-2.5 py-1 rounded bg-[var(--bg-tertiary)] hover:bg-slate-600 text-slate-200 disabled:opacity-40"
+                    onClick={() => {
+                      setReplaceDraft('');
+                      commitDraftAction('mute', null);
+                    }}
+                  >
+                    Clear (Stem Mute)
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {activeIsSkipEdit && draftRange && (
+              <div className="rounded-lg border border-rose-500/30 bg-rose-500/5 px-3 py-2 flex flex-col gap-1.5 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-rose-200">Cut Transition:</span>
+                  <span className="px-2 py-0.5 rounded-full bg-rose-500/20 border border-rose-400/40 text-rose-100 font-medium">
+                    {activeSkipTransition
+                      ? formatTransitionBadge(activeSkipTransition, activeSkipTransitionMs ?? defaultSkipTransitionMs)
+                      : `Default (${formatTransitionBadge(defaultSkipTransition, defaultSkipTransitionMs)})`}
+                  </span>
+                  {adjacentShortClipMs !== null && (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/45 text-amber-100 text-[11px]">
+                      ⚠ Short clip nearby ({(adjacentShortClipMs / 1000).toFixed(2)}s) — auto-clamps or stays hard cut
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className={`px-2 py-0.5 rounded border transition disabled:opacity-40 ${
+                      activeSkipTransition === null
+                        ? 'border-cyan-400/70 bg-cyan-500/25 text-cyan-100 font-semibold'
+                        : 'border-[var(--border-color)] bg-[var(--bg-tertiary)] text-slate-200 hover:bg-slate-600'
+                    }`}
+                    onClick={() => commitDraftAction('skip', undefined, { mode: null, ms: null })}
+                  >
+                    Default ({TRANSITION_LABELS[defaultSkipTransition]})
+                  </button>
+                  {(['cut', 'dip_to_black', 'dissolve'] as const).map((mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      disabled={busy}
+                      className={`px-2 py-0.5 rounded border transition disabled:opacity-40 ${
+                        activeSkipTransition === mode
+                          ? 'border-rose-400/70 bg-rose-500/30 text-white font-semibold'
+                          : 'border-[var(--border-color)] bg-[var(--bg-tertiary)] text-slate-200 hover:bg-slate-600'
+                      }`}
+                      onClick={() =>
+                        commitDraftAction('skip', undefined, {
+                          mode,
+                          ms: mode === 'cut' ? null : (activeSkipTransitionMs ?? defaultSkipTransitionMs),
+                        })
+                      }
+                    >
+                      {TRANSITION_LABELS[mode]}
+                    </button>
+                  ))}
+                </div>
+                {effectiveSkipMode !== 'cut' && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[var(--text-muted)]">Length:</span>
+                    {[200, 400, 500, 800, 1000, 1500].map((ms) => (
+                      <button
+                        key={ms}
+                        type="button"
+                        disabled={busy}
+                        className={`px-2 py-0.5 rounded border font-mono text-[11px] transition disabled:opacity-40 ${
+                          effectiveSkipMs === ms
+                            ? 'border-rose-400/70 bg-rose-500/30 text-white font-semibold'
+                            : 'border-[var(--border-color)] bg-[var(--bg-primary)] text-slate-200 hover:bg-slate-700'
+                        }`}
+                        onClick={() => {
+                          setTransitionMsDraft(String(ms));
+                          commitDraftAction('skip', undefined, { mode: effectiveSkipMode, ms });
+                        }}
+                      >
+                        {(ms / 1000).toFixed(1)}s
+                      </button>
+                    ))}
+                    <input
+                      type="number"
+                      min={100}
+                      max={2000}
+                      step={50}
+                      value={transitionMsDraft}
+                      onChange={(e) => setTransitionMsDraft(e.target.value)}
+                      aria-label="Custom transition milliseconds"
+                      className="w-20 rounded bg-[var(--bg-primary)] border border-[var(--border-color)] px-2 py-0.5 text-[11px] font-mono text-white"
+                    />
+                    <span className="text-[var(--text-muted)] text-[11px]">ms</span>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      className="px-2 py-0.5 rounded bg-rose-600/90 hover:bg-rose-500 text-white font-semibold disabled:opacity-40"
+                      onClick={() => {
+                        const parsed = Math.max(100, Math.min(2000, Math.round(Number(transitionMsDraft) || defaultSkipTransitionMs)));
+                        setTransitionMsDraft(String(parsed));
+                        commitDraftAction('skip', undefined, { mode: effectiveSkipMode, ms: parsed });
+                      }}
+                    >
+                      Apply
+                    </button>
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      {effectiveSkipMode === 'dip_to_black'
+                        ? 'Audio fades smoothly to silence and back in.'
+                        : 'Audio crossfades with video (shortens output slightly).'}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Full-movie overview bar */}
             <div className="relative h-2.5 rounded bg-[var(--bg-tertiary)] overflow-hidden">
               {detail.effective_edits.map((edit, idx) => {
@@ -2448,10 +4114,20 @@ function FamilyEditorView() {
                   <button
                     key={`${edit.start_ms}-${idx}`}
                     type="button"
-                    title={`${edit.action} ${formatMs(edit.start_ms)}–${formatMs(edit.end_ms)}`}
+                    title={
+                      edit.action === 'mute' && edit.replacement_text
+                        ? `replace → "${edit.replacement_text}" ${formatMs(edit.start_ms)}–${formatMs(edit.end_ms)}`
+                        : `${edit.action} ${formatMs(edit.start_ms)}–${formatMs(edit.end_ms)}`
+                    }
                     onClick={() => focusRange(edit.start_ms, edit.end_ms, null)}
                     style={{ left: `${left}%`, width: `${width}%` }}
-                    className={`absolute top-0 bottom-0 ${edit.action === 'skip' ? 'bg-rose-500/85' : 'bg-amber-400/85'}`}
+                    className={`absolute top-0 bottom-0 ${
+                      edit.action === 'skip'
+                        ? 'bg-rose-500/85'
+                        : edit.replacement_text
+                          ? 'bg-violet-400/90'
+                          : 'bg-amber-400/85'
+                    }`}
                   />
                 );
               })}
@@ -2483,19 +4159,29 @@ function FamilyEditorView() {
               <div className="p-2.5 border-b border-[var(--border-color)] flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="font-semibold text-white">What was filtered? ({filteredFindings.length})</span>
                 <div className="flex flex-wrap gap-1">
-                  {(['all', 'video', 'audio', 'uncertain', 'profanity', 'restored'] as const).map((mode) => (
+                  {(['all', 'video', 'audio', 'replaced', 'uncertain', 'profanity', 'restored'] as const).map((mode) => (
                     <button
                       key={mode}
                       onClick={() => setFilterMode(mode)}
-                      className={`px-2 py-0.5 rounded capitalize ${filterMode === mode ? 'bg-indigo-500/40 text-white' : 'bg-[var(--bg-tertiary)] text-[var(--text-muted)]'}`}
+                      className={`px-2 py-0.5 rounded capitalize ${
+                        filterMode === mode
+                          ? mode === 'replaced'
+                            ? 'bg-violet-500/40 text-violet-100 border border-violet-400/50'
+                            : 'bg-indigo-500/40 text-white'
+                          : mode === 'replaced' && replacedCount > 0
+                            ? 'bg-[var(--bg-tertiary)] text-violet-200 hover:bg-violet-500/20'
+                            : 'bg-[var(--bg-tertiary)] text-[var(--text-muted)]'
+                      }`}
                     >
                       {mode === 'restored'
-                        ? 'Kept'
+                        ? `Ignored (${ignoredCount})`
                         : mode === 'video'
                           ? `Video (${videoCount})`
                           : mode === 'audio'
                             ? `Audio (${audioCount})`
-                            : mode}
+                            : mode === 'replaced'
+                              ? `Replaced (${replacedCount})`
+                              : mode}
                     </button>
                   ))}
                   <button
@@ -2513,7 +4199,9 @@ function FamilyEditorView() {
                     className={`p-2.5 rounded-lg border text-xs transition ${
                       activeFindingId === row.finding_id
                         ? 'border-cyan-400 bg-cyan-500/10'
-                        : 'border-[var(--border-color)] bg-[var(--bg-tertiary)]/30 hover:bg-[var(--bg-tertiary)]/60'
+                        : selectedFindingIds.includes(row.finding_id)
+                          ? 'border-indigo-400 bg-indigo-500/15'
+                          : 'border-[var(--border-color)] bg-[var(--bg-tertiary)]/30 hover:bg-[var(--bg-tertiary)]/60'
                     }`}
                   >
                     <button
@@ -2538,6 +4226,16 @@ function FamilyEditorView() {
                           </span>
                         )}
                         <span className="px-1.5 py-0.5 rounded bg-slate-700/70 text-slate-200">{row.tier ?? row.category.replace('_', ' ')}</span>
+                        {row.replacement_text && (
+                          <span className="px-1.5 py-0.5 rounded bg-violet-500/25 border border-violet-400/40 text-violet-100">
+                            → &ldquo;{row.replacement_text}&rdquo;
+                          </span>
+                        )}
+                        {row.decision === 'skip' && row.transition && (
+                          <span className="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/35 text-rose-100">
+                            {formatTransitionBadge(row.transition, row.transition_ms ?? defaultSkipTransitionMs)}
+                          </span>
+                        )}
                         {row.uncertain && <span className="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300">uncertain</span>}
                         {row.decision === 'disabled' && (
                           <span className="px-1.5 py-0.5 rounded bg-zinc-600/30 text-zinc-400 uppercase font-semibold">off</span>
@@ -2549,14 +4247,20 @@ function FamilyEditorView() {
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => void applyRevision({ op: 'override', finding_id: row.finding_id, decision: 'restore' }, 'Kept finding.')}
+                          onClick={() => {
+                            if (activeFindingId === row.finding_id) {
+                              rememberIndexBeforeDelete(row.finding_id);
+                              setActiveFindingId(null);
+                            }
+                            void applyRevision({ op: 'override', finding_id: row.finding_id, decision: 'restore' }, 'Moved to Ignored (Ctrl+Z to undo).');
+                          }}
                           className={`px-2.5 py-0.5 rounded transition ${
                             row.decision === 'restore'
                               ? 'bg-emerald-500/90 text-slate-950 font-semibold'
                               : 'bg-zinc-700/80 text-zinc-200 hover:bg-emerald-600/70 hover:text-white'
                           }`}
                         >
-                          Keep
+                          {row.decision === 'restore' ? 'Ignored' : 'Ignore'}
                         </button>
                         <button
                           type="button"
@@ -2590,41 +4294,335 @@ function FamilyEditorView() {
             </div>
 
             <div className="flex flex-col min-h-0 rounded-xl border border-[var(--border-color)] bg-[var(--bg-secondary)]/40 overflow-hidden">
+              <div className="px-2.5 pt-2 pb-1.5 border-b border-[var(--border-color)] flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="inline-flex rounded border border-[var(--border-color)] overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setRightPaneTab('transcript')}
+                    className={`px-2.5 py-1 font-medium transition ${
+                      rightPaneTab === 'transcript'
+                        ? 'bg-cyan-500/25 text-white'
+                        : 'text-[var(--text-muted)] hover:text-white'
+                    }`}
+                  >
+                    Transcript{detail.words.length > 0 ? ` (${detail.words.length.toLocaleString()})` : ''}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRightPaneTab('language')}
+                    className={`px-2.5 py-1 border-l border-[var(--border-color)] font-medium inline-flex items-center gap-1.5 transition ${
+                      rightPaneTab === 'language'
+                        ? 'bg-amber-500/25 text-white'
+                        : 'text-[var(--text-muted)] hover:text-white'
+                    }`}
+                  >
+                    <span>Language Audit</span>
+                    {leftInLanguageCount > 0 && (
+                      <span className="px-1.5 py-0.5 rounded-full bg-rose-500/30 text-rose-100 font-mono text-[10px] leading-none">
+                        {leftInLanguageCount}
+                      </span>
+                    )}
+                  </button>
+                </div>
+                {transcribeState?.status === 'running' && (
+                  <span className="inline-flex items-center gap-1.5 text-[11px] text-sky-200">
+                    <span className="h-1.5 w-1.5 rounded-full bg-sky-300 animate-pulse" />
+                    Transcribing {(transcribeState.progress_pct ?? 0).toFixed(0)}%
+                  </span>
+                )}
+              </div>
+              {rightPaneTab === 'language' ? (
+                <FamilyLanguageAudit
+                  words={detail.words}
+                  effectiveEdits={detail.effective_edits}
+                  busy={busy}
+                  hasSourcePreview={detail.session.has_source_preview}
+                  transcribeState={transcribeState}
+                  onStartTranscribe={() => void handleStartAudioTranscribe()}
+                  onJumpToWord={(s, e) => {
+                    const matched = detail.findings.find(
+                      (row) =>
+                        row.decision !== 'restore' &&
+                        row.decision !== 'disabled' &&
+                        row.effective_end_ms > s &&
+                        row.effective_start_ms < e,
+                    );
+                    focusRange(
+                      matched ? matched.effective_start_ms : s,
+                      matched ? matched.effective_end_ms : e,
+                      matched ? matched.finding_id : null,
+                    );
+                  }}
+                  onMuteSpan={(s, e, label) => {
+                    void applyRevision(
+                      {
+                        op: 'add_manual',
+                        category: 'profanity',
+                        action: 'mute',
+                        start_ms: s,
+                        end_ms: e,
+                        uncertain: false,
+                      },
+                      `Muted "${label}" (Ctrl+Z to undo).`,
+                    );
+                  }}
+                  onReplaceSpan={(s, e) => {
+                    setDraftCategory('profanity');
+                    focusRange(s, e, null);
+                  }}
+                  onBatchMute={(items, label) => {
+                    void applyRevision(
+                      {
+                        op: 'batch_add_manual',
+                        items: items.map((it) => ({
+                          start_ms: it.start_ms,
+                          end_ms: it.end_ms,
+                          action: 'mute',
+                          category: 'profanity',
+                        })),
+                      },
+                      `Muted ${items.length} word${items.length === 1 ? '' : 's'} from ${label} (Ctrl+Z to undo).`,
+                    );
+                  }}
+                />
+              ) : (
+                <>
               <div className="p-2.5 border-b border-[var(--border-color)] flex flex-wrap items-center gap-2 text-xs">
-                <input className="input text-xs flex-1 min-w-[120px]" placeholder="Search words…" value={wordSearch} onChange={(e) => setWordSearch(e.target.value)} />
-                <input className="input text-xs w-24 font-mono" placeholder="MM:SS" value={jumpInput} onChange={(e) => setJumpInput(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') handleJump(); }} />
+                <div className="relative flex-1 min-w-[140px] flex items-center">
+                  <input
+                    className="w-full rounded bg-slate-950/90 border border-slate-500/70 focus:border-cyan-400 focus:outline-none px-2.5 py-1 pr-7 text-xs text-white placeholder:text-slate-400"
+                    placeholder="Search words…"
+                    value={wordSearch}
+                    onChange={(e) => setWordSearch(e.target.value)}
+                  />
+                  {wordSearch && (
+                    <button
+                      type="button"
+                      aria-label="Clear transcript search"
+                      onClick={() => setWordSearch('')}
+                      className="absolute right-1.5 text-slate-400 hover:text-white px-1 text-sm leading-none"
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+                <input
+                  className="w-24 rounded bg-slate-950/90 border border-slate-500/70 focus:border-cyan-400 focus:outline-none px-2 py-1 text-xs font-mono text-white placeholder:text-slate-400"
+                  placeholder="MM:SS"
+                  value={jumpInput}
+                  onChange={(e) => setJumpInput(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter') handleJump(); }}
+                />
                 <button className="btn btn-secondary text-xs" onClick={handleJump}>Jump</button>
                 <button className="btn btn-secondary text-xs" onClick={() => setWordOffset((o) => Math.max(0, o - WINDOW_WORDS))}>←</button>
                 <button className="btn btn-secondary text-xs" onClick={() => setWordOffset((o) => Math.min(Math.max(0, detail.words.length - WINDOW_WORDS), o + WINDOW_WORDS))}>→</button>
               </div>
               <div className="flex-1 overflow-y-auto p-3 leading-relaxed text-sm flex flex-wrap content-start gap-1">
-                {visibleWords.map((word) => {
+                {detail.words.length === 0 ? (
+                  <div className="w-full py-6 text-center text-xs text-[var(--text-muted)] space-y-2">
+                    <p>No local transcript attached to this review session yet.</p>
+                    <button
+                      type="button"
+                      disabled={!detail.session.has_source_preview || busy || transcribeState?.status === 'running'}
+                      onClick={() => void handleStartAudioTranscribe()}
+                      className="btn btn-primary text-xs"
+                    >
+                      {transcribeState?.status === 'running'
+                        ? `Transcribing… ${(transcribeState.progress_pct ?? 0).toFixed(0)}%`
+                        : 'Generate Fast Audio Transcript'}
+                    </button>
+                  </div>
+                ) : (
+                visibleWords.map((word) => {
                   const state = wordStatus(word);
                   const inDraft = word.end_ms > draftRange.start_ms && word.start_ms < draftRange.end_ms;
                   return (
                     <button
                       key={word.index}
                       type="button"
-                      title={`${formatMs(word.start_ms)}–${formatMs(word.end_ms)}${word.aligned ? ' (Nyra)' : ' (approx)'}`}
-                      onClick={(e) => handleSelectWord(word.index, e.shiftKey)}
+                      title={`${formatMs(word.start_ms)}–${formatMs(word.end_ms)}${word.aligned ? ' (Nyra)' : ' (approx)'}${state?.kind === 'replace' && state.replacementText ? ` · Replaced → "${state.replacementText}"` : ''} · Click to seek · Ctrl+Click for options`}
+                      onClick={(e) => {
+                        if (e.ctrlKey || e.metaKey) {
+                          e.preventDefault();
+                          openWordMenu(word, e.clientX, e.clientY);
+                        } else {
+                          handleSelectWord(word, e.shiftKey);
+                        }
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        openWordMenu(word, e.clientX, e.clientY);
+                      }}
                       className={`px-1 rounded transition ${
                         inDraft
                           ? 'ring-1 ring-cyan-300 bg-cyan-500/30 text-white'
-                          : state === 'skip'
+                          : state?.kind === 'skip'
                             ? 'bg-rose-500/30 text-rose-100 line-through'
-                            : state === 'mute'
-                              ? 'bg-amber-400/25 text-amber-100'
-                              : 'hover:bg-[var(--bg-tertiary)] text-[var(--text-primary)]'
+                            : state?.kind === 'replace'
+                              ? 'bg-violet-500/30 text-violet-100 border border-violet-400/45'
+                              : state?.kind === 'mute'
+                                ? 'bg-amber-400/25 text-amber-100'
+                                : 'hover:bg-[var(--bg-tertiary)] text-[var(--text-primary)]'
                       } ${!word.aligned ? 'border-b border-dashed border-zinc-500/60' : ''}`}
                     >
                       {word.text}
+                      {state?.kind === 'replace' && state.replacementText && (
+                        <span className="ml-1 text-[11px] text-violet-200 font-semibold">
+                          → {state.replacementText}
+                        </span>
+                      )}
                     </button>
                   );
-                })}
+                }))}
               </div>
+                </>
+              )}
             </div>
           </div>
         </>
+      )}
+
+      {wordMenu && draftRange && (
+        <div
+          style={{ left: `${wordMenu.x}px`, top: `${wordMenu.y}px` }}
+          onClick={(e) => e.stopPropagation()}
+          className="fixed z-50 w-60 rounded-lg border border-cyan-400/50 bg-slate-900/95 shadow-2xl p-1.5 text-xs flex flex-col gap-0.5"
+        >
+          <div className="px-2 py-1 border-b border-slate-700/80 text-slate-300 truncate">
+            <span className="font-semibold text-white">&ldquo;{wordMenu.word.text}&rdquo;</span>{' '}
+            <span className="font-mono text-[10px] text-slate-400">
+              {formatMs(wordMenu.word.start_ms)}–{formatMs(wordMenu.word.end_ms)}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="text-left px-2 py-1.5 rounded hover:bg-cyan-500/20 text-white"
+            onClick={() => {
+              const w = wordMenu.word;
+              const next = { start_ms: w.start_ms, end_ms: Math.max(w.start_ms + 20, w.end_ms) };
+              setActiveFindingId(null);
+              spacePlayModeRef.current = 'selection';
+              setSelAnchor(w.index);
+              setDraftRange(next);
+              setPlayheadMs(next.start_ms);
+              setWordMenu(null);
+            }}
+          >
+            Select just this word
+          </button>
+          <button
+            type="button"
+            className="text-left px-2 py-1.5 rounded hover:bg-cyan-500/20 text-white"
+            onClick={() => {
+              const nextStart = Math.min(draftRange.end_ms - 20, wordMenu.word.start_ms);
+              setDraftRange({ start_ms: nextStart, end_ms: draftRange.end_ms });
+              autoCommitActiveRange(nextStart, draftRange.end_ms);
+              setWordMenu(null);
+            }}
+          >
+            Set selection Start here [
+          </button>
+          <button
+            type="button"
+            className="text-left px-2 py-1.5 rounded hover:bg-cyan-500/20 text-white"
+            onClick={() => {
+              const nextEnd = Math.max(draftRange.start_ms + 20, wordMenu.word.end_ms);
+              setDraftRange({ start_ms: draftRange.start_ms, end_ms: nextEnd });
+              autoCommitActiveRange(draftRange.start_ms, nextEnd);
+              setWordMenu(null);
+            }}
+          >
+            Set selection End here ]
+          </button>
+          {(() => {
+            const w = wordMenu.word;
+            const endMs = Math.max(w.start_ms + 20, w.end_ms);
+            const overlappingAudio = (detail?.findings ?? []).filter(
+              (f) =>
+                getModality(f) === 'audio' &&
+                f.decision !== 'restore' &&
+                f.decision !== 'disabled' &&
+                f.effective_end_ms > w.start_ms &&
+                f.effective_start_ms < endMs,
+            );
+            return (
+              <button
+                type="button"
+                disabled={busy}
+                className="text-left px-2 py-1.5 rounded hover:bg-amber-500/25 text-amber-200 disabled:opacity-40"
+                onClick={() => {
+                  setWordMenu(null);
+                  const opBody =
+                    overlappingAudio.length > 0
+                      ? {
+                          op: 'group_findings',
+                          finding_ids: overlappingAudio.map((f) => f.finding_id),
+                          action: 'mute',
+                          start_ms: w.start_ms,
+                          end_ms: endMs,
+                        }
+                      : {
+                          op: 'add_manual',
+                          category: 'profanity',
+                          action: 'mute',
+                          start_ms: w.start_ms,
+                          end_ms: endMs,
+                          uncertain: false,
+                        };
+                  const note =
+                    overlappingAudio.length > 0
+                      ? `Collapsed ${overlappingAudio.length} flag${overlappingAudio.length === 1 ? '' : 's'} down to MUTE "${w.text}" (Ctrl+Z to undo).`
+                      : `Added MUTE for "${w.text}".`;
+                  void applyRevision(opBody, note).then((updated) => {
+                    if (!updated) return;
+                    const created =
+                      updated.findings.find(
+                        (row) =>
+                          row.finding_id.startsWith('manual-') &&
+                          row.effective_start_ms === w.start_ms &&
+                          row.effective_end_ms === endMs,
+                      ) ??
+                      updated.findings.find(
+                        (row) => row.effective_start_ms === w.start_ms && row.effective_end_ms === endMs,
+                      );
+                    if (created) {
+                      spacePlayModeRef.current = 'selection';
+                      setSelectedFindingIds([]);
+                      setActiveFindingId(created.finding_id);
+                      setDraftRange({ start_ms: w.start_ms, end_ms: endMs });
+                      setPlayheadMs(w.start_ms);
+                    }
+                  });
+                }}
+              >
+                {overlappingAudio.length > 0
+                  ? 'Mute just this word (replaces wider flag)'
+                  : 'Mute just this word'}
+              </button>
+            );
+          })()}
+        </div>
+      )}
+      {voiceModalOpen && detail && draftRange && (
+        <FamilyVoiceRefModal
+          sessionId={detail.session.session_id}
+          durationMs={detail.session.duration_ms}
+          hasSourcePreview={Boolean(detail.session.has_source_preview)}
+          words={detail.words}
+          targetStartMs={draftRange.start_ms}
+          targetEndMs={draftRange.end_ms}
+          targetText={activeSuggestions?.flagged_text || activeFinding?.flagged_text || ''}
+          replacementText={activeReplacementText || replaceDraft.trim()}
+          initialSpans={activeVoiceRefSpans}
+          busy={busy}
+          onClose={() => setVoiceModalOpen(false)}
+          onSave={(spans) => {
+            const targetWord = activeReplacementText || replaceDraft.trim();
+            setVoiceModalOpen(false);
+            if (!targetWord) return;
+            commitDraftAction('mute', targetWord, undefined, spans);
+          }}
+        />
       )}
     </div>
   );

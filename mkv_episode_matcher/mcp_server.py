@@ -11,13 +11,56 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from mkv_episode_matcher import __version__
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 DEFAULT_BASE_URL = "http://127.0.0.1:8001"
+SERVER_INSTRUCTIONS = (
+    "RipWeaver is a local-first optical-disc ripping, episode/movie matching, "
+    "Family Planning review (with vocal-stem audio muting), HandBrake transcoding, "
+    "and collision-refusing media-library organization app at http://127.0.0.1:8001. "
+    "When helping with first-time setup or troubleshooting, call "
+    "`ripweaver_onboarding_check` first and read the `ripweaver://onboarding-guide` "
+    "resource (or invoke the `ripweaver_first_time_setup` prompt). Never ask users "
+    "to paste API keys or .env contents into chat; never touch triage- files; and "
+    "always confirm with the user before calling `ripweaver_eject_drive` or "
+    "`ripweaver_start_family_render`."
+)
+_FALLBACK_ONBOARDING_GUIDE = (
+    "# RipWeaver AI Setup Guide\n\n"
+    "1. Call `ripweaver_onboarding_check` to inspect missing tools, folders, and credential flags.\n"
+    "2. Configure MakeMKV, HandBrakeCLI, FFmpeg, FFprobe, and separate staging/library roots in Settings.\n"
+    "3. Enter API keys in Settings or via `mkv-match credentials <name>` (never in chat).\n"
+    "4. Optional Family Planning: run `mkv-match family-filter install-timing --confirm-install`, "
+    "pull Ollama `qwen3-vl:4b-instruct` (or `qwen3-vl:8b-instruct` on a dedicated GPU server), "
+    "and install a vocal-stem separator via `mkv-match family-filter install-separator --backend cpu|directml|cuda|coreml --confirm-install`.\n"
+    "5. Always confirm with the user before ejecting drives or starting Family renders.\n"
+)
+
+
+def _load_onboarding_guide() -> str:
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "docs" / "AI_SETUP_GUIDE.md")
+    candidates.append(
+        Path(__file__).resolve().parent.parent / "docs" / "AI_SETUP_GUIDE.md"
+    )
+    for path in candidates:
+        try:
+            if path.is_file():
+                return path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+    return _FALLBACK_ONBOARDING_GUIDE
+
+
 SCAN_MODES = [
+    "guided_vision",
+    "coarse_to_fine",
     "split_dialogue_vision",
     "balanced",
     "fast_vision",
@@ -226,6 +269,141 @@ class ToolSpec:
     read_only: bool
     destructive: bool
     handler: Callable[[_LoopbackClient, dict[str, Any]], Any]
+
+
+def _bool_configured_map(
+    cfg: dict[str, Any], mapping: list[tuple[str, str]]
+) -> dict[str, bool]:
+    return {
+        label: bool(isinstance(cfg.get(field), str) and cfg.get(field).strip())
+        for label, field in mapping
+    }
+
+
+def _build_onboarding_checklist(
+    cfg: dict[str, Any],
+    family_setup: dict[str, Any] | None,
+    *,
+    server_online: bool,
+    drives_online: bool,
+) -> dict[str, Any]:
+    tools = _bool_configured_map(
+        cfg,
+        [
+            ("makemkv", "makemkv_path"),
+            ("handbrake", "handbrake_path"),
+            ("ffmpeg", "ffmpeg_path"),
+            ("ffprobe", "ffprobe_path"),
+            ("tesseract", "tesseract_path"),
+        ],
+    )
+    folders = _bool_configured_map(
+        cfg,
+        [
+            ("rip_output_root", "rip_output_root"),
+            ("transcode_output_root", "transcode_output_root"),
+            ("deletion_staging_root", "deletion_staging_root"),
+            ("jellyfin_tv_root", "jellyfin_tv_root"),
+            ("jellyfin_movie_root", "jellyfin_movie_root"),
+            ("media_triage_folder", "media_triage_folder"),
+        ],
+    )
+    raw_creds = cfg.get("credential_status")
+    credentials = {
+        str(k): bool(v.get("configured"))
+        for k, v in (raw_creds.items() if isinstance(raw_creds, dict) else ())
+        if isinstance(v, dict)
+    }
+    ext_enabled = bool(cfg.get("external_ai_enabled"))
+    ext_ollama = bool(
+        isinstance(cfg.get("external_ollama_url"), str)
+        and cfg.get("external_ollama_url").strip()
+    )
+    vision_model = (
+        str(cfg.get("external_ollama_vision_model") or "qwen3-vl:8b-instruct")
+        if ext_enabled and ext_ollama
+        else str(cfg.get("family_vision_model") or "qwen3-vl:4b-instruct")
+    )
+    missing: list[str] = []
+    if not server_online:
+        missing.append(
+            "Start RipWeaver Web UI (`RipWeaver.exe` or `uv run mkv-match serve`)"
+        )
+    for name in ("makemkv", "handbrake", "ffmpeg", "ffprobe"):
+        if not tools[name]:
+            missing.append(f"Configure {name} executable path in Settings")
+    for field in ("rip_output_root", "transcode_output_root"):
+        if not folders[field]:
+            missing.append(f"Set separate staging folder: {field}")
+    if not (folders["jellyfin_tv_root"] or folders["jellyfin_movie_root"]):
+        missing.append(
+            "Set at least one library root (jellyfin_tv_root or jellyfin_movie_root)"
+        )
+    return {
+        "server_online": server_online,
+        "drives_online": drives_online,
+        "tools": tools,
+        "folders": folders,
+        "credentials": credentials,
+        "family_setup": {
+            "automatic_family_scan": bool(cfg.get("automatic_family_scan")),
+            "family_scan_mode": str(cfg.get("family_scan_mode") or "balanced"),
+            "vision_model": vision_model,
+            "audio_mute_mode": str(cfg.get("family_audio_mute_mode") or "stem"),
+            "preview_stem_mute": cfg.get("family_preview_stem_mute") is not False,
+            "timing_configured": bool(cfg.get("family_timing_python")),
+            "separator_configured": bool(cfg.get("family_audio_sep_python")),
+            "timing_detected": list(family_setup.get("detected", []))
+            if family_setup
+            else [],
+            "separator_detected": list(family_setup.get("separator_detected", []))
+            if family_setup
+            else [],
+            "timing_install_command": family_setup.get("timing_install_command")
+            if family_setup
+            else None,
+            "separator_install_commands": family_setup.get("separator_install_commands")
+            if family_setup
+            else None,
+        },
+        "external_ai": {
+            "enabled": ext_enabled,
+            "asr_configured": bool(cfg.get("external_asr_url")),
+            "ollama_configured": ext_ollama,
+            "llm_configured": bool(cfg.get("external_llm_url")),
+            "audio_sep_configured": bool(cfg.get("external_audio_sep_url")),
+        },
+        "missing_required": missing,
+    }
+
+
+def _handle_onboarding_check(client: _LoopbackClient, _args: dict[str, Any]) -> Any:
+    online, status_payload = client.request("GET", "/system/status")
+    cfg_online, cfg_payload = client.request("GET", "/system/config")
+    cfg = (
+        cfg_payload
+        if (cfg_online and isinstance(cfg_payload, dict))
+        else _offline_config()
+    )
+    setup_payload: dict[str, Any] | None = None
+    drives_online = False
+    if online:
+        s_ok, s_data = client.request("GET", "/system/family/setup")
+        if s_ok and isinstance(s_data, dict):
+            setup_payload = s_data
+        d_ok, _ = client.request("GET", "/rip/drives")
+        drives_online = d_ok
+    checklist = _build_onboarding_checklist(
+        cfg,
+        setup_payload,
+        server_online=online,
+        drives_online=drives_online,
+    )
+    if online and isinstance(status_payload, dict):
+        checklist["version"] = status_payload.get("version")
+    else:
+        checklist["version"] = __version__
+    return checklist
 
 
 def _handle_status(client: _LoopbackClient, _args: dict[str, Any]) -> Any:
@@ -442,21 +620,35 @@ def _handle_start_render(client: _LoopbackClient, args: dict[str, Any]) -> Any:
     for key in (
         "media_kind",
         "library_title",
-        "library_year",
         "edition_label",
         "season_number",
         "episode_id",
-        "profile_id",
         "destination_path",
     ):
         if key in args and args[key] is not None:
             body[key] = args[key]
+    if args.get("library_year") is not None:
+        year_text = str(args["library_year"]).strip()
+        if year_text:
+            body["library_year"] = year_text
+    if args.get("handbrake_profile_id") is not None:
+        body["handbrake_profile_id"] = args["handbrake_profile_id"]
+    elif args.get("profile_id") is not None:
+        body["handbrake_profile_id"] = args["profile_id"]
     return client.require_online(
         "POST", f"/family/sessions/{sid}/render", body=body, timeout=30.0
     )
 
 
 TOOLS: tuple[ToolSpec, ...] = (
+    ToolSpec(
+        "ripweaver_onboarding_check",
+        "Inspect RipWeaver first-time setup readiness: missing executables, staging/library folders, credential configured flags (no secrets), Family analyzer/separator detection, and install commands.",
+        {"type": "object", "properties": {}},
+        True,
+        False,
+        _handle_onboarding_check,
+    ),
     ToolSpec(
         "ripweaver_status",
         "Get RipWeaver server status and version (works offline).",
@@ -699,7 +891,7 @@ TOOLS: tuple[ToolSpec, ...] = (
                 "destination_mode": {"type": "string", "enum": ["jellyfin", "custom"]},
                 "media_kind": {"type": "string", "enum": ["movie", "tv"]},
                 "library_title": {"type": "string"},
-                "library_year": {"type": "integer"},
+                "library_year": {"type": ["string", "integer"]},
                 "edition_label": {"type": "string"},
                 "season_number": {"type": "integer"},
                 "episode_id": {"type": "string"},
@@ -717,6 +909,12 @@ TOOLS: tuple[ToolSpec, ...] = (
 _TOOL_MAP = {spec.name: spec for spec in TOOLS}
 RESOURCES: tuple[dict[str, str], ...] = (
     {
+        "uri": "ripweaver://onboarding-guide",
+        "name": "RipWeaver AI Setup & Orientation Guide",
+        "description": "Complete onboarding checklist, architecture overview, and safety rules for AI assistants.",
+        "mimeType": "text/markdown",
+    },
+    {
         "uri": "ripweaver://status",
         "name": "RipWeaver Status",
         "description": "Server status, version, and reachability.",
@@ -733,6 +931,13 @@ RESOURCES: tuple[dict[str, str], ...] = (
         "name": "Optical Drives",
         "description": "Detected optical drives and loaded discs.",
         "mimeType": "application/json",
+    },
+)
+PROMPTS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "ripweaver_first_time_setup",
+        "description": "Walk a new user through first-time RipWeaver setup safely using live diagnostics and the AI Setup Guide.",
+        "arguments": [],
     },
 )
 
@@ -763,8 +968,10 @@ def _handle_initialize(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
             "capabilities": {
                 "tools": {"listChanged": False},
                 "resources": {"listChanged": False},
+                "prompts": {"listChanged": False},
             },
             "serverInfo": {"name": "ripweaver", "version": __version__},
+            "instructions": SERVER_INSTRUCTIONS,
         },
     )
 
@@ -839,6 +1046,19 @@ def _handle_resources_read(
     msg_id: Any, params: dict[str, Any], client: _LoopbackClient
 ) -> dict[str, Any]:
     uri = str(params.get("uri") or "")
+    if uri == "ripweaver://onboarding-guide":
+        return _jsonrpc_result(
+            msg_id,
+            {
+                "contents": [
+                    {
+                        "uri": uri,
+                        "mimeType": "text/markdown",
+                        "text": _load_onboarding_guide(),
+                    }
+                ]
+            },
+        )
     try:
         if uri == "ripweaver://status":
             payload = _handle_status(client, {})
@@ -864,6 +1084,33 @@ def _handle_resources_read(
     )
 
 
+def _handle_prompts_get(msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
+    name = str(params.get("name") or "")
+    if name != "ripweaver_first_time_setup":
+        return _jsonrpc_error(msg_id, -32602, f"Unknown prompt: {name}")
+    guide = _load_onboarding_guide()
+    return _jsonrpc_result(
+        msg_id,
+        {
+            "description": PROMPTS[0]["description"],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": (
+                            "Please help me finish setting up RipWeaver for the first time. "
+                            "Start by calling `ripweaver_onboarding_check`, then walk me through "
+                            "each missing item one step at a time using the guide below:\n\n"
+                            + guide
+                        ),
+                    },
+                }
+            ],
+        },
+    )
+
+
 def handle_message(
     message: dict[str, Any], client: _LoopbackClient, *, read_only: bool = False
 ) -> dict[str, Any] | None:
@@ -885,6 +1132,10 @@ def handle_message(
         return _jsonrpc_result(msg_id, {"resources": list(RESOURCES)})
     if method == "resources/read":
         return _handle_resources_read(msg_id, params, client)
+    if method == "prompts/list":
+        return _jsonrpc_result(msg_id, {"prompts": list(PROMPTS)})
+    if method == "prompts/get":
+        return _handle_prompts_get(msg_id, params)
     return _jsonrpc_error(msg_id, -32601, f"Method not found: {method}")
 
 

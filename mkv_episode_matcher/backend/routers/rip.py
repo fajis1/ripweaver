@@ -839,6 +839,8 @@ class PrepareDrivePipelineRequest(BaseModel):
     handbrake_profile_id: str | None = Field(default=None, max_length=80)
     family_scan_mode: (
         Literal[
+            "guided_vision",
+            "coarse_to_fine",
             "split_dialogue_vision",
             "balanced",
             "fast_vision",
@@ -878,6 +880,8 @@ class PipelineSettingsRequest(BaseModel):
     handbrake_profile_id: str | None = Field(default=None, max_length=80)
     family_scan_mode: (
         Literal[
+            "guided_vision",
+            "coarse_to_fine",
             "split_dialogue_vision",
             "balanced",
             "fast_vision",
@@ -4519,6 +4523,8 @@ class FamilyScanPreferenceRequest(BaseModel):
     enabled: bool
     family_scan_mode: (
         Literal[
+            "guided_vision",
+            "coarse_to_fine",
             "split_dialogue_vision",
             "balanced",
             "fast_vision",

@@ -23,6 +23,30 @@ _VERSION_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _-]{0,79}$")
 _RESOLUTION_VERSION_SUFFIX = re.compile(
     r"(?i) - (?P<label>\d{3,4}[pi]|widescreen \d{3,4}x\d{3,4})\.mkv$"
 )
+_JELLYFIN_VERSION_SUFFIX_STEM = re.compile(
+    r"(?i)\s+-\s+(?:"
+    r"widescreen\s+\d{3,4}x\d{3,4}"
+    r"|widescreen\s+x\d{3,4}"
+    r"|\d{3,4}x\d{3,4}"
+    r"|\d{3,4}[pi]"
+    r"|4k|uhd|hdr|bluray|blu-ray|dvd|remux"
+    r"|family(?:\s+(?:widescreen\s+\d{3,4}x\d{3,4}|\d{3,4}[pi]|4k|uhd))?"
+    r")$"
+)
+
+
+def strip_jellyfin_version_suffix(name: str) -> str:
+    """Remove trailing Jellyfin resolution/version suffixes from a media stem."""
+
+    cleaned = name.strip()
+    while cleaned:
+        stripped = _JELLYFIN_VERSION_SUFFIX_STEM.sub("", cleaned).strip()
+        if not stripped or stripped == cleaned:
+            break
+        cleaned = stripped
+    return cleaned
+
+
 _PLACEHOLDER_EPISODE_TITLES = frozenset({"untitled"})
 _WINDOWS_RESERVED = {
     "CON",

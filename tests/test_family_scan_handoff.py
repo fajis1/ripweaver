@@ -726,3 +726,74 @@ def test_sqlite_migration_adds_scan_mode_columns_to_existing_db(tmp_path):
         ):
             cols = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
             assert col in cols
+
+
+def test_reconcile_family_scans_requeues_interrupted_scanning_to_waiting(tmp_path):
+    store = OrchestrationStore(tmp_path / "jobs.sqlite3")
+    preview, _, _ = _preview(tmp_path)
+    job = store.create_job(preview, idempotency_key="reconcile-scan-01")
+    fp = re.search(r"/([0-9a-f]{16})/", job.preview["jobs"][0]["staging_destination"])[
+        1
+    ]
+    media_id = f"movie-{fp}-title-000"
+    store.authorize(
+        job.job_id,
+        expected_plan_sha256=job.plan_sha256,
+        idempotency_key="reconcile-auth-01",
+    )
+    store.queue(job.job_id, idempotency_key="reconcile-queue-01")
+    store.claim_for_dispatch(job.job_id, idempotency_key="reconcile-claim-01")
+    store.complete(job.job_id, idempotency_key="reconcile-done-01", completed_count=1)
+    store.register_family_scan_inputs(job.job_id, ((fp, media_id),))
+    assert store.claim_family_scan(job.job_id, media_id, default=True) is True
+
+    # Simulate restart after crash: scanning returns to waiting so chunks resume.
+    store.reconcile_family_scans()
+    candidates = store.family_scan_candidates(default=True)
+    assert candidates == ((job.job_id, fp, media_id),)
+
+
+def test_display_labels_strip_jellyfin_resolution_suffixes(tmp_path):
+    from mkv_episode_matcher.backend.family_scan import (
+        _contract_library_relative,
+        _display_label_for_item,
+    )
+    from mkv_episode_matcher.backend.routers.family import _queue_display_title
+
+    c1 = tmp_path / "c1.json"
+    c1.write_text(
+        json.dumps({
+            "mode": "verified-transcode-contract",
+            "library_relative": (
+                "Transformers - Dark of the Moon/"
+                "Transformers - Dark of the Moon - 800p.mkv"
+            ),
+        }),
+        encoding="utf-8",
+    )
+    c2 = tmp_path / "c2.json"
+    c2.write_text(
+        json.dumps({
+            "mode": "verified-transcode-contract",
+            "library_relative": (
+                "Transformers Revenge of the Fallen/"
+                "Transformers Revenge of the Fallen - widescreen 1920x800.mkv"
+            ),
+        }),
+        encoding="utf-8",
+    )
+    item1 = SimpleNamespace(media_id="m1", artifact=SimpleNamespace(contract_path=c1))
+    item2 = SimpleNamespace(media_id="m2", artifact=SimpleNamespace(contract_path=c2))
+    pipeline = SimpleNamespace(get=lambda mid: item1 if mid == "m1" else item2)
+
+    assert _display_label_for_item(item1) == "Transformers - Dark of the Moon"
+    assert _display_label_for_item(item2) == "Transformers Revenge of the Fallen"
+    assert _queue_display_title(pipeline, "m1") == "Transformers - Dark of the Moon"
+    assert _queue_display_title(pipeline, "m2") == "Transformers Revenge of the Fallen"
+    assert _contract_library_relative(item1) == (
+        "Transformers - Dark of the Moon/Transformers - Dark of the Moon - 800p.mkv"
+    )
+    assert _contract_library_relative(item2) == (
+        "Transformers Revenge of the Fallen/"
+        "Transformers Revenge of the Fallen - widescreen 1920x800.mkv"
+    )

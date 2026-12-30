@@ -27,6 +27,7 @@ interface Config {
     ffmpeg_path?: string;
     ffprobe_path?: string;
     tesseract_path?: string;
+    mkvmerge_path?: string;
     default_handbrake_profile: string;
     default_handbrake_profile_480p?: string;
     default_handbrake_profile_720p?: string;
@@ -37,19 +38,34 @@ interface Config {
     downstream_processing_enabled: boolean;
     automatic_eject_after_rip: boolean;
     automatic_family_scan?: boolean;
-    family_scan_mode?: 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
+    family_scan_mode?: 'guided_vision' | 'coarse_to_fine' | 'split_dialogue_vision' | 'balanced' | 'fast_vision' | 'thorough' | 'audio_only';
+    family_advisory_search_enabled?: boolean;
+    family_angelfin_enabled?: boolean;
+    family_dtdd_enabled?: boolean;
+    doesthedogdie_api_key?: string;
+    family_coarse_step_seconds?: number;
+    family_guided_window_pad_seconds?: number;
+    family_vision_scout_enabled?: boolean;
+    family_scout_step_seconds?: number;
+    family_scout_nudenet_threshold?: number;
+    family_scout_siglip_threshold?: number;
     family_vision_model?: string;
     external_ollama_vision_model?: string;
     family_analyzer_path?: string;
     family_timing_python?: string;
     family_crisper_snapshot?: string;
     family_audio_mute_mode?: 'full' | 'stem';
-    family_surround_mute_mode?: 'center_only' | 'full_mix';
+    family_surround_mute_mode?: 'front_lcr' | 'full_mix' | 'center_only';
     family_audio_fade_ms?: number;
+    family_skip_transition?: 'cut' | 'dip_to_black' | 'dissolve';
+    family_skip_transition_ms?: number;
     family_audio_sep_python?: string;
     family_audio_sep_backend?: 'auto' | 'remote' | 'local_onnx_cpu' | 'local_directml' | 'local_cuda' | 'local_demucs';
     family_audio_sep_model?: string;
     family_preview_stem_mute?: boolean;
+    family_word_replace_enabled?: boolean;
+    family_word_replace_mode?: 'inpaint' | 'clone';
+    family_speech_replace_python?: string;
     external_ai_enabled?: boolean;
     external_ai_fallback_local?: boolean;
     external_asr_url?: string;
@@ -61,6 +77,9 @@ interface Config {
     external_llm_model?: string;
     external_audio_sep_url?: string;
     external_audio_sep_model?: string;
+    external_vision_scout_url?: string;
+    external_speech_replace_url?: string;
+    external_speech_replace_model?: string;
     automatic_gemini_ambiguity_fallback: boolean;
     automatic_ai_extra_titles: boolean;
     automatic_organization_enabled: boolean;
@@ -120,6 +139,30 @@ interface CatalogueStatus {
     } | null;
 }
 
+export type SettingsSectionId =
+    | 'core'
+    | 'locations'
+    | 'tools'
+    | 'automation'
+    | 'family'
+    | 'external-ai'
+    | 'catalogue'
+    | 'handbrake'
+    | 'integrations'
+    | 'all';
+
+const SETTINGS_SECTIONS: ReadonlyArray<{ id: SettingsSectionId; label: string; icon: string }> = [
+    { id: 'core', label: 'Core & Credentials', icon: '🔑' },
+    { id: 'locations', label: 'Pipeline Locations', icon: '📁' },
+    { id: 'tools', label: 'External Tools', icon: '🛠️' },
+    { id: 'automation', label: 'Automation & Discs', icon: '⚡' },
+    { id: 'family', label: 'Family Planning', icon: '🎞️' },
+    { id: 'external-ai', label: 'External GPU / AI', icon: '🖥️' },
+    { id: 'catalogue', label: 'Catalogue & Sharing', icon: '🌐' },
+    { id: 'handbrake', label: 'HandBrake Profiles', icon: '🎬' },
+    { id: 'integrations', label: 'Subtitles & TMDb', icon: '🔌' },
+];
+
 const CREDENTIAL_LABELS: Record<string, string> = {
     tmdb: 'TMDb API key',
     'opensubtitles-api': 'OpenSubtitles API key',
@@ -128,6 +171,7 @@ const CREDENTIAL_LABELS: Record<string, string> = {
     'gemini-primary': 'Gemini primary API key',
     'gemini-paid': 'Gemini backup API key',
     'ripweaver-catalogue': 'RipWeaver Catalogue installation',
+    doesthedogdie: 'DoesTheDogDie API key',
 };
 
 const CREDENTIAL_SETTING_TARGETS: Record<string, string> = {
@@ -138,6 +182,18 @@ const CREDENTIAL_SETTING_TARGETS: Record<string, string> = {
     'gemini-primary': 'settings-gemini-primary-api-key',
     'gemini-paid': 'settings-gemini-backup-api-key',
     'ripweaver-catalogue': 'settings-ripweaver-catalogue',
+    doesthedogdie: 'settings-doesthedogdie-api-key',
+};
+
+const CREDENTIAL_SECTION_MAP: Record<string, SettingsSectionId> = {
+    tmdb: 'integrations',
+    'opensubtitles-api': 'integrations',
+    'opensubtitles-username': 'integrations',
+    'opensubtitles-password': 'integrations',
+    'gemini-primary': 'core',
+    'gemini-paid': 'core',
+    'ripweaver-catalogue': 'catalogue',
+    doesthedogdie: 'family',
 };
 
 interface StoredProfile {
@@ -211,9 +267,15 @@ const GEMINI_MODEL_OPTIONS = [
 
 interface SettingsViewProps {
     onDirtyChange?: (dirty: boolean) => void;
+    initialSection?: SettingsSectionId | null;
+    onInitialSectionApplied?: () => void;
 }
 
-const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
+const SettingsView: React.FC<SettingsViewProps> = ({
+    onDirtyChange,
+    initialSection = null,
+    onInitialSectionApplied,
+}) => {
     const [config, setConfig] = useState<Config | null>(null);
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
@@ -231,6 +293,8 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
     const [catalogueStatusError, setCatalogueStatusError] = useState<string | null>(null);
     const [connectingCatalogue, setConnectingCatalogue] = useState(false);
     const [pendingCredentialTarget, setPendingCredentialTarget] = useState<string | null>(null);
+    const [activeSection, setActiveSection] = useState<SettingsSectionId>('core');
+    const contentScrollRef = useRef<HTMLDivElement>(null);
     const [showFamilySetup, setShowFamilySetup] = useState(false);
     const [geminiModels, setGeminiModels] = useState(GEMINI_MODEL_OPTIONS);
     const [refreshingModels, setRefreshingModels] = useState(false);
@@ -240,6 +304,7 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
         timing_install_command: string;
         vision_install_command: string;
         separator_detected?: Array<{ label: string; python: string; model_dir: string | null }>;
+        speech_replace_detected?: Array<{ label: string; python: string }>;
         separator_install_commands?: {
             cpu: string;
             directml: string;
@@ -250,11 +315,72 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
     const [familySetupNotice, setFamilySetupNotice] = useState('');
     const [checkingFamilySetup, setCheckingFamilySetup] = useState(false);
     const [checkingExternalAI, setCheckingExternalAI] = useState(false);
+    const [toolsCatalog, setToolsCatalog] = useState<{
+        platform: string;
+        winget_available: boolean;
+        missing_core_count?: number;
+        tools: Array<{
+            tool_id: string;
+            label: string;
+            required: boolean;
+            description: string;
+            installed: boolean;
+            path: string | null;
+            winget_id: string | null;
+            winget_command: string | null;
+            apt_command: string | null;
+            brew_command: string | null;
+            official_url: string | null;
+        }>;
+        family_runtimes?: {
+            timing_installed: boolean;
+            separator_installed: boolean;
+            vision_scout_installed?: boolean;
+            speech_replace_installed?: boolean;
+            uv_installed: boolean;
+            ollama_installed: boolean;
+        };
+    } | null>(null);
+    const [installStatus, setInstallStatus] = useState<{
+        status: 'idle' | 'running' | 'completed' | 'failed';
+        tool_id: string | null;
+        label: string | null;
+        message: string | null;
+        installed_path?: string | null;
+    } | null>(null);
+    const fetchToolsCatalog = async () => {
+        try {
+            const res = await fetch('/system/tools/catalog');
+            if (!res.ok) return;
+            const data = await res.json();
+            setToolsCatalog(data);
+            if (data.install_status) setInstallStatus(data.install_status);
+        } catch {
+            // Keep settings usable if catalog probe fails transiently.
+        }
+    };
+    const triggerToolInstall = async (toolId: string, label: string, detailText: string) => {
+        if (!window.confirm(`Install ${label}?\n\n${detailText}`)) return;
+        try {
+            const res = await fetch('/system/tools/install', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ tool_id: toolId, confirm_install: true }),
+            });
+            const payload = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(payload.detail || 'Could not start install.');
+            setInstallStatus(payload);
+        } catch (err) {
+            setMessage({ text: err instanceof Error ? err.message : 'Could not start install.', type: 'error' });
+        }
+    };
     const [externalAIStatus, setExternalAIStatus] = useState<{
         asr?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
         ollama?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
         llm?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
         audio_sep?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
+        vision_scout?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
+        speech_replace?: { reachable: boolean; sleeping?: boolean | null; models: string[]; error?: string | null } | null;
     } | null>(null);
     const [externalAIError, setExternalAIError] = useState('');
 
@@ -272,6 +398,8 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                     external_ollama_url: config.external_ollama_url || null,
                     external_llm_url: config.external_llm_url || null,
                     external_audio_sep_url: config.external_audio_sep_url || null,
+                    external_vision_scout_url: config.external_vision_scout_url || null,
+                    external_speech_replace_url: config.external_speech_replace_url || null,
                 }),
             });
             const payload = await response.json();
@@ -344,10 +472,41 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
     useEffect(() => {
         fetchConfig();
         void fetchCatalogueStatus();
+        void fetchToolsCatalog();
         fetch('/rip/handbrake/profiles').then((response) => response.ok ? response.json() : null).then((payload) => {
             if (payload?.profiles) setProfiles(payload.profiles);
         }).catch(() => undefined);
     }, []);
+
+    useEffect(() => {
+        if (installStatus?.status !== 'running') return;
+        const timer = window.setInterval(async () => {
+            try {
+                const res = await fetch('/system/tools/install/status');
+                if (!res.ok) return;
+                const next = await res.json();
+                setInstallStatus(next);
+                if (next.status !== 'running') {
+                    window.clearInterval(timer);
+                    await fetchToolsCatalog();
+                    if (next.status === 'completed') {
+                        await discoverTools();
+                        if (next.tool_id === 'family_timing' && next.installed_path) {
+                            setConfig((cur) => cur ? { ...cur, family_timing_python: next.installed_path } : cur);
+                            await openFamilySetup();
+                        } else if (next.tool_id?.startsWith('family_sep_') && next.installed_path) {
+                            setConfig((cur) => cur ? { ...cur, family_audio_sep_python: next.installed_path } : cur);
+                            await openFamilySetup();
+                        }
+                    }
+                }
+            } catch {
+                // Retry on next tick.
+            }
+        }, 2000);
+        return () => window.clearInterval(timer);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [installStatus?.status]);
 
     const dirty = config !== null && savedConfig.current !== '' && JSON.stringify(config) !== savedConfig.current;
 
@@ -376,10 +535,26 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
         target.scrollIntoView({ behavior: 'smooth', block: 'center' });
         target.focus({ preventScroll: true });
         setPendingCredentialTarget(null);
-    }, [pendingCredentialTarget, config?.sub_provider]);
+    }, [pendingCredentialTarget, config?.sub_provider, activeSection]);
+
+    const selectSection = (section: SettingsSectionId) => {
+        setActiveSection(section);
+        contentScrollRef.current?.scrollTo({ top: 0 });
+    };
+
+    useEffect(() => {
+        if (!initialSection) return;
+        setActiveSection(initialSection);
+        contentScrollRef.current?.scrollTo({ top: 0 });
+        onInitialSectionApplied?.();
+    }, [initialSection, onInitialSectionApplied]);
 
     const openCredentialSetting = (name: string) => {
         if (!config || !CREDENTIAL_SETTING_TARGETS[name]) return;
+        const targetSection = CREDENTIAL_SECTION_MAP[name];
+        if (targetSection && activeSection !== 'all') {
+            setActiveSection(targetSection);
+        }
         if (name.startsWith('opensubtitles-') && config.sub_provider !== 'opensubtitles') {
             setConfig({ ...config, sub_provider: 'opensubtitles' });
         }
@@ -650,8 +825,60 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                   </div>
                 </div>
             )}
-        <div className="max-w-4xl mx-auto glass-panel p-8 rounded-2xl animate-fade-in h-full overflow-y-auto">
-            <h2 className="text-3xl font-bold mb-8 heading-gradient">System Configuration</h2>
+        <div className="flex h-full min-h-0 gap-4 animate-fade-in">
+            <aside className="h-full min-h-0 w-56 shrink-0 flex flex-col overflow-x-hidden overflow-y-auto overscroll-contain glass-panel rounded-2xl border border-[var(--glass-border)] p-3">
+                <div className="px-2 pb-3 mb-2 border-b border-[var(--border-color)]">
+                    <div className="text-sm font-bold text-white">Settings</div>
+                    <p className="text-[11px] text-[var(--text-muted)]">Jump to section</p>
+                </div>
+                <nav className="flex-1 space-y-1" aria-label="Settings sections">
+                    {SETTINGS_SECTIONS.map((section) => {
+                        const isActive = activeSection === section.id;
+                        const missingCoreCount =
+                            section.id === 'tools' && toolsCatalog
+                                ? toolsCatalog.tools.filter((tool) => tool.required && !tool.installed).length
+                                : 0;
+                        return (
+                            <button
+                                key={section.id}
+                                type="button"
+                                onClick={() => selectSection(section.id)}
+                                className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl text-left text-sm transition-all duration-200 ${
+                                    isActive
+                                        ? 'bg-gradient-to-r from-[var(--accent-primary)] to-[var(--accent-secondary)] text-white shadow-lg shadow-indigo-500/25 font-medium'
+                                        : 'text-[var(--text-muted)] hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)]'
+                                }`}
+                            >
+                                <span className="flex items-center gap-2.5 min-w-0">
+                                    <span className="text-base shrink-0">{section.icon}</span>
+                                    <span className="truncate">{section.label}</span>
+                                </span>
+                                {missingCoreCount > 0 && (
+                                    <span className="shrink-0 rounded-full bg-red-500/25 px-1.5 py-0.5 text-[10px] font-bold text-red-200">
+                                        {missingCoreCount}
+                                    </span>
+                                )}
+                            </button>
+                        );
+                    })}
+                </nav>
+                <div className="pt-2 mt-2 border-t border-[var(--border-color)]">
+                    <button
+                        type="button"
+                        onClick={() => selectSection('all')}
+                        className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-left text-xs transition-all duration-200 ${
+                            activeSection === 'all'
+                                ? 'bg-gradient-to-r from-[var(--accent-primary)] to-[var(--accent-secondary)] text-white shadow-lg shadow-indigo-500/25 font-medium'
+                                : 'text-[var(--text-muted)] hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)]'
+                        }`}
+                    >
+                        <span className="text-sm shrink-0">📄</span>
+                        <span>Show All Sections</span>
+                    </button>
+                </div>
+            </aside>
+            <div ref={contentScrollRef} className="flex-1 min-w-0 h-full overflow-y-auto glass-panel p-8 pb-28 rounded-2xl">
+            <h2 className="text-3xl font-bold mb-6 heading-gradient">System Configuration</h2>
 
             {audioChoicePrompt && (
                 <div className="hidden">
@@ -682,8 +909,8 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
 
             <form id="settings-form" onSubmit={handleSave} className="space-y-8">
                 {/* Core Settings */}
-                <div className="space-y-4">
-                    <h3 className="text-xl font-semibold text-white border-b border-[var(--border-color)] pb-2">Core Settings</h3>
+                <section className={activeSection === 'all' || activeSection === 'core' ? 'space-y-4' : 'hidden'}>
+                    <h3 className="text-xl font-semibold text-white border-b border-[var(--border-color)] pb-2">Core &amp; Credentials</h3>
 
                     <div className="rounded-xl border border-[var(--border-color)] p-4 space-y-3">
                         <div className="font-semibold text-white">Credential status</div>
@@ -784,9 +1011,9 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                             Order: primary → first fallback → second fallback. RipWeaver tries both configured API keys for each model before advancing after HTTP 429 capacity exhaustion, sustained HTTP 503 overload, or a definite unavailable-model response. Model IDs are non-secret; API keys remain protected in the local credential file.
                         </p>
                     </div>
-                </div>
+                </section>
 
-                <div className="space-y-4">
+                <section className={activeSection === 'all' || activeSection === 'locations' ? 'space-y-4' : 'hidden'}>
                     <h3 className="text-xl font-semibold text-white border-b border-[var(--border-color)] pb-2">Media Pipeline Locations</h3>
                     <p className="text-sm text-[var(--text-muted)]">Rips and encodes stay in staging. After verified media-library placement, an original rip can be retained in staging for deletion so it remains available for a later re-encode. The library folders may be used by Plex, Jellyfin, Emby, or another media server.</p>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -844,12 +1071,115 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                         />
                         <p className="text-xs text-[var(--text-muted)]">Default: 60 seconds. After a verified MakeMKV rip finishes, staged rip MKVs shorter than this (including 0-second menu clips) are deleted automatically and hidden from Needs Attention and Queue. Media Triage and library files are never touched. Set 0 to keep all short clips for manual review.</p>
                     </div>
-                </div>
+                </section>
 
-                <div className="space-y-4">
+                <section className={activeSection === 'all' || activeSection === 'tools' ? 'space-y-4' : 'hidden'}>
                     <h3 className="text-xl font-semibold text-white border-b border-[var(--border-color)] pb-2">External Tools and Defaults</h3>
                     <p className="text-sm text-[var(--text-muted)]">Use Detect installed tools to find executables on Windows PATH and standard install locations. The tool is not launched during detection.</p>
                     <button type="button" className="btn btn-secondary" onClick={discoverTools}>Detect installed tools</button>
+                    {toolsCatalog && (() => {
+                        const missingCore = toolsCatalog.tools.filter((tool) => tool.required && !tool.installed);
+                        const toolGrid = (
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                {toolsCatalog.tools.map((tool) => (
+                                    <div key={tool.tool_id} className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-tertiary)]/30 p-2.5 space-y-1.5">
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <span className="font-semibold text-white">
+                                                {tool.label}{' '}
+                                                <span className={`ml-1 rounded px-1.5 py-0.5 text-[10px] uppercase ${tool.installed ? 'bg-emerald-500/20 text-emerald-200' : tool.required ? 'bg-red-500/20 text-red-200' : 'bg-zinc-600/30 text-zinc-300'}`}>
+                                                    {tool.installed ? 'Installed' : tool.required ? 'Missing' : 'Optional'}
+                                                </span>
+                                            </span>
+                                            <div className="flex items-center gap-1.5">
+                                                {!tool.installed && toolsCatalog.winget_available && tool.winget_id && (
+                                                    <button
+                                                        type="button"
+                                                        className="btn btn-primary text-[11px] py-0.5 px-2"
+                                                        disabled={installStatus?.status === 'running'}
+                                                        onClick={() => void triggerToolInstall(
+                                                            tool.tool_id,
+                                                            tool.label,
+                                                            `Runs winget for exact package ID "${tool.winget_id}" and accepts its package/source agreements.`,
+                                                        )}
+                                                    >
+                                                        Install with winget
+                                                    </button>
+                                                )}
+                                                {tool.official_url && (
+                                                    <a href={tool.official_url} target="_blank" rel="noreferrer" className="underline text-cyan-200">
+                                                        Site
+                                                    </a>
+                                                )}
+                                            </div>
+                                        </div>
+                                        <div className="text-[var(--text-muted)]">{tool.description}</div>
+                                        {!tool.installed && tool.winget_command && (
+                                            <code className="block select-all break-all rounded bg-black/30 p-1.5 text-[10px]">{tool.winget_command}</code>
+                                        )}
+                                    </div>
+                                ))}
+                            </div>
+                        );
+                        return (
+                            <div className="space-y-3 rounded-xl border border-[var(--border-color)] bg-black/15 p-3 text-xs">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        <div>
+                                            <div className="font-semibold text-white text-sm">Quick Install External Tools</div>
+                                            <div className="text-[var(--text-muted)]">
+                                                {missingCore.length === 0
+                                                    ? 'All required core tools are detected and ready.'
+                                                    : toolsCatalog.winget_available
+                                                        ? 'Click Install All Missing Core Tools for a 1-click setup, or install individually below.'
+                                                        : 'Use the official download links or copy the install command for your OS.'}
+                                            </div>
+                                        </div>
+                                        {missingCore.length === 0 && (
+                                            <span className="rounded-full border border-emerald-400/40 bg-emerald-500/20 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-200">
+                                                All core tools ready
+                                            </span>
+                                        )}
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        {missingCore.length > 0 && toolsCatalog.winget_available && (
+                                            <button
+                                                type="button"
+                                                className="btn btn-primary text-xs py-1 px-3"
+                                                disabled={installStatus?.status === 'running'}
+                                                onClick={() => void triggerToolInstall(
+                                                    'core_bundle',
+                                                    'All Missing Core Tools (FFmpeg, HandBrakeCLI, MakeMKV)',
+                                                    `Runs winget sequentially for:\n${missingCore.map((item) => `• ${item.label} (${item.winget_id})`).join('\n')}\n\nEach package's source/publisher license agreement will be accepted automatically.`,
+                                                )}
+                                            >
+                                                Install All Missing Core Tools (1 Click)
+                                            </button>
+                                        )}
+                                        <button type="button" className="btn btn-secondary text-xs py-1 px-2" onClick={() => void fetchToolsCatalog()}>Refresh status</button>
+                                    </div>
+                                </div>
+                                {installStatus && installStatus.status !== 'idle' && (
+                                    <div className={`rounded-lg border p-2 ${
+                                        installStatus.status === 'running'
+                                            ? 'border-sky-400/40 bg-sky-500/10 text-sky-100'
+                                            : installStatus.status === 'completed'
+                                                ? 'border-emerald-400/40 bg-emerald-500/10 text-emerald-100'
+                                                : 'border-red-400/40 bg-red-500/10 text-red-100'
+                                    }`}>
+                                        <strong>{installStatus.label}:</strong> {installStatus.message}
+                                    </div>
+                                )}
+                                {missingCore.length === 0 ? (
+                                    <details>
+                                        <summary className="cursor-pointer text-[var(--text-muted)] hover:text-white">
+                                            Show individual &amp; optional tools ({toolsCatalog.tools.length})
+                                        </summary>
+                                        <div className="mt-2">{toolGrid}</div>
+                                    </details>
+                                ) : toolGrid}
+                            </div>
+                        );
+                    })()}
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                         {[
                             ['makemkv_path', 'makemkvcon executable'],
@@ -857,6 +1187,7 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                             ['ffmpeg_path', 'FFmpeg executable'],
                             ['ffprobe_path', 'FFprobe executable'],
                             ['tesseract_path', 'Tesseract OCR executable'],
+                            ['mkvmerge_path', 'MKVToolNix mkvmerge executable (optional, for lossless multi-part join)'],
                         ].map(([field, label]) => (
                             <label key={field} className="space-y-2">
                                 <span className="text-sm font-medium text-muted">{label}</span>
@@ -873,6 +1204,10 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                             </label>
                         </label>
                     </div>
+                </section>
+
+                <section className={activeSection === 'all' || activeSection === 'automation' ? 'space-y-4' : 'hidden'}>
+                    <h3 className="text-xl font-semibold text-white border-b border-[var(--border-color)] pb-2">Automation &amp; Discs</h3>
                     <label className="block rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm text-amber-100">
                         <input type="checkbox" className="mr-3" checked={config.automatic_processing_enabled} onChange={(event) => handleChange('automatic_processing_enabled', event.target.checked)} />
                         Automatically scan and start approved preparation for inserted discs when the background watcher is installed and attached. Turn this off for manual disc starts.
@@ -894,6 +1229,14 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                         <span className="font-semibold">Allow AI-generated descriptive titles for extras</span>
                         <span className="mt-1 block text-xs text-fuchsia-100/80">When enabled, Gemini may use the bounded extras evidence to propose a concise filename. Turn this off to keep unidentified extras in manual naming review. Existing accepted names are unchanged.</span>
                     </label>
+                    <label className="block rounded-xl border border-blue-500/30 bg-blue-500/10 p-4 text-sm text-blue-100">
+                        <input type="checkbox" className="mr-3" checked={config.automatic_organization_enabled} onChange={(event) => handleChange('automatic_organization_enabled', event.target.checked)} />
+                        Automatically move collision-free, verified encodes from staging into the configured media library. Different resolution versions of one episode may coexist; an exact destination or another file at the same resolution stops for review. Overwrite and deletion are never automatic.
+                    </label>
+                </section>
+
+                <section className={activeSection === 'all' || activeSection === 'family' ? 'space-y-4' : 'hidden'}>
+                    <h3 className="text-xl font-semibold text-white border-b border-[var(--border-color)] pb-2">Family Planning</h3>
                     <div className="space-y-3 rounded-xl border border-[var(--border-color)] p-4 text-sm text-white">
                         <label className="block">
                             <input type="checkbox" className="mr-3" checked={Boolean(config.automatic_family_scan)} onChange={(event) => handleChange('automatic_family_scan', event.target.checked)} />
@@ -906,6 +1249,8 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                 onChange={(event) => handleChange('family_scan_mode', event.target.value)}
                                 className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
                             >
+                                <option value="guided_vision">Guided Vision + Coarse Safety Net (Fastest visual · Title &amp; Year hints + 1 fps target)</option>
+                                <option value="coarse_to_fine">Coarse-to-Fine Local (100% local · coarse sweep + 1 fps zoom on hits)</option>
                                 <option value="split_dialogue_vision">Split Dialogue + Changing-Frame Vision (Recommended for P100 8B · ~4–6× faster)</option>
                                 <option value="balanced">Balanced — 1 frame / 2s + static-frame skip (~2–3× faster)</option>
                                 <option value="fast_vision">Fast Vision — 1 frame / 3s + static-frame skip (~3–4× faster)</option>
@@ -914,6 +1259,222 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                             </select>
                             <span className="mt-1 block text-xs text-[var(--text-muted)]">Applies to all new scans unless overridden on an individual disc (Disc Dashboard) or single video (Family Planning Queue).</span>
                         </label>
+                        <div className="max-w-xl space-y-3 rounded-lg border border-[var(--border-color)] bg-black/15 p-3">
+                            <div className="space-y-1.5">
+                                <label className="block">
+                                    <input
+                                        type="checkbox"
+                                        className="mr-2.5"
+                                        checked={Boolean(config.family_advisory_search_enabled)}
+                                        onChange={(event) => handleChange('family_advisory_search_enabled', event.target.checked)}
+                                    />
+                                    <span className="font-medium">Allow Gemini Google Search Parents Guide lookup for Guided Vision (Title &amp; Year only)</span>
+                                </label>
+                                <p className="text-xs text-[var(--text-muted)]">
+                                    Opt-in only. Sends only the cleaned movie title and release year to look up public Parents Guide scene cues—never your MKV file, transcript, or local paths.
+                                </p>
+                                {(() => {
+                                    const geminiReady = Boolean(
+                                        config.credential_status?.['gemini-primary']?.configured
+                                        || config.credential_status?.['gemini-paid']?.configured,
+                                    );
+                                    return (
+                                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                                            <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${geminiReady ? 'bg-emerald-500/20 text-emerald-200' : 'bg-amber-500/20 text-amber-200'}`}>
+                                                {geminiReady ? 'Gemini key configured ✓' : 'No Gemini key saved yet'}
+                                            </span>
+                                            <a
+                                                href="https://aistudio.google.com/app/apikey"
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="text-indigo-300 underline hover:text-white"
+                                            >
+                                                Get free Gemini API key (Google AI Studio) →
+                                            </a>
+                                            <button
+                                                type="button"
+                                                className="text-cyan-200 underline hover:text-white"
+                                                onClick={() => openCredentialSetting('gemini-primary')}
+                                            >
+                                                Configure key
+                                            </button>
+                                        </div>
+                                    );
+                                })()}
+                            </div>
+                            <div className="space-y-2 border-t border-[var(--border-color)] pt-2.5">
+                                <label className="block">
+                                    <input
+                                        type="checkbox"
+                                        className="mr-2.5"
+                                        checked={Boolean(config.family_dtdd_enabled)}
+                                        onChange={(event) => handleChange('family_dtdd_enabled', event.target.checked)}
+                                    />
+                                    <span className="font-medium">Allow DoesTheDogDie.com community trigger lookup (Title/Year only, free API key)</span>
+                                </label>
+                                <label className="block max-w-sm">
+                                    <span className="text-xs text-[var(--text-muted)]">
+                                        DoesTheDogDie API key{' '}
+                                        {config.credential_status?.doesthedogdie?.configured
+                                            ? `(Saved${config.credential_status.doesthedogdie.last4 ? ` ••••${config.credential_status.doesthedogdie.last4}` : ''})`
+                                            : '(not set — stored in local .env)'}
+                                    </span>
+                                    <input
+                                        id="settings-doesthedogdie-api-key"
+                                        type="password"
+                                        autoComplete="off"
+                                        placeholder={config.credential_status?.doesthedogdie?.configured ? 'Leave blank to keep saved key' : 'Paste key from doesthedogdie.com/profile'}
+                                        value={config.doesthedogdie_api_key || ''}
+                                        onChange={(event) => handleChange('doesthedogdie_api_key', event.target.value)}
+                                        className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-1.5 text-xs text-white"
+                                    />
+                                </label>
+                                <div className="flex flex-wrap items-center gap-3 text-xs">
+                                    <a
+                                        href="https://www.doesthedogdie.com/account/api/terms?next=%2Fprofile"
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="text-indigo-300 underline hover:text-white"
+                                    >
+                                        Get free API key (accept terms → profile) →
+                                    </a>
+                                    <a
+                                        href="https://www.doesthedogdie.com/api/3.0#quick-start"
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="text-[var(--text-muted)] underline hover:text-white"
+                                    >
+                                        API 3.0 docs
+                                    </a>
+                                    <a
+                                        href="https://www.doesthedogdie.com"
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="text-amber-200 underline hover:text-white"
+                                    >
+                                        Powered by DoesTheDogDie.com
+                                    </a>
+                                </div>
+                            </div>
+                            <div className="space-y-2 border-t border-[var(--border-color)] pt-2.5">
+                                <label className="block">
+                                    <input
+                                        type="checkbox"
+                                        className="mr-2.5"
+                                        checked={config.family_vision_scout_enabled !== false}
+                                        onChange={(event) => handleChange('family_vision_scout_enabled', event.target.checked)}
+                                    />
+                                    <span className="font-medium">Use fast Vision Scout pre-filter (NudeNet + SigLIP) before Qwen Vision</span>
+                                    <span className="mt-1 block text-xs text-[var(--text-muted)]">
+                                        Scores the movie quickly in batches and sends only flagged windows to Qwen 8B. Falls back cleanly to the coarse-to-fine sweep if unavailable.
+                                    </span>
+                                </label>
+                                {(() => {
+                                    const remoteReady = Boolean(config.external_ai_enabled && config.external_vision_scout_url);
+                                    const localReady = Boolean(toolsCatalog?.family_runtimes?.vision_scout_installed);
+                                    return (
+                                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                                            <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                                remoteReady
+                                                    ? 'bg-cyan-500/20 text-cyan-200'
+                                                    : localReady
+                                                        ? 'bg-emerald-500/20 text-emerald-200'
+                                                        : 'bg-zinc-600/30 text-zinc-300'
+                                            }`}>
+                                                {remoteReady
+                                                    ? 'Remote Vision Scout configured'
+                                                    : localReady
+                                                        ? 'Local NudeNet CPU installed ✓'
+                                                        : 'Optional — not installed (falls back to Ollama coarse sweep)'}
+                                            </span>
+                                            <button
+                                                type="button"
+                                                className={localReady ? 'btn btn-secondary text-[11px] py-0.5 px-2' : 'btn btn-primary text-[11px] py-0.5 px-2'}
+                                                disabled={installStatus?.status === 'running'}
+                                                onClick={() => void triggerToolInstall(
+                                                    'family_vision_scout_cpu',
+                                                    'Local Vision Scout (NudeNet ONNX CPU)',
+                                                    'Creates a small isolated Python environment (~25 MB) with NudeNet + ONNX Runtime CPU to pre-filter movie frames locally before Qwen Vision.',
+                                                )}
+                                            >
+                                                {localReady ? 'Re-check Local Scout' : 'Install Local Vision Scout (NudeNet CPU)'}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                className="text-cyan-200 underline hover:text-white"
+                                                onClick={() => selectSection('external-ai')}
+                                            >
+                                                Configure External GPU Scout →
+                                            </button>
+                                            <a
+                                                href="https://github.com/notAI-tech/NudeNet"
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="text-indigo-300 underline hover:text-white"
+                                            >
+                                                NudeNet project →
+                                            </a>
+                                        </div>
+                                    );
+                                })()}
+                                <label className="block max-w-sm">
+                                    <span className="text-xs text-[var(--text-muted)]">Scout Frame Interval</span>
+                                    <select
+                                        value={String(config.family_scout_step_seconds ?? 2)}
+                                        onChange={(event) => handleChange('family_scout_step_seconds', Number(event.target.value))}
+                                        className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                    >
+                                        <option value="1">1 frame every 1s (highest recall)</option>
+                                        <option value="2">1 frame every 2s (default)</option>
+                                        <option value="3">1 frame every 3s (faster)</option>
+                                        <option value="5">1 frame every 5s (lightest)</option>
+                                    </select>
+                                </label>
+                            </div>
+                            <label className="block max-w-sm border-t border-[var(--border-color)] pt-2.5">
+                                <span className="text-xs text-[var(--text-muted)]">Coarse Sweep Strength (for Guided &amp; Coarse-to-Fine)</span>
+                                <select
+                                    value={String(config.family_coarse_step_seconds ?? 12)}
+                                    onChange={(event) => handleChange('family_coarse_step_seconds', Number(event.target.value))}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                >
+                                    <option value="5">Strong — 1 frame every 5s (+ 1 fps zoom)</option>
+                                    <option value="10">Moderate — 1 frame every 10s (+ 1 fps zoom)</option>
+                                    <option value="12">Balanced — 1 frame every 12s (+ 1 fps zoom, default)</option>
+                                    <option value="15">Fast — 1 frame every 15s (+ 1 fps zoom)</option>
+                                    <option value="20">Light — 1 frame every 20s (+ 1 fps zoom)</option>
+                                    <option value="0">Advisory cues only (skip coarse net in Guided mode)</option>
+                                </select>
+                            </label>
+                            <div className="space-y-1.5 border-t border-[var(--border-color)] pt-2.5 text-xs text-[var(--text-muted)]">
+                                <label className="block text-sm text-white">
+                                    <input
+                                        type="checkbox"
+                                        className="mr-2.5"
+                                        checked={Boolean(config.family_angelfin_enabled)}
+                                        onChange={(event) => handleChange('family_angelfin_enabled', event.target.checked)}
+                                    />
+                                    <span className="font-medium">Allow AngelFin Community Registry lookup (Title/Year only, no API key needed)</span>
+                                </label>
+                                <p className="leading-relaxed">
+                                    Automatically matches the closest edition runtime, widens ±padding for minor Blu-ray vs. streaming offsets,
+                                    and drops timestamps if the cut differs by more than 3 minutes (still keeping scene cues and IMDb/TMDB IDs).
+                                    You can also paste a <code className="text-cyan-200">flt_…</code> Filter ID or URL inside{' '}
+                                    <strong className="text-white">Family Review → Queue → Scene hints</strong>.{' '}
+                                    <a href="https://angelfin.media" target="_blank" rel="noopener noreferrer" className="text-indigo-300 underline hover:text-white">
+                                        angelfin.media →
+                                    </a>
+                                    {' · '}
+                                    <a href="https://angelfin.app" target="_blank" rel="noopener noreferrer" className="text-indigo-300 underline hover:text-white">
+                                        angelfin.app
+                                    </a>
+                                    {' · '}
+                                    <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer" className="text-[var(--text-muted)] underline hover:text-white">
+                                        CC-BY-4.0
+                                    </a>
+                                </p>
+                            </div>
+                        </div>
                         <p className="text-xs text-[var(--text-muted)]">Runs locally after RipWeaver verifies and identifies the main feature. You can turn it off for a disc from its drive card during the rip.</p>
                         <button type="button" className="btn btn-secondary" onClick={() => showFamilySetup ? setShowFamilySetup(false) : void openFamilySetup()}>
                             {showFamilySetup ? 'Close Family analyzer setup' : 'Set up Family analyzer'}
@@ -932,11 +1493,24 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                             setFamilySetupNotice('Timing runtime selected. Check setup, then save Settings.');
                                         }}>Use {tool.label}</button>
                                     ))}
-                                    {familySetup && <p className="text-xs leading-relaxed">
-                                        For a new installation, <a className="underline" href="https://docs.astral.sh/uv/getting-started/installation/" target="_blank" rel="noreferrer">install uv</a> and run:
-                                        <code className="mt-1 block select-all break-all rounded bg-black/30 p-2">{familySetup.timing_install_command}</code>
-                                        Reopen this setup panel to find the installed runtime.
-                                    </p>}
+                                    {familySetup && <div className="space-y-2 text-xs leading-relaxed">
+                                        <p>
+                                            For a new installation, <a className="underline" href="https://docs.astral.sh/uv/getting-started/installation/" target="_blank" rel="noreferrer">install uv</a> and click below or run:
+                                            <code className="mt-1 block select-all break-all rounded bg-black/30 p-2">{familySetup.timing_install_command}</code>
+                                        </p>
+                                        <button
+                                            type="button"
+                                            className="btn btn-primary text-xs py-1 px-2.5"
+                                            disabled={installStatus?.status === 'running'}
+                                            onClick={() => void triggerToolInstall(
+                                                'family_timing',
+                                                'CrisperWhisper + Nyra Timing Runtime',
+                                                'Creates an isolated Python environment and downloads the CrisperWhisper 2 Small and Nyra model weights (noncommercial research terms).',
+                                            )}
+                                        >
+                                            Install Timing Runtime Now
+                                        </button>
+                                    </div>}
                                     <label className="block">
                                         Timing Python executable
                                         <input type="text" value={config.family_timing_python || ''} onChange={(event) => handleChange('family_timing_python', event.target.value)} className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2" />
@@ -952,7 +1526,21 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                     <p className="text-xs">
                                         <a className="underline" href="https://ollama.com/download" target="_blank" rel="noreferrer">Install and start Ollama</a>, then download the Qwen vision model.
                                     </p>
-                                    {familySetup && <code className="block select-all break-all rounded bg-black/30 p-2 text-xs">{familySetup.vision_install_command}</code>}
+                                    {familySetup && <div className="flex flex-wrap items-center gap-2">
+                                        <code className="select-all break-all rounded bg-black/30 p-2 text-xs">{familySetup.vision_install_command}</code>
+                                        <button
+                                            type="button"
+                                            className="btn btn-primary text-xs py-1 px-2.5"
+                                            disabled={installStatus?.status === 'running'}
+                                            onClick={() => void triggerToolInstall(
+                                                'ollama_vision_4b',
+                                                'Qwen3-VL 4B Vision Model',
+                                                'Runs `ollama pull qwen3-vl:4b-instruct` against your installed local Ollama server.',
+                                            )}
+                                        >
+                                            Pull Model Now
+                                        </button>
+                                    </div>}
                                     <label className="block max-w-md">
                                         <span className="text-xs text-[var(--text-muted)]">Local Ollama Vision Model</span>
                                         <input
@@ -984,12 +1572,13 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                         <label className="block">
                                             <span className="text-xs text-[var(--text-muted)]">Surround Track Strategy</span>
                                             <select
-                                                value={config.family_surround_mute_mode || 'center_only'}
+                                                value={config.family_surround_mute_mode || 'front_lcr'}
                                                 onChange={(event) => handleChange('family_surround_mute_mode', event.target.value)}
                                                 className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
                                             >
-                                                <option value="center_only">Center channel only (fastest, preserves surrounds)</option>
-                                                <option value="full_mix">All non-LFE channels (if dialogue bleeds)</option>
+                                                <option value="front_lcr">Front L + Center + R (recommended — catches panned dialogue)</option>
+                                                <option value="full_mix">All non-LFE channels (safest if dialogue echoes in surrounds)</option>
+                                                <option value="center_only">Center channel only (fastest, misses L/R panned voices)</option>
                                             </select>
                                         </label>
                                         <label className="block">
@@ -1049,6 +1638,44 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                         />
                                         {toolErrors.family_audio_sep_python && <span className="block text-xs text-red-400">{toolErrors.family_audio_sep_python}</span>}
                                     </label>
+                                    <div className="flex flex-wrap gap-2">
+                                        <button
+                                            type="button"
+                                            className="btn btn-primary text-xs py-1 px-2.5"
+                                            disabled={installStatus?.status === 'running'}
+                                            onClick={() => void triggerToolInstall(
+                                                'family_sep_cpu',
+                                                'Vocal-Stem Separator (ONNX CPU)',
+                                                'Installs audio-separator[cpu], onnxruntime, and UVR-MDX-NET-Voc_FT.onnx in an isolated venv.',
+                                            )}
+                                        >
+                                            Install CPU
+                                        </button>
+                                        <button
+                                            type="button"
+                                            className="btn btn-secondary text-xs py-1 px-2.5"
+                                            disabled={installStatus?.status === 'running'}
+                                            onClick={() => void triggerToolInstall(
+                                                'family_sep_directml',
+                                                'Vocal-Stem Separator (AMD/Intel DirectML)',
+                                                'Installs audio-separator + onnxruntime-directml for Windows AMD/Intel GPUs in an isolated venv.',
+                                            )}
+                                        >
+                                            Install AMD/Intel (DirectML)
+                                        </button>
+                                        <button
+                                            type="button"
+                                            className="btn btn-secondary text-xs py-1 px-2.5"
+                                            disabled={installStatus?.status === 'running'}
+                                            onClick={() => void triggerToolInstall(
+                                                'family_sep_cuda',
+                                                'Vocal-Stem Separator (NVIDIA CUDA fp32)',
+                                                'Installs audio-separator[gpu] + onnxruntime-gpu (strict fp32) in an isolated venv.',
+                                            )}
+                                        >
+                                            Install NVIDIA (CUDA)
+                                        </button>
+                                    </div>
                                     {familySetup?.separator_install_commands && (
                                         <details className="text-xs">
                                             <summary className="cursor-pointer text-[var(--text-muted)]">Install commands (CPU / AMD DirectML / NVIDIA CUDA)</summary>
@@ -1069,6 +1696,162 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                         </details>
                                     )}
                                 </div>
+                                <div className="space-y-2 border-t border-[var(--border-color)] pt-3">
+                                    <h4 className="font-medium">Local Word Replacement (Phase 2 — Optional)</h4>
+                                    <p className="text-xs text-[var(--text-muted)]">
+                                        Replace chosen muted words with a timing- and context-matched clean word using the actor&rsquo;s voice from the same scene window. Always falls back automatically to Phase 1 vocal-stem muting if the replacement server is offline, the clean reference is shorter than 1.5 s, or the word needs more than 1.15× time-stretch.
+                                    </p>
+                                    <label className="block">
+                                        <input
+                                            type="checkbox"
+                                            className="mr-3"
+                                            checked={Boolean(config.family_word_replace_enabled)}
+                                            onChange={(event) => handleChange('family_word_replace_enabled', event.target.checked)}
+                                        />
+                                        Enable word replacement for findings where a replacement word is chosen
+                                    </label>
+                                    <label className="block max-w-sm">
+                                        <span className="text-xs text-[var(--text-muted)]">Synthesis Mode</span>
+                                        <select
+                                            value={config.family_word_replace_mode || 'inpaint'}
+                                            onChange={(event) => handleChange('family_word_replace_mode', event.target.value)}
+                                            className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                        >
+                                            <option value="inpaint">Inpaint with surrounding scene words (most natural)</option>
+                                            <option value="clone">Zero-shot word clone + time-stretch</option>
+                                        </select>
+                                    </label>
+                                    {(() => {
+                                        const remoteReady = Boolean(config.external_ai_enabled && config.external_speech_replace_url);
+                                        const localReady = Boolean(toolsCatalog?.family_runtimes?.speech_replace_installed || config.family_speech_replace_python);
+                                        return (
+                                            <div className="flex flex-wrap items-center gap-2 text-xs">
+                                                <span className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                                    remoteReady
+                                                        ? 'bg-cyan-500/20 text-cyan-200'
+                                                        : localReady
+                                                            ? 'bg-emerald-500/20 text-emerald-200'
+                                                            : 'bg-zinc-600/30 text-zinc-300'
+                                                }`}>
+                                                    {remoteReady
+                                                        ? 'Remote CT 101 configured'
+                                                        : localReady
+                                                            ? 'Local F5-TTS installed'
+                                                            : 'Not installed — uses vocal-stem mute fallback'}
+                                                </span>
+                                                <span className="text-[var(--text-muted)]">
+                                                    ~1–3s/word on GPU · ~15–45s/word on CPU (isolated venv, strict fp32).
+                                                </span>
+                                            </div>
+                                        );
+                                    })()}
+                                    {familySetup?.speech_replace_detected?.map((tool) => (
+                                        <button
+                                            key={tool.python}
+                                            type="button"
+                                            className="btn btn-secondary mr-2 text-xs py-1 px-2.5"
+                                            onClick={() => {
+                                                setConfig({ ...config, family_speech_replace_python: tool.python });
+                                                setFamilySetupNotice('Local Word Replace runtime selected. Save Settings to apply.');
+                                            }}
+                                        >
+                                            Use {tool.label}
+                                        </button>
+                                    ))}
+                                    <label className="block">
+                                        <span className="text-xs text-[var(--text-muted)]">Local Word Replace Python executable (optional — no remote GPU needed)</span>
+                                        <input
+                                            type="text"
+                                            value={config.family_speech_replace_python || ''}
+                                            onChange={(event) => handleChange('family_speech_replace_python', event.target.value)}
+                                            className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                        />
+                                    </label>
+                                    <div className="flex flex-wrap gap-2">
+                                        <button
+                                            type="button"
+                                            className="btn btn-secondary text-xs py-1 px-2.5"
+                                            disabled={installStatus?.status === 'running'}
+                                            onClick={() => void triggerToolInstall(
+                                                'family_speech_replace_cpu',
+                                                'Local Word Replace (F5-TTS CPU)',
+                                                'Installs F5-TTS + PyTorch CPU in an isolated Python venv (~15–45s per replaced word).',
+                                            )}
+                                        >
+                                            Install Local (CPU)
+                                        </button>
+                                        <button
+                                            type="button"
+                                            className="btn btn-secondary text-xs py-1 px-2.5"
+                                            disabled={installStatus?.status === 'running'}
+                                            onClick={() => void triggerToolInstall(
+                                                'family_speech_replace_cuda',
+                                                'Local Word Replace (F5-TTS NVIDIA CUDA fp32)',
+                                                'Installs F5-TTS + torch==2.5.1+cu124 (strict fp32, no bf16) in an isolated venv.',
+                                            )}
+                                        >
+                                            Install Local (NVIDIA CUDA fp32)
+                                        </button>
+                                    </div>
+                                </div>
+                                <div className="space-y-2 border-t border-[var(--border-color)] pt-3">
+                                    <h4 className="font-medium">Scene Cut / Skip Transition (Default)</h4>
+                                    <p className="text-xs text-[var(--text-muted)]">
+                                        Choose the default video and audio transition used for scene skips. Dip to Black fades both video and audio smoothly out and back in; Dissolve crossfades video and audio together. You can override any individual skip in Family Review, and short clips automatically clamp or fall back to a hard cut.
+                                    </p>
+                                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                                        <label className="block">
+                                            <span className="text-xs text-[var(--text-muted)]">Default Skip Transition</span>
+                                            <select
+                                                value={config.family_skip_transition || 'cut'}
+                                                onChange={(event) => handleChange('family_skip_transition', event.target.value)}
+                                                className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                            >
+                                                <option value="cut">Hard Cut (instant splice)</option>
+                                                <option value="dip_to_black">Dip to Black (fade video &amp; audio out/in)</option>
+                                                <option value="dissolve">Dissolve (crossfade video &amp; audio)</option>
+                                            </select>
+                                        </label>
+                                        <label className="block">
+                                            <span className="text-xs text-[var(--text-muted)]">Default Transition Duration (ms)</span>
+                                            <div className="mt-1 flex items-center gap-2">
+                                                <select
+                                                    value={String(config.family_skip_transition_ms ?? 500)}
+                                                    onChange={(event) => handleChange('family_skip_transition_ms', Number(event.target.value))}
+                                                    disabled={(config.family_skip_transition || 'cut') === 'cut'}
+                                                    className="flex-1 rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white disabled:opacity-40"
+                                                >
+                                                    <option value="200">200 ms (0.2s — quick)</option>
+                                                    <option value="300">300 ms (0.3s)</option>
+                                                    <option value="500">500 ms (0.5s — balanced)</option>
+                                                    <option value="800">800 ms (0.8s — smooth)</option>
+                                                    <option value="1000">1000 ms (1.0s — gentle)</option>
+                                                    <option value="1500">1500 ms (1.5s — slow)</option>
+                                                    {![200, 300, 500, 800, 1000, 1500].includes(config.family_skip_transition_ms ?? 500) && (
+                                                        <option value={String(config.family_skip_transition_ms)}>
+                                                            {config.family_skip_transition_ms} ms (custom)
+                                                        </option>
+                                                    )}
+                                                </select>
+                                                <input
+                                                    type="number"
+                                                    min={100}
+                                                    max={2000}
+                                                    step={50}
+                                                    disabled={(config.family_skip_transition || 'cut') === 'cut'}
+                                                    value={config.family_skip_transition_ms ?? 500}
+                                                    onChange={(event) => {
+                                                        const num = Number(event.target.value);
+                                                        if (Number.isFinite(num)) {
+                                                            handleChange('family_skip_transition_ms', Math.max(100, Math.min(2000, Math.round(num))));
+                                                        }
+                                                    }}
+                                                    className="w-24 rounded bg-[var(--bg-tertiary)] px-2.5 py-2 text-white font-mono text-xs disabled:opacity-40"
+                                                />
+                                            </div>
+                                        </label>
+                                    </div>
+                                </div>
                                 <button type="button" className="btn btn-secondary" disabled={checkingFamilySetup} onClick={() => void checkFamilySetup()}>
                                     {checkingFamilySetup ? 'Checking…' : 'Check Family setup'}
                                 </button>
@@ -1084,6 +1867,10 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                             </div>
                         )}
                     </div>
+                </section>
+
+                <section className={activeSection === 'all' || activeSection === 'external-ai' ? 'space-y-4' : 'hidden'}>
+                    <h3 className="text-xl font-semibold text-white border-b border-[var(--border-color)] pb-2">External GPU / AI Server</h3>
                     <div className="space-y-3 rounded-xl border border-cyan-500/30 bg-cyan-500/5 p-4 text-sm text-white">
                         <div>
                             <h4 className="font-semibold text-cyan-100">External GPU / AI Server (Optional)</h4>
@@ -1221,6 +2008,38 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                                     <option value="mdx-voc-ft">Fastest · 2.5 GB VRAM · ~1.8s/10s warm (5.6× RT)</option>
                                 </datalist>
                             </label>
+                            <label className="block md:col-span-2">
+                                <span className="text-xs text-[var(--text-muted)]">External Vision Scout URL (optional)</span>
+                                <input
+                                    type="url"
+                                    placeholder="http://127.0.0.1:11442"
+                                    value={config.external_vision_scout_url || ''}
+                                    onChange={(event) => handleChange('external_vision_scout_url', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                />
+                                <span className="mt-1 block text-xs text-[var(--text-muted)]">NudeNet + SigLIP fast pre-filter on CT 101 · cuts Qwen 8B vision time by ~90%.</span>
+                            </label>
+                            <label className="block">
+                                <span className="text-xs text-[var(--text-muted)]">External Speech Replace URL (optional)</span>
+                                <input
+                                    type="url"
+                                    placeholder="http://127.0.0.1:11444"
+                                    value={config.external_speech_replace_url || ''}
+                                    onChange={(event) => handleChange('external_speech_replace_url', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                />
+                                <span className="mt-1 block text-xs text-[var(--text-muted)]">fp32 F5-TTS / Chatterbox word-replacement endpoint on CT 101.</span>
+                            </label>
+                            <label className="block">
+                                <span className="text-xs text-[var(--text-muted)]">Speech Replace Model ID</span>
+                                <input
+                                    type="text"
+                                    placeholder="f5-tts-v1"
+                                    value={config.external_speech_replace_model || 'f5-tts-v1'}
+                                    onChange={(event) => handleChange('external_speech_replace_model', event.target.value)}
+                                    className="mt-1 block w-full rounded bg-[var(--bg-tertiary)] px-3 py-2 text-white"
+                                />
+                            </label>
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
                             <button
@@ -1236,10 +2055,21 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                         {externalAIError && <p className="text-xs text-red-300">{externalAIError}</p>}
                         {externalAIStatus && (
                             <div className="space-y-1 rounded-lg border border-[var(--border-color)] bg-black/20 p-2.5 text-xs">
-                                {(['asr', 'ollama', 'llm', 'audio_sep'] as const).map((key) => {
+                                {(['asr', 'ollama', 'llm', 'audio_sep', 'vision_scout', 'speech_replace'] as const).map((key) => {
                                     const entry = externalAIStatus[key];
                                     if (!entry) return null;
-                                    const label = key === 'asr' ? 'ASR' : key === 'ollama' ? 'Ollama' : key === 'llm' ? 'LLM' : 'Audio Sep';
+                                    const label =
+                                        key === 'asr'
+                                            ? 'ASR'
+                                            : key === 'ollama'
+                                              ? 'Ollama'
+                                              : key === 'llm'
+                                                ? 'LLM'
+                                                : key === 'audio_sep'
+                                                  ? 'Audio Sep'
+                                                  : key === 'vision_scout'
+                                                    ? 'Vision Scout'
+                                                    : 'Speech Replace';
                                     return (
                                         <div key={key} className={entry.reachable ? 'text-emerald-200' : 'text-amber-200'}>
                                             <strong>{label}:</strong>{' '}
@@ -1252,6 +2082,10 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                             </div>
                         )}
                     </div>
+                </section>
+
+                <section className={activeSection === 'all' || activeSection === 'catalogue' ? 'space-y-4' : 'hidden'}>
+                    <h3 className="text-xl font-semibold text-white border-b border-[var(--border-color)] pb-2">Catalogue &amp; Sharing</h3>
                     <label className="block rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 text-sm text-emerald-100">
                         <input type="checkbox" className="mr-3" checked={config.thediscdb_lookup_enabled} onChange={(event) => handleChange('thediscdb_lookup_enabled', event.target.checked)} />
                         Look up inserted discs in TheDiscDB. RipWeaver reads only disc file names and sizes needed for the database identifier, sends only that identifier to TheDiscDB, and accepts episode names only when the returned source playlist and segment map agree with MakeMKV.
@@ -1340,13 +2174,9 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                             )}
                         </div>
                     </div>
-                    <label className="block rounded-xl border border-blue-500/30 bg-blue-500/10 p-4 text-sm text-blue-100">
-                        <input type="checkbox" className="mr-3" checked={config.automatic_organization_enabled} onChange={(event) => handleChange('automatic_organization_enabled', event.target.checked)} />
-                        Automatically move collision-free, verified encodes from staging into the configured media library. Different resolution versions of one episode may coexist; an exact destination or another file at the same resolution stops for review. Overwrite and deletion are never automatic.
-                    </label>
-                </div>
+                </section>
 
-                <div className="space-y-4">
+                <section className={activeSection === 'all' || activeSection === 'handbrake' ? 'space-y-4' : 'hidden'}>
                     <h3 className="text-xl font-semibold text-white border-b border-[var(--border-color)] pb-2">HandBrake Profiles</h3>
                     <p className="text-sm text-[var(--text-muted)]">Choose H.264, H.265, or AV1 and then select the preferred hardware family. Availability is checked before a transcode begins.</p>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -1460,10 +2290,10 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                             {profileSaveResult && <div role="status" className={`rounded-lg border px-3 py-2 text-sm ${profileSaveResult.type === 'success' ? 'border-green-500/40 bg-green-500/10 text-green-200' : 'border-red-500/40 bg-red-500/10 text-red-200'}`}>{profileSaveResult.text}</div>}
                         </div>
                     </div>
-                </div>
+                </section>
 
                 {/* Integration Settings */}
-                <div className="space-y-4">
+                <section className={activeSection === 'all' || activeSection === 'integrations' ? 'space-y-4' : 'hidden'}>
                     <h3 className="text-xl font-semibold text-white border-b border-[var(--border-color)] pb-2">Integrations</h3>
 
                     <div className="space-y-4">
@@ -1547,8 +2377,9 @@ const SettingsView: React.FC<SettingsViewProps> = ({ onDirtyChange }) => {
                             </a>
                         </div>
                     </div>
-                </div>
+                </section>
               </form>
+            </div>
         </div>
             {/* Floating Action Button */}
             <div className="absolute bottom-8 right-8 z-[100]">

@@ -313,3 +313,191 @@ def check_separator_runtime(python: Path, *, backend: str = "auto") -> None:
         stage="Offline audio separator setup check",
         timeout=30,
     )
+
+
+VISION_SCOUT_PACKAGES = ("nudenet", "onnxruntime")
+
+
+def default_vision_scout_runtime() -> Path:
+    base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share")
+    return base / "RipWeaver" / "family-vision-scout"
+
+
+def vision_scout_worker_script() -> Path:
+    return Path(__file__).with_name("family_scout_worker.py")
+
+
+def detected_vision_scout_tools() -> list[dict[str, str]]:
+    installed = runtime_python(default_vision_scout_runtime())
+    if installed.is_file():
+        return [
+            {
+                "label": "RipWeaver Local Vision Scout (NudeNet CPU)",
+                "python": str(installed),
+            }
+        ]
+    return []
+
+
+def check_vision_scout_runtime(python: Path) -> None:
+    if (
+        not python.is_absolute()
+        or not python.is_file()
+        or not _PYTHON_NAMES.fullmatch(python.name)
+    ):
+        raise FamilyFilterError(
+            "Select the Python executable in the Vision Scout runtime"
+        )
+    worker = vision_scout_worker_script()
+    if not worker.is_file():
+        raise FamilyFilterError("Vision Scout worker script is missing")
+    _run(
+        [str(python), "-I", "-X", "utf8", "-B", str(worker), "--check"],
+        stage="Local Vision Scout runtime check",
+        timeout=60,
+    )
+
+
+def install_vision_scout_runtime(target: Path, *, python_version: str = "3.12") -> Path:
+    uv = shutil.which("uv")
+    if not uv:
+        raise FamilyFilterError("Install uv first, then open a new terminal")
+    if target.exists() or target.is_symlink() or not target.is_absolute():
+        raise FamilyFilterError(
+            "Choose a new absolute directory for the Vision Scout runtime"
+        )
+    worker = vision_scout_worker_script()
+    if not worker.is_file():
+        raise FamilyFilterError("Vision Scout worker script is missing")
+    target.mkdir(parents=True, exist_ok=False)
+    _run(
+        [uv, "--no-config", "venv", "--python", python_version, str(target)],
+        stage="Vision Scout Python environment creation",
+        timeout=600,
+    )
+    python = runtime_python(target)
+    _run(
+        [
+            uv,
+            "--no-config",
+            "pip",
+            "install",
+            "--python",
+            str(python),
+            "--default-index",
+            "https://pypi.org/simple",
+            *VISION_SCOUT_PACKAGES,
+        ],
+        stage="Local Vision Scout (NudeNet CPU) installation",
+        timeout=900,
+    )
+    _run(
+        [str(python), "-I", "-X", "utf8", "-B", str(worker), "--prefetch"],
+        stage="Local Vision Scout model download",
+        timeout=600,
+    )
+    check_vision_scout_runtime(python)
+    return python
+
+
+SpeechReplaceBackend = Literal["cpu", "cuda"]
+SPEECH_REPLACE_PACKAGES: dict[SpeechReplaceBackend, tuple[str, ...]] = {
+    "cpu": ("torch", "torchaudio", "f5-tts", "soundfile"),
+    "cuda": (
+        "--extra-index-url",
+        "https://download.pytorch.org/whl/cu124",
+        "torch==2.5.1+cu124",
+        "torchaudio==2.5.1+cu124",
+        "f5-tts",
+        "soundfile",
+    ),
+}
+
+
+def default_speech_replace_runtime() -> Path:
+    base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share")
+    return base / "RipWeaver" / "family-speech-replace"
+
+
+def speech_replace_worker_script() -> Path:
+    return Path(__file__).with_name("family_speech_replace_worker.py")
+
+
+def detected_speech_replace_tools() -> list[dict[str, str]]:
+    installed = runtime_python(default_speech_replace_runtime())
+    if installed.is_file():
+        return [
+            {
+                "label": "RipWeaver Local Word Replace (F5-TTS fp32)",
+                "python": str(installed),
+            }
+        ]
+    return []
+
+
+def check_speech_replace_runtime(python: Path) -> None:
+    if (
+        not python.is_absolute()
+        or not python.is_file()
+        or not _PYTHON_NAMES.fullmatch(python.name)
+    ):
+        raise FamilyFilterError(
+            "Select the Python executable in the Speech Replace runtime"
+        )
+    worker = speech_replace_worker_script()
+    if not worker.is_file():
+        raise FamilyFilterError("Speech Replace worker script is missing")
+    _run(
+        [str(python), "-I", "-X", "utf8", "-B", str(worker), "--check"],
+        stage="Local Speech Replace runtime check",
+        timeout=90,
+    )
+
+
+def install_speech_replace_runtime(
+    target: Path,
+    *,
+    backend: SpeechReplaceBackend = "cpu",
+    python_version: str = "3.11",
+) -> Path:
+    uv = shutil.which("uv")
+    if not uv:
+        raise FamilyFilterError("Install uv first, then open a new terminal")
+    if target.exists() or target.is_symlink() or not target.is_absolute():
+        raise FamilyFilterError(
+            "Choose a new absolute directory for the Speech Replace runtime"
+        )
+    if backend not in SPEECH_REPLACE_PACKAGES:
+        raise FamilyFilterError(f"Unsupported Speech Replace backend: {backend}")
+    worker = speech_replace_worker_script()
+    if not worker.is_file():
+        raise FamilyFilterError("Speech Replace worker script is missing")
+    target.mkdir(parents=True, exist_ok=False)
+    _run(
+        [uv, "--no-config", "venv", "--python", python_version, str(target)],
+        stage="Speech Replace Python environment creation",
+        timeout=900,
+    )
+    python = runtime_python(target)
+    _run(
+        [
+            uv,
+            "--no-config",
+            "pip",
+            "install",
+            "--python",
+            str(python),
+            "--default-index",
+            "https://pypi.org/simple",
+            *SPEECH_REPLACE_PACKAGES[backend],
+        ],
+        stage=f"Local Speech Replace ({backend}) installation",
+        timeout=1800,
+    )
+    _run(
+        [str(python), "-I", "-X", "utf8", "-B", str(worker), "--prefetch"],
+        stage="Local Speech Replace model download",
+        timeout=1800,
+    )
+    check_speech_replace_runtime(python)
+    return python

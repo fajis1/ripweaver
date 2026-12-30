@@ -48,6 +48,45 @@ Use **Settings** in the local dashboard to configure:
 The dashboard can discover common executable locations and provides local
 folder pickers. External programs and provider credentials are not bundled.
 
+On Windows, **Settings → External Tools and Defaults** also provides a
+1-click **Install All Missing Core Tools (1 Click)** button plus individual
+guarded **Install with winget** buttons (with an explicit confirmation prompt
+before running `winget`). Run `mkv-match doctor` (or `RipWeaver.exe doctor`) to
+print a checklist of installed vs missing tools.
+
+### Copy-paste external tool install commands
+
+**Windows 1-liner (`winget`):**
+```powershell
+# Core pipeline (FFmpeg + HandBrakeCLI + MakeMKV)
+winget install --exact --id Gyan.FFmpeg --source winget; winget install --exact --id HandBrake.HandBrake.CLI --source winget; winget install --exact --id GuinpinSoft.MakeMKV --source winget
+
+# Optional OCR and local Family Planning prerequisites
+winget install --exact --id UB-Mannheim.TesseractOCR --source winget; winget install --exact --id astral-sh.uv --source winget; winget install --exact --id Ollama.Ollama --source winget
+```
+
+**Ubuntu / Debian (`apt`):**
+```bash
+sudo apt install -y ffmpeg handbrake-cli tesseract-ocr
+# MakeMKV, uv, and Ollama: see their official download pages
+```
+
+**macOS (`brew`):**
+```bash
+brew install ffmpeg handbrake tesseract uv ollama
+brew install --cask makemkv
+```
+
+**Optional Family Planning AI runtimes** (after `uv` / `Ollama`):
+```powershell
+mkv-match family-filter install-timing --confirm-install
+ollama pull qwen3-vl:4b-instruct
+# Pick one vocal-stem separator backend matching your PC:
+mkv-match family-filter install-separator --backend cpu --confirm-install
+mkv-match family-filter install-separator --backend directml --confirm-install
+mkv-match family-filter install-separator --backend cuda --confirm-install
+```
+
 The first episode-identification run may download the selected faster-whisper
 model into the user's model cache. This requires network access and additional
 disk space.

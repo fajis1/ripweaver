@@ -1524,3 +1524,307 @@ def test_validate_executable_paths_allows_sep_python_when_backend_remote(tmp_pat
     )
     errors = _validate_executable_paths(cfg)
     assert "family_audio_sep_python" not in errors
+
+
+@pytest.mark.parametrize(
+    ("label", "tier", "expected_title", "expected_year", "expected_edition"),
+    [
+        (
+            "Transformers Revenge of the Fallen - widescreen 1920x800",
+            "1080p",
+            "Transformers Revenge of the Fallen",
+            "",
+            "Family 1080p",
+        ),
+        (
+            "Transformers - Dark of the Moon - 800p",
+            "1080p",
+            "Transformers - Dark of the Moon",
+            "",
+            "Family 1080p",
+        ),
+        (
+            "Transformers (2007) - 1080p",
+            "1080p",
+            "Transformers",
+            "2007",
+            "Family 1080p",
+        ),
+        (
+            "2001 A Space Odyssey (1968)",
+            "1080p",
+            "2001 A Space Odyssey",
+            "1968",
+            "Family 1080p",
+        ),
+        ("1917", "1080p", "1917", "", "Family 1080p"),
+        ("1917 (2019)", "1080p", "1917", "2019", "Family 1080p"),
+        ("Blade Runner 2049", "2160p", "Blade Runner 2049", "", "Family 2160p"),
+        (
+            "Blade Runner 2049 (2017)",
+            "2160p",
+            "Blade Runner 2049",
+            "2017",
+            "Family 2160p",
+        ),
+        (
+            "The Three Musketeers (1993) - pt1 - 1080p",
+            "1080p",
+            "The Three Musketeers",
+            "1993",
+            "Family 1080p",
+        ),
+    ],
+)
+def test_suggest_jellyfin_fields_handles_resolutions_and_years(
+    label, tier, expected_title, expected_year, expected_edition
+):
+    from mkv_episode_matcher.backend.family_review_store import _suggest_jellyfin_fields
+
+    assert _suggest_jellyfin_fields(label, tier) == (
+        expected_title,
+        expected_year,
+        expected_edition,
+    )
+
+
+def test_resolve_jellyfin_destination_matches_existing_folders_and_sanitizes(tmp_path):
+    from types import SimpleNamespace
+
+    from mkv_episode_matcher.backend.family_review_store import (
+        _resolve_jellyfin_destination,
+    )
+
+    movie_root = tmp_path / "Movies"
+    tv_root = tmp_path / "TV Shows"
+    movie_root.mkdir()
+    tv_root.mkdir()
+    (movie_root / "Transformers - Dark of the Moon").mkdir()
+    (movie_root / "Transformers (2007)").mkdir()
+    (movie_root / "The Lion King (1994)").mkdir()
+    (movie_root / "The Lion King (2019)").mkdir()
+    (tv_root / "Sample Series (2008)").mkdir()
+
+    cfg = SimpleNamespace(jellyfin_movie_root=movie_root, jellyfin_tv_root=tv_root)
+
+    # Dirty resolution suffix still lands inside the existing yearless movie folder.
+    _, _, rel = _resolve_jellyfin_destination(
+        config=cfg,
+        media_kind="movie",
+        title="Transformers - Dark of the Moon - 800p",
+        year="",
+        edition="Family 1080p",
+    )
+    assert rel == (
+        "Movies/Transformers - Dark of the Moon/"
+        "Transformers - Dark of the Moon - Family 1080p.mkv"
+    )
+
+    # Widescreen dimensions are stripped cleanly and never misread as a year.
+    _, _, rel_ws = _resolve_jellyfin_destination(
+        config=cfg,
+        media_kind="movie",
+        title="Transformers Revenge of the Fallen - widescreen 1920x800",
+        year="",
+        edition="Family 1080p",
+    )
+    assert rel_ws == (
+        "Movies/Transformers Revenge of the Fallen/"
+        "Transformers Revenge of the Fallen - Family 1080p.mkv"
+    )
+
+    # Duplicate year in title is stripped and matches existing (2007) folder.
+    _, _, rel_dup = _resolve_jellyfin_destination(
+        config=cfg,
+        media_kind="movie",
+        title="Transformers (2007)",
+        year="2007",
+        edition="Family 1080p",
+    )
+    assert (
+        rel_dup == "Movies/Transformers (2007)/Transformers (2007) - Family 1080p.mkv"
+    )
+
+    # Yearless lookup resolves unambiguously to the sole existing Transformers (2007) folder.
+    _, _, rel_yearless = _resolve_jellyfin_destination(
+        config=cfg,
+        media_kind="movie",
+        title="Transformers",
+        year="",
+        edition="Family 1080p",
+    )
+    assert (
+        rel_yearless
+        == "Movies/Transformers (2007)/Transformers (2007) - Family 1080p.mkv"
+    )
+
+    # Explicit conflicting year does not reuse Transformers (2007).
+    _, _, rel_other_year = _resolve_jellyfin_destination(
+        config=cfg,
+        media_kind="movie",
+        title="Transformers",
+        year="1986",
+        edition="Family 1080p",
+    )
+    assert (
+        rel_other_year
+        == "Movies/Transformers (1986)/Transformers (1986) - Family 1080p.mkv"
+    )
+
+    # Ambiguous remakes are never guessed when year is omitted.
+    _, _, rel_ambig = _resolve_jellyfin_destination(
+        config=cfg,
+        media_kind="movie",
+        title="The Lion King",
+        year="",
+        edition="Family 1080p",
+    )
+    assert rel_ambig == "Movies/The Lion King/The Lion King - Family 1080p.mkv"
+
+    # Provider tags on existing folders are preserved in folder and filename prefix.
+    (movie_root / "Inception (2010) [tmdbid-27205]").mkdir()
+    _, _, rel_tag = _resolve_jellyfin_destination(
+        config=cfg,
+        media_kind="movie",
+        title="Inception",
+        year="2010",
+        edition="Family 1080p",
+    )
+    assert rel_tag == (
+        "Movies/Inception (2010) [tmdbid-27205]/"
+        "Inception (2010) [tmdbid-27205] - Family 1080p.mkv"
+    )
+
+    # Real movie title words like "Pilot" and bare years like "1984" are preserved.
+    _, _, rel_pilot = _resolve_jellyfin_destination(
+        config=cfg,
+        media_kind="movie",
+        title="Test Pilot",
+        year="",
+        edition="Family 1080p",
+    )
+    assert rel_pilot == "Movies/Test Pilot/Test Pilot - Family 1080p.mkv"
+
+    _, _, rel_ww = _resolve_jellyfin_destination(
+        config=cfg,
+        media_kind="movie",
+        title="Wonder Woman 1984",
+        year="",
+        edition="Family 1080p",
+    )
+    assert rel_ww == "Movies/Wonder Woman 1984/Wonder Woman 1984 - Family 1080p.mkv"
+
+    # TV series matches existing year-tagged series folder.
+    _, _, rel_tv = _resolve_jellyfin_destination(
+        config=cfg,
+        media_kind="tv",
+        title="Sample Series",
+        year=None,
+        edition="Family 720p",
+        season=1,
+        episode_id="S01E02",
+    )
+    assert rel_tv == (
+        "TV Shows/Sample Series (2008)/Season 01/"
+        "Sample Series (2008) - S01E02 - Family 720p.mkv"
+    )
+
+
+def test_render_options_uses_pipeline_history_and_existing_folder_without_leaking_paths(
+    tmp_path,
+):
+    from types import SimpleNamespace
+
+    from mkv_episode_matcher.backend import family_review_store as frs
+    from mkv_episode_matcher.media.handbrake import HandBrakeProfile
+    from mkv_episode_matcher.media.handbrake_profiles import (
+        HandBrakeProfileStore,
+        StoredHandBrakeProfile,
+    )
+
+    store = _make_store(tmp_path)
+    words_path, evidence_path, meta_path, _ = _write_fixtures(tmp_path)
+    movie_root = tmp_path / "Movies"
+    tv_root = tmp_path / "TV Shows"
+    movie_root.mkdir()
+    tv_root.mkdir()
+    (movie_root / "Transformers - Dark of the Moon").mkdir()
+    fake_source = tmp_path / "src" / "movie--disc-01-abcdef0123456789-title-002.mkv"
+    fake_source.parent.mkdir()
+    fake_source.write_bytes(b"mkv")
+
+    opened = store.open_local_session(
+        label="Transformers - Dark of the Moon - 800p",
+        words_path=words_path,
+        evidence_path=evidence_path,
+        metadata_path=meta_path,
+        source_path=fake_source,
+        ffprobe=None,
+        disc_fingerprint="abcdef0123456789",
+        title_index=2,
+        library_relative=(
+            "Transformers - Dark of the Moon/Transformers - Dark of the Moon - 800p.mkv"
+        ),
+    )
+
+    class FakeProfiles(HandBrakeProfileStore):
+        def __init__(self):
+            pass
+
+        def list(self):
+            return (
+                StoredHandBrakeProfile(
+                    "balanced",
+                    "Balanced",
+                    True,
+                    HandBrakeProfile(encoder="x264", encoder_preset="fast"),
+                ),
+            )
+
+    class FakePipeline:
+        def catalogue_title_history(self, fp):
+            assert fp == "abcdef0123456789"
+            return {
+                2: {
+                    "library_relative": (
+                        "Transformers - Dark of the Moon/"
+                        "Transformers - Dark of the Moon - 800p.mkv"
+                    ),
+                    "episode_id": None,
+                    "series_name": None,
+                    "movie_year": 2011,
+                }
+            }
+
+    cfg = SimpleNamespace(
+        default_handbrake_profile="balanced",
+        default_handbrake_profile_480p=None,
+        default_handbrake_profile_720p=None,
+        default_handbrake_profile_1080p=None,
+        default_handbrake_profile_2160p=None,
+        jellyfin_movie_root=movie_root,
+        jellyfin_tv_root=tv_root,
+    )
+    orig_probe = frs._probe
+    try:
+        frs._probe = lambda _exe, _p: {
+            "streams": [
+                {"codec_type": "video", "height": 800, "field_order": "progressive"}
+            ]
+        }
+        opts = store.get_render_options(
+            opened["session_id"],
+            ffprobe=Path("ffprobe"),
+            config=cfg,
+            profile_store=FakeProfiles(),
+            handbrake_available=False,
+            pipeline_store=FakePipeline(),
+        )
+    finally:
+        frs._probe = orig_probe
+
+    assert opts["suggested_media_kind"] == "movie"
+    assert opts["suggested_title"] == "Transformers - Dark of the Moon"
+    assert opts["suggested_year"] == ""
+    assert opts["matched_existing_folder"] == "Transformers - Dark of the Moon"
+    assert str(tmp_path) not in json.dumps(opts)

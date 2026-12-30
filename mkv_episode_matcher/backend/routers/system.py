@@ -62,6 +62,11 @@ def _find_executable(
                 if path.is_symlink() and "winget" in str(path).casefold():
                     return str(path.absolute())
                 return str(path.resolve())
+    from mkv_episode_matcher.backend.tool_installer import find_winget_link
+
+    winget_hit = find_winget_link(names)
+    if winget_hit:
+        return winget_hit
     for candidate in candidates:
         if candidate.is_file():
             return str(candidate.resolve())
@@ -135,6 +140,7 @@ def discover_tools(*, config=None):
             "ffmpeg_path",
             "ffprobe_path",
             "tesseract_path",
+            "mkvmerge_path",
         ):
             candidate = getattr(config, field, None)
             try:
@@ -173,8 +179,59 @@ def discover_tools(*, config=None):
                 ("tesseract.exe", "tesseract"),
                 (program_files / "Tesseract-OCR" / "tesseract.exe",),
             ),
+            "mkvmerge_path": configured.get("mkvmerge_path")
+            or _find_executable(
+                ("mkvmerge.exe", "mkvmerge"),
+                (
+                    program_files / "MKVToolNix" / "mkvmerge.exe",
+                    program_files_x86 / "MKVToolNix" / "mkvmerge.exe",
+                ),
+            ),
         }
     }
+
+
+class ToolInstallRequest(BaseModel):
+    tool_id: str
+    confirm_install: bool = False
+
+
+@router.get("/tools/catalog", dependencies=[Depends(require_local_control)])
+def get_tools_catalog():
+    """List allowlisted external tools with detection status and install commands."""
+    from mkv_episode_matcher.backend.tool_installer import get_tool_install_manager
+    from mkv_episode_matcher.core.config_manager import get_config_manager
+
+    discovered = discover_tools(config=get_config_manager().load())["tools"]
+    return get_tool_install_manager().get_catalog(discovered)
+
+
+@router.post("/tools/install", dependencies=[Depends(require_local_control)])
+def start_tool_install(request: ToolInstallRequest):
+    """Install one allowlisted external tool or Family runtime after confirmation."""
+    from mkv_episode_matcher.backend.tool_installer import (
+        ToolInstallBusyError,
+        ToolInstallError,
+        get_tool_install_manager,
+    )
+
+    try:
+        return get_tool_install_manager().start_install(
+            request.tool_id,
+            confirm_install=request.confirm_install,
+        )
+    except ToolInstallBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except ToolInstallError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
+@router.get("/tools/install/status", dependencies=[Depends(require_local_control)])
+def get_tool_install_status():
+    """Return status of the latest external tool installation request."""
+    from mkv_episode_matcher.backend.tool_installer import get_tool_install_manager
+
+    return get_tool_install_manager().get_status()
 
 
 @router.get("/folders")
@@ -254,6 +311,7 @@ def _validate_executable_paths(config) -> dict[str, str]:
         "ffmpeg_path": {"ffmpeg.exe", "ffmpeg"},
         "ffprobe_path": {"ffprobe.exe", "ffprobe"},
         "tesseract_path": {"tesseract.exe", "tesseract"},
+        "mkvmerge_path": {"mkvmerge.exe", "mkvmerge"},
     }
     errors = {}
     analyzer = config.family_analyzer_path
@@ -348,6 +406,7 @@ def refresh_gemini_models():
 def get_family_setup():
     from mkv_episode_matcher.media.family_setup import (
         detected_separator_tools,
+        detected_speech_replace_tools,
         detected_timing_tools,
     )
     from mkv_episode_matcher.media.family_vision import VISION_MODEL
@@ -365,6 +424,7 @@ def get_family_setup():
         "timing_install_command": f"{launcher} family-filter install-timing --confirm-install",
         "vision_install_command": f"ollama pull {VISION_MODEL}",
         "separator_detected": detected_separator_tools(),
+        "speech_replace_detected": detected_speech_replace_tools(),
         "separator_install_commands": {
             "cpu": f"{launcher} family-filter install-separator --backend cpu --confirm-install",
             "directml": f"{launcher} family-filter install-separator --backend directml --confirm-install",
@@ -409,6 +469,8 @@ class ExternalAICheckRequest(BaseModel):
     external_ollama_url: str | None = None
     external_llm_url: str | None = None
     external_audio_sep_url: str | None = None
+    external_vision_scout_url: str | None = None
+    external_speech_replace_url: str | None = None
 
 
 @router.post("/external-ai/check", dependencies=[Depends(require_local_control)])
@@ -419,6 +481,8 @@ def check_external_ai_servers(request: ExternalAICheckRequest):
         probe_external_audio_sep,
         probe_external_ollama,
         probe_external_openai_llm,
+        probe_external_speech_replace,
+        probe_external_vision_scout,
         validate_trusted_ai_url,
     )
 
@@ -427,12 +491,24 @@ def check_external_ai_servers(request: ExternalAICheckRequest):
         "ollama": None,
         "llm": None,
         "audio_sep": None,
+        "vision_scout": None,
+        "speech_replace": None,
     }
     for key, raw, prober in (
         ("asr", request.external_asr_url, probe_external_asr_server),
         ("ollama", request.external_ollama_url, probe_external_ollama),
         ("llm", request.external_llm_url, probe_external_openai_llm),
         ("audio_sep", request.external_audio_sep_url, probe_external_audio_sep),
+        (
+            "vision_scout",
+            request.external_vision_scout_url,
+            probe_external_vision_scout,
+        ),
+        (
+            "speech_replace",
+            request.external_speech_replace_url,
+            probe_external_speech_replace,
+        ),
     ):
         if raw is None or not raw.strip():
             continue
@@ -467,6 +543,7 @@ def update_config(config_data: dict):
         "open_subtitles_password": "opensubtitles-password",
         "gemini_primary_api_key": "gemini-primary",
         "gemini_paid_api_key": "gemini-paid",
+        "doesthedogdie_api_key": "doesthedogdie",
     }
     manager = get_config_manager()
     try:

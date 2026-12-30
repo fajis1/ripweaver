@@ -11,13 +11,27 @@ import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
 from loguru import logger
 
 from mkv_episode_matcher.core.config_manager import get_config_manager
+from mkv_episode_matcher.core.environment import load_environment_settings
 from mkv_episode_matcher.disc.orchestration_store import OrchestrationStore
+from mkv_episode_matcher.media.family_advisory import (
+    MovieAdvisory,
+    extract_angelfin_reference,
+    extract_angelfin_work_ids,
+    lookup_movie_advisory_angelfin,
+    lookup_movie_advisory_dtdd,
+    lookup_movie_advisory_gemini,
+    merge_advisories,
+    merge_intervals,
+    parse_angelfin_and_timestamp_hints,
+    sanitize_title_for_advisory,
+    slug_to_title_year,
+)
 from mkv_episode_matcher.media.family_filter import (
     FamilyEvidence,
     FamilyFilterError,
@@ -37,8 +51,10 @@ from mkv_episode_matcher.media.family_setup import (
     tool_environment,
 )
 from mkv_episode_matcher.media.family_vision import LocalVision
+from mkv_episode_matcher.media.family_vision_scout import build_vision_scout
 from mkv_episode_matcher.media.family_words import WordTimeline, WordTiming
 from mkv_episode_matcher.media.ffprobe_runner import inspect_mkv, resolve_ffprobe_path
+from mkv_episode_matcher.media.organizer import strip_jellyfin_version_suffix
 from mkv_episode_matcher.pipeline_queue import (
     PipelineArtifact,
     PipelineQueueError,
@@ -265,16 +281,41 @@ def _build_word_timeline(scan: ScanInput, words: list[TimedWord]) -> WordTimelin
     )
 
 
+def _contract_library_relative(item: QueuedPipelineItem) -> str | None:
+    try:
+        payload = json.loads(item.artifact.contract_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get("library_relative")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    normalized = raw.strip().replace("\\", "/")
+    rel = PurePosixPath(normalized)
+    if (
+        rel.is_absolute()
+        or ".." in rel.parts
+        or rel.suffix.casefold() != ".mkv"
+        or len(rel.parts) < 2
+    ):
+        return None
+    return rel.as_posix()
+
+
 def _display_label_for_item(item: QueuedPipelineItem) -> str:
     try:
         payload = json.loads(item.artifact.contract_path.read_text(encoding="utf-8"))
         if isinstance(payload, dict):
             title = payload.get("display_title")
             if isinstance(title, str) and title.strip():
-                return title.strip()[:120]
+                cleaned_title = strip_jellyfin_version_suffix(title.strip())
+                return (cleaned_title or title.strip())[:120]
             rel = payload.get("library_relative")
             if isinstance(rel, str) and rel.strip():
-                return Path(rel.replace("\\", "/")).stem[:120]
+                stem = Path(rel.replace("\\", "/")).stem
+                cleaned_stem = strip_jellyfin_version_suffix(stem)
+                return (cleaned_stem or stem)[:120]
     except (OSError, ValueError):
         pass
     cleaned = re.sub(r"-[0-9a-f]{16}-title-\d+$", "", item.media_id)
@@ -511,6 +552,152 @@ def _resolve_fallback_timing_runtime(config) -> tuple[Path | None, Path | None]:
     return None, None
 
 
+def _maybe_lookup_angelfin(
+    config,
+    *,
+    scene_hints: str | None,
+    clean_title: str,
+    release_year: int | None,
+    imdb_id: str | None,
+    tmdb_id: int | None,
+    duration_ms: int | None,
+    progress_callback: Callable[[str, float], None] | None,
+) -> tuple[MovieAdvisory | None, str | None, int | None]:
+    ref_filter_id, ref_slug = extract_angelfin_reference(scene_hints)
+    stripped_hints = (scene_hints or "").strip()
+    has_inline_json = stripped_hints.startswith(("{", "["))
+    should_lookup = bool(ref_filter_id or ref_slug) or (
+        bool(getattr(config, "family_angelfin_enabled", False))
+        and not has_inline_json
+        and bool(clean_title)
+    )
+    if not should_lookup:
+        return None, imdb_id, tmdb_id
+    query_title, query_year = (
+        slug_to_title_year(ref_slug) if ref_slug else (clean_title, release_year)
+    )
+    if progress_callback is not None:
+        progress_callback(
+            "Looking up AngelFin community filter (title & year only)…",
+            3.2,
+        )
+    try:
+        af_adv, (af_imdb, af_tmdb) = lookup_movie_advisory_angelfin(
+            query_title,
+            query_year,
+            filter_id=ref_filter_id,
+            imdb_id=imdb_id,
+            tmdb_id=tmdb_id,
+            duration_ms=duration_ms,
+        )
+        return af_adv, imdb_id or af_imdb, tmdb_id or af_tmdb
+    except Exception as exc:
+        logger.warning("AngelFin lookup skipped safely: {}", type(exc).__name__)
+        return None, imdb_id, tmdb_id
+
+
+def _resolve_guided_advisory(
+    config,
+    *,
+    effective_mode: str,
+    scene_hints: str | None,
+    display_title: str | None,
+    duration_ms: int | None,
+    progress_callback: Callable[[str, float], None] | None,
+) -> tuple[tuple[str, ...], str | None, tuple[tuple[int, int], ...]]:
+    direct_windows, manual_cues = parse_angelfin_and_timestamp_hints(
+        scene_hints, duration_ms=duration_ms
+    )
+    if effective_mode != "guided_vision":
+        return (), None, tuple(direct_windows)
+    combined = MovieAdvisory(
+        sex_nudity_severity="unknown",
+        scene_cues=manual_cues,
+        source=(
+            "angelfin"
+            if direct_windows and not manual_cues
+            else (
+                "combined"
+                if direct_windows and manual_cues
+                else ("manual_hints" if manual_cues else "none")
+            )
+        ),
+    )
+    clean_title, release_year = (
+        sanitize_title_for_advisory(display_title) if display_title else ("", None)
+    )
+    imdb_id, tmdb_id = extract_angelfin_work_ids(scene_hints)
+    af_adv, imdb_id, tmdb_id = _maybe_lookup_angelfin(
+        config,
+        scene_hints=scene_hints,
+        clean_title=clean_title,
+        release_year=release_year,
+        imdb_id=imdb_id,
+        tmdb_id=tmdb_id,
+        duration_ms=duration_ms,
+        progress_callback=progress_callback,
+    )
+    if af_adv is not None:
+        combined = merge_advisories(combined, af_adv)
+    if not clean_title and not (imdb_id or tmdb_id):
+        merged_only = merge_intervals(
+            list(direct_windows) + list(combined.direct_windows),
+            max_end=duration_ms,
+        )
+        return combined.scene_cues, combined.sex_nudity_severity, tuple(merged_only)
+    env = load_environment_settings()
+    if (
+        bool(getattr(config, "family_dtdd_enabled", False))
+        and env.doesthedogdie_api_key
+    ):
+        if progress_callback is not None:
+            progress_callback(
+                "Checking DoesTheDogDie triggers (title & year only)…",
+                3.5,
+            )
+        try:
+            dtdd_adv = lookup_movie_advisory_dtdd(
+                clean_title,
+                release_year,
+                api_key=env.doesthedogdie_api_key,
+                imdb_id=imdb_id,
+                tmdb_id=tmdb_id,
+                duration_ms=duration_ms,
+            )
+            combined = merge_advisories(combined, dtdd_adv)
+        except Exception as exc:
+            logger.warning(
+                "DoesTheDogDie lookup skipped safely: {}", type(exc).__name__
+            )
+    gemini_key = env.gemini_primary_api_key or env.gemini_paid_api_key
+    if (
+        bool(getattr(config, "family_advisory_search_enabled", False))
+        and gemini_key
+        and clean_title
+    ):
+        if progress_callback is not None:
+            progress_callback(
+                "Looking up movie advisory cues (title & year only)…",
+                4.0,
+            )
+        try:
+            remote_adv = lookup_movie_advisory_gemini(
+                clean_title,
+                release_year,
+                api_key=gemini_key,
+                primary_model=str(getattr(config, "gemini_model", "gemini-2.5-flash")),
+                fallback_models=tuple(getattr(config, "gemini_fallback_models", ())),
+            )
+            combined = merge_advisories(combined, remote_adv)
+        except Exception as exc:
+            logger.warning("Advisory lookup skipped safely: {}", type(exc).__name__)
+    merged_windows = merge_intervals(
+        list(direct_windows) + list(combined.direct_windows),
+        max_end=duration_ms,
+    )
+    return combined.scene_cues, combined.sex_nudity_severity, tuple(merged_windows)
+
+
 def run_builtin_analyzer(
     config,
     source: Path,
@@ -522,6 +709,8 @@ def run_builtin_analyzer(
     hash_cache_path: Path | None = None,
     active_hash_event: threading.Event | None = None,
     scan_mode: str | None = None,
+    scene_hints: str | None = None,
+    display_title: str | None = None,
 ) -> ScanInput:
     from shutil import which
 
@@ -571,6 +760,14 @@ def run_builtin_analyzer(
         if remote_ollama
         else getattr(config, "family_vision_model", None) or "qwen3-vl:4b-instruct"
     )
+    scene_cues, advisory_severity, direct_hint_windows = _resolve_guided_advisory(
+        config,
+        effective_mode=effective_mode,
+        scene_hints=scene_hints,
+        display_title=display_title,
+        duration_ms=scan.duration_ms,
+        progress_callback=progress_callback,
+    )
     worker = LocalMovieAnalysis(
         ffmpeg=Path(ffmpeg).resolve(),
         timing_python=timing_python,
@@ -589,6 +786,15 @@ def run_builtin_analyzer(
         remote_ollama_url=remote_ollama,
         vision_model=str(vision_model),
         scan_mode=effective_mode,  # type: ignore[arg-type]
+        coarse_step_seconds=int(getattr(config, "family_coarse_step_seconds", 12)),
+        guided_window_pad_seconds=int(
+            getattr(config, "family_guided_window_pad_seconds", 150)
+        ),
+        scene_cues=scene_cues,
+        advisory_severity=advisory_severity,
+        direct_hint_windows=direct_hint_windows,
+        vision_scout=build_vision_scout(config),
+        scout_step_seconds=int(getattr(config, "family_scout_step_seconds", 2)),
     )
     checkpoint_root = (
         output_root / f"checkpoints-{scan.source_sha256[:16]}-{scan.audio_index}"
@@ -866,6 +1072,8 @@ class FamilyScanWorker:
             hash_cache_path=hash_cache_path,
             active_hash_event=self._active_hashing,
             scan_mode=effective_mode,
+            scene_hints=self.jobs.get_family_scene_hints(job_id, item.media_id),
+            display_title=_display_label_for_item(item),
         )
         self._register_review_session(item, fingerprint, source, scan, ffprobe)
 
@@ -902,6 +1110,7 @@ class FamilyScanWorker:
                 ffprobe=ffprobe,
                 disc_fingerprint=fingerprint,
                 title_index=title_index,
+                library_relative=_contract_library_relative(item),
             )
         except Exception as exc:
             logger.warning(

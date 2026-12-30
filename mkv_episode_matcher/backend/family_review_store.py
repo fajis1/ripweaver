@@ -11,7 +11,7 @@ import subprocess
 import threading
 from array import array
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from typing import Literal
 from uuid import uuid4
@@ -32,6 +32,7 @@ from mkv_episode_matcher.media.family_filter import (
     FamilyRevision,
     Finding,
     Override,
+    SkipTransition,
     Span,
     effective_edits,
     finding_edits,
@@ -45,11 +46,13 @@ from mkv_episode_matcher.media.family_local_analysis import (
 from mkv_episode_matcher.media.family_render import (
     RenderPipelineMode,
     _probe,
+    build_transition_skip_graph,
     render_family_mkv,
     render_family_with_profile,
+    resolve_skip_junctions,
 )
 from mkv_episode_matcher.media.family_setup import tool_environment
-from mkv_episode_matcher.media.family_words import WordTimeline
+from mkv_episode_matcher.media.family_words import WordTimeline, WordTiming
 from mkv_episode_matcher.media.handbrake import (
     HandBrakeProfile,
     _quality_for_profile,
@@ -58,12 +61,15 @@ from mkv_episode_matcher.media.handbrake import (
 from mkv_episode_matcher.media.organizer import (
     OrganizationPlanError,
     sanitize_media_component,
+    strip_jellyfin_version_suffix,
 )
 
 MAX_PREVIEW_MS = 45_000
 _SESSION_ID = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 _RENDER_LOCK = threading.Lock()
 _RENDER_JOBS: dict[str, dict] = {}
+_TRANSCRIBE_LOCK = threading.Lock()
+_TRANSCRIBE_JOBS: dict[str, dict] = {}
 
 
 def _utc_now() -> str:
@@ -127,25 +133,220 @@ def _probe_video_shape(ffprobe: Path | None, source_raw: str | None) -> tuple:
         return None, None
 
 
-_YEAR_TOKEN = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
+_PAREN_YEAR_RE = re.compile(r"\(((?:18[89]\d|19\d{2}|20\d{2}))\)")
+_TRAILING_PAREN_YEAR_RE = re.compile(r"\s*\(((?:18[89]\d|19\d{2}|20\d{2}))\)\s*$")
+_TRAILING_BARE_YEAR_RE = re.compile(r"(?:^|\s)((?:19\d{2}|20[0-3]\d))$")
+_TRAILING_DIMENSION_RE = re.compile(
+    r"(?i)(?:\s*-\s*|\s+)(?:widescreen\s+)?(?:\d{3,4}x\d{3,4}|x\d{3,4}|\d{3,4}[pi])$"
+)
+_TRAILING_PART_RE = re.compile(r"(?i)\s+-\s+(?:pt|part|cd|disc)\s*\d+$")
+_PROVIDER_TAG_RE = re.compile(r"\s*(?:\[[^\]]+\]|\{[^}]+\})\s*$")
+_EPISODE_IN_TEXT_RE = re.compile(r"(?i)(?<![A-Z0-9])(S(\d{2})E(\d{2,3}))(?!\d)")
 _EPISODE_CODE = re.compile(r"^S\d{2}E\d{2,3}$")
 
 
-def _suggest_jellyfin_fields(label: str, resolution_tier: str) -> tuple[str, str, str]:
-    cleaned = re.sub(r"\s*\(copy\)\s*$", "", label.strip(), flags=re.IGNORECASE)
-    cleaned = re.sub(r"\bpilot\b", "", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"\(\s*\)", "", cleaned)
+def _safe_library_relative(raw: object) -> str | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    rel = PurePosixPath(raw.strip().replace("\\", "/"))
+    if (
+        rel.is_absolute()
+        or ".." in rel.parts
+        or rel.suffix.casefold() != ".mkv"
+        or len(rel.parts) < 2
+    ):
+        return None
+    return rel.as_posix()
+
+
+def _clean_movie_base(raw: str, *, strip_pilot: bool) -> str:
+    cleaned = raw.strip()
+    if strip_pilot:
+        cleaned = re.sub(r"\s*\(copy\)\s*$", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\bpilot\b", "", cleaned, flags=re.IGNORECASE)
+    while cleaned:
+        updated = strip_jellyfin_version_suffix(cleaned)
+        for pattern in (_PROVIDER_TAG_RE, _TRAILING_DIMENSION_RE, _TRAILING_PART_RE):
+            candidate = pattern.sub("", updated).strip()
+            if candidate:
+                updated = candidate
+        updated = re.sub(r"\(\s*\)", "", updated)
+        updated = re.sub(r"\s+", " ", updated).strip(" -_")
+        if not updated or updated == cleaned:
+            break
+        cleaned = updated
+    return cleaned
+
+
+def _folder_match_key(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", value.casefold()).strip()
+
+
+def _parse_existing_movie_folder_name(name: str) -> tuple[str, str]:
+    cleaned = name.strip()
+    while cleaned:
+        stripped = _PROVIDER_TAG_RE.sub("", cleaned).strip()
+        if not stripped or stripped == cleaned:
+            break
+        cleaned = stripped
     year = ""
-    year_match = _YEAR_TOKEN.search(cleaned)
-    if year_match:
-        year = year_match.group(1)
-        cleaned = (
-            cleaned[: year_match.start()] + " " + cleaned[year_match.end() :]
-        ).strip()
-        cleaned = re.sub(r"\(\s*\)", "", cleaned)
+    match = _TRAILING_PAREN_YEAR_RE.search(cleaned)
+    if match:
+        prefix = cleaned[: match.start()].strip(" -_")
+        if prefix:
+            year = match.group(1)
+            cleaned = prefix
+    return cleaned, year
+
+
+def _pick_movie_folder_candidate(
+    candidates: list[tuple[str, str, str]], title: str, year: str
+) -> tuple[str, str, str] | None:
+    if not candidates:
+        return None
+    if year:
+        year_matches = [item for item in candidates if item[2] == year]
+        if len(year_matches) == 1:
+            return year_matches[0]
+        if len(year_matches) > 1:
+            expected_name = f"{title} ({year})".casefold()
+            exact = [
+                item for item in year_matches if item[0].casefold() == expected_name
+            ]
+            return exact[0] if len(exact) == 1 else None
+        return None
+    yearless = [item for item in candidates if item[2] == ""]
+    if yearless:
+        exact = [item for item in yearless if item[0].casefold() == title.casefold()]
+        if len(exact) == 1:
+            return exact[0]
+        return yearless[0] if len(yearless) == 1 else None
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _find_existing_movie_folder(
+    movie_root: Path, title: str, year: str
+) -> tuple[str, str, str] | None:
+    target_key = _folder_match_key(title)
+    if not movie_root.is_dir() or not target_key:
+        return None
+    try:
+        entries = list(movie_root.iterdir())
+    except OSError:
+        return None
+    candidates: list[tuple[str, str, str]] = []
+    for entry in entries:
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        dir_title, dir_year = _parse_existing_movie_folder_name(entry.name)
+        if _folder_match_key(dir_title) == target_key:
+            candidates.append((entry.name, dir_title, dir_year))
+    return _pick_movie_folder_candidate(candidates, title, year)
+
+
+def _find_existing_tv_folder(tv_root: Path, title: str) -> str | None:
+    if not tv_root.is_dir():
+        return None
+    target_key = _folder_match_key(title)
+    if not target_key:
+        return None
+    matches: list[str] = []
+    try:
+        entries = list(tv_root.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+        except OSError:
+            continue
+        if entry.name.casefold() == title.casefold():
+            return entry.name
+        dir_title, _ = _parse_existing_movie_folder_name(entry.name)
+        if _folder_match_key(dir_title) == target_key:
+            matches.append(entry.name)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _suggest_jellyfin_fields(label: str, resolution_tier: str) -> tuple[str, str, str]:
+    cleaned = _clean_movie_base(label, strip_pilot=True)
+    year = ""
+    paren_matches = list(_PAREN_YEAR_RE.finditer(cleaned))
+    for match in reversed(paren_matches):
+        candidate = (cleaned[: match.start()] + " " + cleaned[match.end() :]).strip()
+        candidate = re.sub(r"\(\s*\)", "", candidate)
+        candidate = re.sub(r"\s+", " ", candidate).strip(" -_")
+        if candidate:
+            year = match.group(1)
+            cleaned = candidate
+            break
+    if not year:
+        bare_match = _TRAILING_BARE_YEAR_RE.search(cleaned)
+        if bare_match:
+            candidate = cleaned[: bare_match.start()].strip(" -_")
+            if candidate:
+                year = bare_match.group(1)
+                cleaned = candidate
+    cleaned = strip_jellyfin_version_suffix(cleaned)
     title = re.sub(r"\s+", " ", cleaned).strip(" -_") or label.strip()
     edition = f"Family {resolution_tier}" if resolution_tier != "general" else "Family"
     return title, year, edition
+
+
+def _resolve_movie_rel_parts(
+    root_resolved: Path, title: str, year: str | None, clean_edition: str
+) -> tuple[str, ...]:
+    clean_year = (year or "").strip()
+    if clean_year and not re.fullmatch(r"(?:18[89]\d|19\d{2}|20\d{2})", clean_year):
+        raise FamilyFilterError("Year must be a 4-digit value (for example 2007)")
+    cleaned_input = _clean_movie_base(title, strip_pilot=False) or title.strip()
+    trailing_year = _TRAILING_PAREN_YEAR_RE.search(cleaned_input)
+    if trailing_year:
+        prefix = cleaned_input[: trailing_year.start()].strip(" -_")
+        if prefix and not clean_year:
+            clean_year = trailing_year.group(1)
+            cleaned_input = prefix
+        elif prefix and trailing_year.group(1) == clean_year:
+            cleaned_input = prefix
+    try:
+        clean_title = sanitize_media_component(cleaned_input)
+    except OrganizationPlanError as exc:
+        raise FamilyFilterError(str(exc)) from None
+    matched_movie = _find_existing_movie_folder(root_resolved, clean_title, clean_year)
+    folder = (
+        matched_movie[0]
+        if matched_movie is not None
+        else f"{clean_title} ({clean_year})"
+        if clean_year
+        else clean_title
+    )
+    return (folder, f"{folder} - {clean_edition}.mkv")
+
+
+def _resolve_tv_rel_parts(
+    root_resolved: Path,
+    title: str,
+    season: int | None,
+    episode_id: str | None,
+    clean_edition: str,
+) -> tuple[str, ...]:
+    cleaned_input = strip_jellyfin_version_suffix(title.strip()) or title.strip()
+    try:
+        clean_title = sanitize_media_component(cleaned_input)
+    except OrganizationPlanError as exc:
+        raise FamilyFilterError(str(exc)) from None
+    if season is None or not 1 <= season <= 99:
+        raise FamilyFilterError("Season number must be between 1 and 99")
+    ep_upper = (episode_id or "").strip().upper()
+    if not _EPISODE_CODE.fullmatch(ep_upper):
+        raise FamilyFilterError("Episode ID must look like S01E01")
+    series_folder = _find_existing_tv_folder(root_resolved, clean_title) or clean_title
+    return (
+        series_folder,
+        f"Season {season:02d}",
+        f"{series_folder} - {ep_upper} - {clean_edition}.mkv",
+    )
 
 
 def _resolve_jellyfin_destination(
@@ -163,29 +364,18 @@ def _resolve_jellyfin_destination(
         raise FamilyFilterError(
             f"Configured Jellyfin {media_kind} library folder is unavailable"
         )
+    root_resolved = Path(root).resolve(strict=True)
     try:
-        clean_title = sanitize_media_component(title)
         clean_edition = sanitize_media_component((edition or "").strip() or "Family")
     except OrganizationPlanError as exc:
         raise FamilyFilterError(str(exc)) from None
-    if media_kind == "movie":
-        clean_year = (year or "").strip()
-        if clean_year and not re.fullmatch(r"(?:19|20)\d{2}", clean_year):
-            raise FamilyFilterError("Year must be a 4-digit value (for example 2007)")
-        folder = f"{clean_title} ({clean_year})" if clean_year else clean_title
-        rel_parts = (folder, f"{folder} - {clean_edition}.mkv")
-    else:
-        if season is None or not 1 <= season <= 99:
-            raise FamilyFilterError("Season number must be between 1 and 99")
-        ep_upper = (episode_id or "").strip().upper()
-        if not _EPISODE_CODE.fullmatch(ep_upper):
-            raise FamilyFilterError("Episode ID must look like S01E01")
-        rel_parts = (
-            clean_title,
-            f"Season {season:02d}",
-            f"{clean_title} - {ep_upper} - {clean_edition}.mkv",
+    rel_parts = (
+        _resolve_movie_rel_parts(root_resolved, title, year, clean_edition)
+        if media_kind == "movie"
+        else _resolve_tv_rel_parts(
+            root_resolved, title, season, episode_id, clean_edition
         )
-    root_resolved = Path(root).resolve(strict=True)
+    )
     target = (root_resolved / Path(*rel_parts)).resolve()
     try:
         target.relative_to(root_resolved)
@@ -401,6 +591,36 @@ def _preview_no_skip_args(
     return [*common, "-map", "0:V:0", "-map", f"0:{audio_index}", "-af", af, *encode]
 
 
+def _preview_hard_cut_graph(kept: list[tuple[int, int]]) -> list[str]:
+    graph: list[str] = []
+    v_parts: list[str] = []
+    a_parts: list[str] = []
+    count = len(kept)
+    if count > 1:
+        v_labels = "".join(f"[vs{i}]" for i in range(count))
+        a_labels = "".join(f"[as{i}]" for i in range(count))
+        graph.append(f"[vbase]split={count}{v_labels}")
+        graph.append(f"[abase]asplit={count}{a_labels}")
+    for index, (seg_s, seg_e) in enumerate(kept):
+        vin = f"[vs{index}]" if count > 1 else "[vbase]"
+        ain = f"[as{index}]" if count > 1 else "[abase]"
+        vout = f"[vo{index}]"
+        aout = f"[ao{index}]"
+        graph.append(
+            f"{vin}trim=start={seg_s / 1000:.3f}:end={seg_e / 1000:.3f},"
+            f"setpts=PTS-STARTPTS{vout}"
+        )
+        graph.append(
+            f"{ain}atrim=start={seg_s / 1000:.3f}:end={seg_e / 1000:.3f},"
+            f"asetpts=PTS-STARTPTS{aout}"
+        )
+        v_parts.append(vout)
+        a_parts.append(aout)
+    concat_in = "".join(f"{v}{a}" for v, a in zip(v_parts, a_parts, strict=True))
+    graph.append(f"{concat_in}concat=n={count}:v=1:a=1[vout][aout]")
+    return graph
+
+
 def _preview_ffmpeg_args(
     source: Path,
     destination: Path,
@@ -411,6 +631,8 @@ def _preview_ffmpeg_args(
     edits: tuple[Edit, ...],
     mode: Literal["original", "edited"],
     replacement_audio_wav: Path | None = None,
+    default_transition: SkipTransition = "cut",
+    default_transition_ms: int = 500,
 ) -> list[str]:
     duration_ms = end_ms - start_ms
     common = [
@@ -433,6 +655,7 @@ def _preview_ffmpeg_args(
 
     mutes: list[tuple[int, int]] = []
     skips: list[tuple[int, int]] = []
+    rel_skip_edits: list[Edit] = []
     for edit in edits:
         if edit.end_ms <= start_ms or edit.start_ms >= end_ms:
             continue
@@ -440,7 +663,19 @@ def _preview_ffmpeg_args(
         rel_e = min(duration_ms, edit.end_ms - start_ms)
         if rel_e <= rel_s:
             continue
-        (skips if edit.action == "skip" else mutes).append((rel_s, rel_e))
+        if edit.action == "skip":
+            skips.append((rel_s, rel_e))
+            rel_skip_edits.append(
+                Edit(
+                    start_ms=rel_s,
+                    end_ms=rel_e,
+                    action="skip",
+                    transition=edit.transition,
+                    transition_ms=edit.transition_ms,
+                )
+            )
+        else:
+            mutes.append((rel_s, rel_e))
 
     audio_filters = [
         f"volume=0:enable='between(t,{s / 1000:.3f},{e / 1000:.3f})'" for s, e in mutes
@@ -491,31 +726,27 @@ def _preview_ffmpeg_args(
         "[0:V:0]scale='min(960,iw)':-2[vbase]",
         audio_in_chain,
     ]
-    v_parts: list[str] = []
-    a_parts: list[str] = []
-    count = len(kept)
-    if count > 1:
-        v_labels = "".join(f"[vs{i}]" for i in range(count))
-        a_labels = "".join(f"[as{i}]" for i in range(count))
-        graph.append(f"[vbase]split={count}{v_labels}")
-        graph.append(f"[abase]asplit={count}{a_labels}")
-    for index, (seg_s, seg_e) in enumerate(kept):
-        vin = f"[vs{index}]" if count > 1 else "[vbase]"
-        ain = f"[as{index}]" if count > 1 else "[abase]"
-        vout = f"[vo{index}]"
-        aout = f"[ao{index}]"
-        graph.append(
-            f"{vin}trim=start={seg_s / 1000:.3f}:end={seg_e / 1000:.3f},"
-            f"setpts=PTS-STARTPTS{vout}"
+    kept_spans = [Span(start_ms=s, end_ms=e) for s, e in kept]
+    junctions = resolve_skip_junctions(
+        kept_spans,
+        rel_skip_edits,
+        default_transition=default_transition,
+        default_transition_ms=default_transition_ms,
+    )
+    if any(j.mode != "cut" for j in junctions):
+        graph.extend(
+            build_transition_skip_graph(
+                video_in="[vbase]",
+                audio_in="[abase]",
+                video_out="[vout]",
+                audio_out="[aout]",
+                kept=kept_spans,
+                junctions=junctions,
+                sample_rate=None,
+            )
         )
-        graph.append(
-            f"{ain}atrim=start={seg_s / 1000:.3f}:end={seg_e / 1000:.3f},"
-            f"asetpts=PTS-STARTPTS{aout}"
-        )
-        v_parts.append(vout)
-        a_parts.append(aout)
-    concat_in = "".join(f"{v}{a}" for v, a in zip(v_parts, a_parts, strict=True))
-    graph.append(f"{concat_in}concat=n={count}:v=1:a=1[vout][aout]")
+    else:
+        graph.extend(_preview_hard_cut_graph(kept))
     return [
         *common,
         "-filter_complex",
@@ -1082,6 +1313,7 @@ class FamilyReviewStore:
         disc_fingerprint: str | None = None,
         content_hash: str | None = None,
         title_index: int | None = None,
+        library_relative: str | None = None,
     ) -> dict:
         clean_label = label.strip()[:120]
         if not clean_label:
@@ -1127,16 +1359,36 @@ class FamilyReviewStore:
             "history": [1],
             "created_at": _utc_now(),
         }
+        self._attach_optional_session_binding(
+            entry,
+            disc_fingerprint=disc_fingerprint,
+            content_hash=content_hash,
+            title_index=title_index,
+            library_relative=library_relative,
+        )
+        registry = self._load_registry()
+        registry[session_id] = entry
+        self._save_registry(registry)
+        return self._summary(entry)
+
+    @staticmethod
+    def _attach_optional_session_binding(
+        entry: dict,
+        *,
+        disc_fingerprint: str | None = None,
+        content_hash: str | None = None,
+        title_index: int | None = None,
+        library_relative: str | None = None,
+    ) -> None:
         if disc_fingerprint:
             entry["disc_fingerprint"] = disc_fingerprint.strip().lower()
         if content_hash:
             entry["content_hash"] = content_hash.strip().upper()
         if title_index is not None:
             entry["title_index"] = int(title_index)
-        registry = self._load_registry()
-        registry[session_id] = entry
-        self._save_registry(registry)
-        return self._summary(entry)
+        safe_rel = _safe_library_relative(library_relative)
+        if safe_rel is not None:
+            entry["library_relative"] = safe_rel
 
     def _default_scan_roots(self, registry: dict[str, dict]) -> list[Path]:
         candidates = [
@@ -1536,6 +1788,13 @@ class FamilyReviewStore:
                     resolved.end_ms,
                     resolved.action,
                 )
+            flagged_words = [
+                str(w["text"]).strip()
+                for w in words_out
+                if str(w["text"]).strip()
+                and w["end_ms"] > eff_start
+                and w["start_ms"] < eff_end
+            ]
             findings_out.append({
                 "finding_id": row.finding_id,
                 "category": row.category,
@@ -1554,17 +1813,71 @@ class FamilyReviewStore:
                 "effective_start_ms": eff_start,
                 "effective_end_ms": eff_end,
                 "effective_action": eff_action,
+                "replacement_text": (
+                    resolved.replacement_text
+                    if (resolved is not None and eff_action == "mute")
+                    else None
+                ),
+                "voice_ref_spans": (
+                    [
+                        {"start_ms": s.start_ms, "end_ms": s.end_ms}
+                        for s in resolved.voice_ref_spans
+                    ]
+                    if (
+                        resolved is not None
+                        and eff_action == "mute"
+                        and resolved.replacement_text
+                    )
+                    else []
+                ),
+                "transition": (
+                    resolved.transition
+                    if (resolved is not None and eff_action == "skip")
+                    else None
+                ),
+                "transition_ms": (
+                    resolved.transition_ms
+                    if (resolved is not None and eff_action == "skip")
+                    else None
+                ),
+                "flagged_text": " ".join(flagged_words)[:120] or None,
                 "overridden": override is not None,
                 "manual": row.finding_id.startswith("manual-"),
             })
         summary = self._summary(entry)
         summary["available_tiers"] = sorted(available_tiers)
+        try:
+            cfg = get_config_manager().load()
+            summary["default_skip_transition"] = str(
+                getattr(cfg, "family_skip_transition", "cut")
+            )
+            summary["default_skip_transition_ms"] = int(
+                getattr(cfg, "family_skip_transition_ms", 500)
+            )
+            summary["surround_mute_mode"] = str(
+                getattr(cfg, "family_surround_mute_mode", "front_lcr")
+            )
+        except Exception:
+            summary["default_skip_transition"] = "cut"
+            summary["default_skip_transition_ms"] = 500
+            summary["surround_mute_mode"] = "front_lcr"
         return {
             "session": summary,
             "words": words_out,
             "findings": findings_out,
             "effective_edits": [
-                {"start_ms": e.start_ms, "end_ms": e.end_ms, "action": e.action}
+                {
+                    "start_ms": e.start_ms,
+                    "end_ms": e.end_ms,
+                    "action": e.action,
+                    "replacement_text": e.replacement_text,
+                    "voice_ref_spans": [
+                        {"start_ms": s.start_ms, "end_ms": s.end_ms}
+                        for s in e.voice_ref_spans
+                    ],
+                    "transition": e.transition,
+                    "transition_ms": e.transition_ms,
+                }
                 for e in effective_edits(revision)
             ],
         }
@@ -1649,41 +1962,77 @@ class FamilyReviewStore:
             sorted(swallowed_ids),
         )
 
+    @staticmethod
+    def _parse_voice_ref_spans(raw: object) -> tuple[Span, ...]:
+        if not raw or not isinstance(raw, list | tuple):
+            return ()
+        spans: list[Span] = []
+        for item in raw[:20]:
+            if isinstance(item, Span):
+                spans.append(item)
+            elif isinstance(item, dict) and "start_ms" in item and "end_ms" in item:
+                spans.append(
+                    Span(start_ms=int(item["start_ms"]), end_ms=int(item["end_ms"]))
+                )
+        spans.sort(key=lambda s: (s.start_ms, s.end_ms))
+        return tuple(spans)
+
+    def _apply_override_action(
+        self, revision: FamilyRevision, action: dict
+    ) -> tuple[FamilyRevision, list[str]]:
+        decision = action.get("decision")
+        finding_id = action.get("finding_id")
+        span = (
+            Span(start_ms=action["start_ms"], end_ms=action["end_ms"])
+            if action.get("start_ms") is not None or action.get("end_ms") is not None
+            else None
+        )
+        rep_raw = action.get("replacement_text")
+        rep_text = str(rep_raw) if (decision == "mute" and rep_raw) else None
+        voice_refs = (
+            self._parse_voice_ref_spans(action.get("voice_ref_spans"))
+            if (decision == "mute" and rep_text is not None)
+            else ()
+        )
+        tr_raw = action.get("transition") if decision == "skip" else None
+        tr_val = tr_raw if tr_raw in ("cut", "dip_to_black", "dissolve") else None
+        tr_ms_raw = action.get("transition_ms") if decision == "skip" else None
+        tr_ms_val = (
+            int(tr_ms_raw) if (tr_ms_raw is not None and tr_val != "cut") else None
+        )
+        updated = revision.revise(
+            Override(
+                decision=decision,
+                finding_id=finding_id,
+                span=span,
+                replacement_text=rep_text,
+                voice_ref_spans=voice_refs,
+                transition=tr_val,
+                transition_ms=tr_ms_val,
+            )
+        )
+        if (
+            action.get("absorb_encompassed", True)
+            and span is not None
+            and isinstance(finding_id, str)
+            and decision in ("mute", "skip")
+        ):
+            return self._absorb_encompassed_findings(
+                revision,
+                updated,
+                keep_finding_id=finding_id,
+                target_action=decision,
+                start_ms=span.start_ms,
+                end_ms=span.end_ms,
+            )
+        return updated, []
+
     def _build_next_revision(
         self, entry: dict, revision: FamilyRevision, action: dict
     ) -> tuple[FamilyRevision | None, list[str]]:
         op = action.get("op")
         if op == "override":
-            decision = action.get("decision")
-            finding_id = action.get("finding_id")
-            span = (
-                Span(start_ms=action["start_ms"], end_ms=action["end_ms"])
-                if action.get("start_ms") is not None
-                or action.get("end_ms") is not None
-                else None
-            )
-            updated = revision.revise(
-                Override(
-                    decision=decision,
-                    finding_id=finding_id,
-                    span=span,
-                )
-            )
-            if (
-                action.get("absorb_encompassed", True)
-                and span is not None
-                and isinstance(finding_id, str)
-                and decision in ("mute", "skip")
-            ):
-                return self._absorb_encompassed_findings(
-                    revision,
-                    updated,
-                    keep_finding_id=finding_id,
-                    target_action=decision,
-                    start_ms=span.start_ms,
-                    end_ms=span.end_ms,
-                )
-            return updated, []
+            return self._apply_override_action(revision, action)
         if op == "restore_range":
             span = Span(start_ms=action["start_ms"], end_ms=action["end_ms"])
             return (
@@ -1708,6 +2057,12 @@ class FamilyReviewStore:
                     end_ms=int(action["end_ms"]),
                 )
             return updated, []
+        if op == "batch_override":
+            return self._batch_override(revision, action), []
+        if op == "group_findings":
+            return self._group_findings(revision, action)
+        if op == "batch_add_manual":
+            return self._batch_add_manual(revision, action), []
         if op == "set_profanity":
             return self._set_profanity(revision, bool(action["include_profanity"])), []
         if op == "toggle_tier":
@@ -1718,6 +2073,115 @@ class FamilyReviewStore:
                 [],
             )
         raise FamilyFilterError("Unsupported Family review operation")
+
+    def _batch_override(
+        self, revision: FamilyRevision, action: dict
+    ) -> FamilyRevision | None:
+        decision = action.get("decision")
+        raw_ids = action.get("finding_ids")
+        if decision not in ("restore", "mute", "skip") or not isinstance(raw_ids, list):
+            raise FamilyFilterError("Select one or more findings and a valid decision")
+        enabled_ids = {
+            row.finding_id
+            for row in revision.evidence.findings
+            if revision.category_enabled(row.category)
+        }
+        target_ids = sorted({
+            str(fid) for fid in raw_ids if isinstance(fid, str) and fid in enabled_ids
+        })
+        if not target_ids:
+            return None
+        overrides = list(revision.overrides)
+        for fid in target_ids:
+            overrides.append(Override(decision=decision, finding_id=fid, span=None))
+        return FamilyRevision(
+            evidence=revision.evidence,
+            include_profanity=revision.include_profanity,
+            overrides=tuple(overrides),
+        )
+
+    def _group_findings(
+        self, revision: FamilyRevision, action: dict
+    ) -> tuple[FamilyRevision | None, list[str]]:
+        edit_action = action.get("action")
+        raw_ids = action.get("finding_ids")
+        if edit_action not in ("mute", "skip") or not isinstance(raw_ids, list):
+            raise FamilyFilterError("Select one or more findings to group")
+        decisions = finding_edits(revision)
+        selected_rows = [
+            row
+            for row in revision.evidence.findings
+            if row.finding_id in set(raw_ids)
+            and revision.category_enabled(row.category)
+        ]
+        if not selected_rows:
+            return None, []
+        selected_ids = {row.finding_id for row in selected_rows}
+        starts: list[int] = []
+        ends: list[int] = []
+        for row in selected_rows:
+            resolved = decisions.get(row.finding_id)
+            starts.append(resolved.start_ms if resolved is not None else row.start_ms)
+            ends.append(resolved.end_ms if resolved is not None else row.end_ms)
+        group_start = min(starts)
+        group_end = max(ends)
+        raw_s, raw_e = action.get("start_ms"), action.get("end_ms")
+        if (
+            isinstance(raw_s, int)
+            and isinstance(raw_e, int)
+            and 0 <= raw_s < raw_e <= revision.evidence.duration_ms
+        ):
+            group_start, group_end = raw_s, raw_e
+        if group_end <= group_start:
+            raise FamilyFilterError("Grouped interval must have positive length")
+        if edit_action == "skip" and any(
+            r.category == "sexual_scene" for r in selected_rows
+        ):
+            category: Category = "sexual_scene"
+        elif all(r.category == "profanity" for r in selected_rows):
+            category = "profanity"
+        else:
+            category = "sexual_dialogue"
+        new_id = f"manual-{group_start}-{uuid4().hex[:6]}"
+        new_finding = Finding(
+            finding_id=new_id,
+            category=category,
+            start_ms=group_start,
+            end_ms=group_end,
+            uncertain=False,
+        )
+        kept_findings = tuple(
+            row
+            for row in revision.evidence.findings
+            if row.finding_id not in selected_ids
+        )
+        evidence = FamilyEvidence(
+            mode=revision.evidence.mode,
+            schema_version=revision.evidence.schema_version,
+            source_sha256=revision.evidence.source_sha256,
+            duration_ms=revision.evidence.duration_ms,
+            audio_stream_index=revision.evidence.audio_stream_index,
+            completed_categories=revision.evidence.completed_categories,
+            findings=(*kept_findings, new_finding),
+        )
+        kept_overrides = [
+            ov
+            for ov in revision.overrides
+            if ov.finding_id is None or ov.finding_id not in selected_ids
+        ]
+        default_action = "skip" if category == "sexual_scene" else "mute"
+        if edit_action != default_action:
+            kept_overrides.append(
+                Override(decision=edit_action, finding_id=new_id, span=None)
+            )
+        return (
+            FamilyRevision(
+                evidence=evidence,
+                include_profanity=revision.include_profanity or category == "profanity",
+                overrides=tuple(kept_overrides),
+            ),
+            sorted(selected_ids),
+        )
 
     def _add_manual_finding(
         self, revision: FamilyRevision, action: dict
@@ -1746,10 +2210,36 @@ class FamilyReviewStore:
         )
         include_profanity = revision.include_profanity or category == "profanity"
         overrides = list(revision.overrides)
+        rep_raw = action.get("replacement_text")
+        rep_text = str(rep_raw) if (edit_action == "mute" and rep_raw) else None
+        voice_refs = (
+            self._parse_voice_ref_spans(action.get("voice_ref_spans"))
+            if (edit_action == "mute" and rep_text is not None)
+            else ()
+        )
+        tr_raw = action.get("transition") if edit_action == "skip" else None
+        tr_val = tr_raw if tr_raw in ("cut", "dip_to_black", "dissolve") else None
+        tr_ms_raw = action.get("transition_ms") if edit_action == "skip" else None
+        tr_ms_val = (
+            int(tr_ms_raw) if (tr_ms_raw is not None and tr_val != "cut") else None
+        )
         default_action = "skip" if uncertain or category == "sexual_scene" else "mute"
-        if edit_action != default_action:
+        if (
+            edit_action != default_action
+            or rep_text is not None
+            or tr_val is not None
+            or tr_ms_val is not None
+        ):
             overrides.append(
-                Override(decision=edit_action, finding_id=finding_id, span=None)
+                Override(
+                    decision=edit_action,
+                    finding_id=finding_id,
+                    span=None,
+                    replacement_text=rep_text,
+                    voice_ref_spans=voice_refs,
+                    transition=tr_val,
+                    transition_ms=tr_ms_val,
+                )
             )
         return (
             FamilyRevision(
@@ -1759,6 +2249,288 @@ class FamilyReviewStore:
             ),
             finding_id,
         )
+
+    @staticmethod
+    def _parse_batch_manual_entry(
+        raw: object,
+        *,
+        duration: int,
+        existing: tuple[Edit, ...],
+        existing_exact: set[tuple[int, int, str]],
+        seen_new: set[tuple[int, int, str]],
+    ) -> tuple[Finding, Override | None] | None:
+        if not isinstance(raw, dict):
+            return None
+        start_ms = int(raw["start_ms"])
+        end_ms = int(raw["end_ms"])
+        if not 0 <= start_ms < end_ms <= duration:
+            raise FamilyFilterError("Batch edit span falls outside the movie")
+        edit_action = raw.get("action", "mute")
+        if edit_action not in ("mute", "skip"):
+            raise FamilyFilterError("Batch edit action must be mute or skip")
+        category: Category = raw.get("category", "profanity")
+        if category not in ("profanity", "sexual_dialogue", "sexual_scene"):
+            raise FamilyFilterError("Invalid batch edit category")
+        key = (start_ms, end_ms, edit_action)
+        if key in existing_exact or key in seen_new:
+            return None
+        already_covered = any(
+            (e.action == "skip" and e.start_ms <= start_ms and e.end_ms >= end_ms)
+            or (
+                edit_action == "mute"
+                and e.action == "mute"
+                and e.start_ms <= start_ms
+                and e.end_ms >= end_ms
+                and not raw.get("replacement_text")
+            )
+            for e in existing
+        )
+        if already_covered:
+            return None
+        seen_new.add(key)
+        finding_id = f"manual-{start_ms}-{uuid4().hex[:6]}"
+        finding = Finding(
+            finding_id=finding_id,
+            category=category,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            uncertain=False,
+        )
+        rep_raw = raw.get("replacement_text")
+        rep_text = str(rep_raw) if (edit_action == "mute" and rep_raw) else None
+        default_action = "skip" if category == "sexual_scene" else "mute"
+        override = (
+            Override(
+                decision=edit_action,
+                finding_id=finding_id,
+                span=None,
+                replacement_text=rep_text,
+            )
+            if (edit_action != default_action or rep_text is not None)
+            else None
+        )
+        return finding, override
+
+    def _batch_add_manual(
+        self, revision: FamilyRevision, action: dict
+    ) -> FamilyRevision | None:
+        raw_items = action.get("items")
+        if not isinstance(raw_items, list) or not raw_items:
+            raise FamilyFilterError("Provide one or more spans to add")
+        if len(raw_items) > 500:
+            raise FamilyFilterError("Too many batch edits (max 500)")
+        existing = effective_edits(revision)
+        existing_exact = {(e.start_ms, e.end_ms, e.action) for e in existing}
+        new_findings: list[Finding] = []
+        new_overrides: list[Override] = []
+        include_profanity = revision.include_profanity
+        seen_new: set[tuple[int, int, str]] = set()
+        for raw in raw_items:
+            parsed = self._parse_batch_manual_entry(
+                raw,
+                duration=revision.evidence.duration_ms,
+                existing=existing,
+                existing_exact=existing_exact,
+                seen_new=seen_new,
+            )
+            if parsed is None:
+                continue
+            finding, override = parsed
+            new_findings.append(finding)
+            if finding.category == "profanity":
+                include_profanity = True
+            if override is not None:
+                new_overrides.append(override)
+        if not new_findings:
+            return None
+        evidence = FamilyEvidence(
+            mode=revision.evidence.mode,
+            schema_version=revision.evidence.schema_version,
+            source_sha256=revision.evidence.source_sha256,
+            duration_ms=revision.evidence.duration_ms,
+            audio_stream_index=revision.evidence.audio_stream_index,
+            completed_categories=revision.evidence.completed_categories,
+            findings=(*revision.evidence.findings, *new_findings),
+        )
+        return FamilyRevision(
+            evidence=evidence,
+            include_profanity=include_profanity,
+            overrides=(*revision.overrides, *new_overrides),
+        )
+
+    @staticmethod
+    def _build_word_timeline_from_words(
+        words: list[TimedWord], revision: FamilyRevision
+    ) -> WordTimeline:
+        dur_sec = revision.evidence.duration_ms / 1000.0
+        prev_start = 0.0
+        timed_items: list[WordTiming] = []
+        for word in sorted(words, key=lambda w: (w.start_ms, w.end_ms)):
+            text = str(word.text).strip()
+            if not text:
+                continue
+            w_start = max(prev_start, min(dur_sec, word.start_ms / 1000.0))
+            w_end = max(w_start, min(dur_sec, word.end_ms / 1000.0))
+            prev_start = w_start
+            nyra = (
+                {"start": w_start, "end": w_end}
+                if word.aligned and w_start < w_end
+                else None
+            )
+            timed_items.append(
+                WordTiming(
+                    text=text[:512],
+                    start=w_start,
+                    end=w_end,
+                    nyraTiming=nyra,
+                )
+            )
+        return WordTimeline(
+            mode="family-filter-words",
+            schema_version=1,
+            source_sha256=revision.evidence.source_sha256,
+            duration_ms=revision.evidence.duration_ms,
+            audio_stream_index=revision.evidence.audio_stream_index,
+            words=tuple(timed_items),
+        )
+
+    def get_transcribe_status(self, session_id: str) -> dict:
+        self._entry(session_id)
+        with _TRANSCRIBE_LOCK:
+            job = _TRANSCRIBE_JOBS.get(session_id)
+            if job is None:
+                return {
+                    "status": "idle",
+                    "progress_pct": None,
+                    "stage": None,
+                    "error": None,
+                    "word_count": None,
+                }
+            return dict(job)
+
+    def start_session_audio_transcript(
+        self,
+        session_id: str,
+        *,
+        ffmpeg: Path,
+        timing_python: Path | None = None,
+        snapshot: Path | None = None,
+        remote_asr_url: str | None = None,
+        remote_asr_model: str = "crisperwhisper-2-small",
+        remote_align_enabled: bool = True,
+        fallback_local: bool = True,
+        transcriber=None,
+    ) -> dict:
+        entry = self._entry(session_id)
+        source_raw = entry.get("source_path")
+        if not source_raw or not Path(source_raw).is_file():
+            raise FamilyFilterError(
+                "Attach an existing source MKV path to generate a transcript"
+            )
+        source = Path(source_raw)
+        revision, _ = self._load_revision(entry)
+        with _TRANSCRIBE_LOCK:
+            current = _TRANSCRIBE_JOBS.get(session_id)
+            if current and current.get("status") == "running":
+                return dict(current)
+            now = _utc_now()
+            job = {
+                "status": "running",
+                "stage": "Starting fast audio transcription...",
+                "progress_pct": 0.0,
+                "error": None,
+                "word_count": None,
+                "started_at": now,
+                "updated_at": now,
+            }
+            _TRANSCRIBE_JOBS[session_id] = job
+            initial = dict(job)
+
+        def _progress(done: int, total: int) -> None:
+            pct = round(min(98.0, max(0.0, (done / max(1, total)) * 96.0)), 1)
+            with _TRANSCRIBE_LOCK:
+                if _TRANSCRIBE_JOBS.get(session_id) is job:
+                    job["stage"] = "Transcribing audio track (skipping video scan)..."
+                    job["progress_pct"] = pct
+                    job["updated_at"] = _utc_now()
+
+        def _worker() -> None:
+            error_msg: str | None = None
+            word_count: int | None = None
+            final_status = "completed"
+            try:
+                revisions_dir = Path(entry["revisions_dir"])
+                revisions_dir.mkdir(parents=True, exist_ok=True)
+                attempt_dir = revisions_dir / f"audio-tx-{uuid4().hex[:8]}"
+                attempt_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    if transcriber is not None:
+                        words = transcriber(
+                            source,
+                            attempt_dir,
+                            duration=revision.evidence.duration_ms,
+                            audio_index=revision.evidence.audio_stream_index,
+                            progress=_progress,
+                        )
+                    else:
+                        analyzer = LocalMovieAnalysis(
+                            ffmpeg=ffmpeg,
+                            timing_python=timing_python,
+                            snapshot=snapshot,
+                            environment=tool_environment(),
+                            stop=threading.Event(),
+                            remote_asr_url=remote_asr_url,
+                            remote_asr_model=remote_asr_model,
+                            remote_align_enabled=remote_align_enabled,
+                            fallback_local=fallback_local,
+                        )
+                        words = analyzer.transcribe(
+                            source,
+                            attempt_dir,
+                            duration=revision.evidence.duration_ms,
+                            audio_index=revision.evidence.audio_stream_index,
+                            progress=_progress,
+                        )
+                finally:
+                    shutil.rmtree(attempt_dir, ignore_errors=True)
+                timeline = self._build_word_timeline_from_words(words, revision)
+                words_target = revisions_dir / f"words-audio-{uuid4().hex[:6]}.json"
+                write_record(words_target, timeline, compact=True)
+                registry = self._load_registry()
+                current_entry = registry.get(session_id)
+                if current_entry is not None:
+                    current_entry["words_path"] = str(words_target)
+                    registry[session_id] = current_entry
+                    self._save_registry(registry)
+                word_count = len(timeline.words)
+            except Exception as exc:
+                final_status = "failed"
+                error_msg = (
+                    str(exc)
+                    if isinstance(exc, FamilyFilterError)
+                    else type(exc).__name__
+                )
+            with _TRANSCRIBE_LOCK:
+                _TRANSCRIBE_JOBS[session_id] = {
+                    **job,
+                    "status": final_status,
+                    "stage": (
+                        f"Transcript ready ({word_count:,} words)"
+                        if final_status == "completed" and word_count is not None
+                        else "Transcript ready"
+                        if final_status == "completed"
+                        else "Transcription failed"
+                    ),
+                    "progress_pct": 100.0
+                    if final_status == "completed"
+                    else job["progress_pct"],
+                    "word_count": word_count,
+                    "error": error_msg,
+                    "updated_at": _utc_now(),
+                }
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return initial
 
     def _set_profanity(self, revision: FamilyRevision, include: bool) -> FamilyRevision:
         enabled_ids = {
@@ -1938,6 +2710,34 @@ class FamilyReviewStore:
         tmp_inst.replace(inst_wav)
         return orig, voc, inst, sr
 
+    @staticmethod
+    def _preview_stem_bounds(
+        start_ms: int,
+        end_ms: int,
+        stem_options,
+        *,
+        movie_duration_ms: int | None = None,
+        pad_ms: int = 6000,
+    ) -> tuple[int, int]:
+        specs = (
+            getattr(stem_options.word_replacer, "specs", ())
+            if stem_options is not None and stem_options.word_replacer is not None
+            else ()
+        )
+        overlapping = [s for s in specs if s.end_ms > start_ms and s.start_ms < end_ms]
+        if not overlapping:
+            return start_ms, end_ms
+        cap = movie_duration_ms if movie_duration_ms is not None else end_ms + 35_000
+        pad_start = max(0, start_ms - pad_ms)
+        pad_end = min(cap, end_ms + pad_ms)
+        for spec in overlapping:
+            for r_start, r_end in getattr(spec, "voice_ref_spans", ()):
+                lo = max(0, max(spec.start_ms - 35_000, r_start - 500))
+                hi = min(cap, min(spec.end_ms + 35_000, r_end + 500))
+                pad_start = min(pad_start, lo)
+                pad_end = max(pad_end, hi)
+        return pad_start, max(pad_start + 1, pad_end)
+
     def _build_stem_preview_audio(
         self,
         *,
@@ -1950,14 +2750,19 @@ class FamilyReviewStore:
         ffmpeg: Path,
         ffprobe: Path | None,
         stem_options,
+        movie_duration_ms: int | None = None,
     ) -> Path | None:
         if stem_options is None or stem_options.separator is None:
             return None
-        duration_ms = end_ms - start_ms
         mutes_ms = _clip_relative_mutes_ms(edits, start_ms, end_ms)
         if not mutes_ms:
             return None
+        pad_start_ms, pad_end_ms = self._preview_stem_bounds(
+            start_ms, end_ms, stem_options, movie_duration_ms=movie_duration_ms
+        )
+        pad_duration_ms = pad_end_ms - pad_start_ms
         try:
+            import numpy as np
             import soundfile as sf
 
             from mkv_episode_matcher.core.external_ai import ExternalAIError
@@ -1972,14 +2777,14 @@ class FamilyReviewStore:
                 or type(stem_options.separator).__name__
             )
             window_key = hashlib.sha256(
-                f"{session_id}:{start_ms}:{end_ms}:{audio_index}:"
+                f"{session_id}:{pad_start_ms}:{pad_end_ms}:{audio_index}:"
                 f"{stem_options.surround_mode}:{sep_tag}".encode()
             ).hexdigest()[:24]
             loaded = self._load_or_separate_preview_stems(
                 stem_dir=self.preview_cache / "stems" / window_key,
                 source=source,
-                start_ms=start_ms,
-                duration_ms=duration_ms,
+                start_ms=pad_start_ms,
+                duration_ms=pad_duration_ms,
                 audio_index=audio_index,
                 ffmpeg=ffmpeg,
                 ffprobe=ffprobe,
@@ -1988,13 +2793,20 @@ class FamilyReviewStore:
             if loaded is None:
                 return None
             orig, voc, inst, sr = loaded
+            shift_ms = start_ms - pad_start_ms
+            offset_samples = max(0, round(shift_ms * sr / 1000))
+            clip_len = max(1, round((end_ms - start_ms) * sr / 1000))
             mutes_samples = [
                 (
-                    max(0, round(s_ms * sr / 1000)),
-                    min(orig.shape[0], round(e_ms * sr / 1000)),
+                    max(0, round((shift_ms + s_ms) * sr / 1000)),
+                    min(orig.shape[0], round((shift_ms + e_ms) * sr / 1000)),
                 )
                 for s_ms, e_ms in mutes_ms
             ]
+            if stem_options.word_replacer is not None and hasattr(
+                stem_options.word_replacer, "clear_outcomes"
+            ):
+                stem_options.word_replacer.clear_outcomes()
             mixed = apply_ramped_vocal_mute(
                 voc,
                 inst,
@@ -2003,9 +2815,16 @@ class FamilyReviewStore:
                 sr,
                 fade_ms=stem_options.fade_ms,
                 boundary_fade_ms=0,
+                word_replacer=stem_options.word_replacer,
+                window_start_sample=round(pad_start_ms * sr / 1000),
             )
+            trimmed = mixed[offset_samples : offset_samples + clip_len]
+            if trimmed.shape[0] < clip_len:
+                pad_rows = clip_len - trimmed.shape[0]
+                trimmed = np.pad(trimmed, ((0, pad_rows), (0, 0)), mode="constant")
+            self.preview_cache.mkdir(parents=True, exist_ok=True)
             out_wav = self.preview_cache / f"preview-audio-{uuid4().hex[:8]}.wav"
-            sf.write(out_wav, mixed, sr, format="WAV", subtype="FLOAT")
+            sf.write(out_wav, trimmed, sr, format="WAV", subtype="FLOAT")
             return out_wav
         except (
             FamilyFilterError,
@@ -2017,6 +2836,186 @@ class FamilyReviewStore:
         ):
             return None
 
+    def _preview_cache_keys(
+        self,
+        session_id: str,
+        *,
+        digest: str,
+        start_ms: int,
+        end_ms: int,
+        mode: Literal["original", "edited"],
+        edits: tuple[Edit, ...],
+        stem_options,
+        default_transition: SkipTransition = "cut",
+        default_transition_ms: int = 500,
+    ) -> tuple[str, str, bool, bool]:
+        has_mute = bool(_clip_relative_mutes_ms(edits, start_ms, end_ms))
+        want_stem = (
+            mode == "edited"
+            and has_mute
+            and stem_options is not None
+            and stem_options.separator is not None
+        )
+        tr_sig = (
+            f"{default_transition}:{default_transition_ms}|"
+            + "|".join(
+                f"{e.start_ms}-{e.end_ms}:{e.transition or ''}:{e.transition_ms or ''}"
+                for e in edits
+                if e.action == "skip" and e.end_ms > start_ms and e.start_ms < end_ms
+            )
+            if mode == "edited"
+            else ""
+        )
+        full_key = hashlib.sha256(
+            f"{session_id}:{digest}:{start_ms}:{end_ms}:{mode}:full:{tr_sig}".encode()
+        ).hexdigest()[:24]
+        replacer_specs = (
+            getattr(stem_options.word_replacer, "specs", ())
+            if want_stem and stem_options.word_replacer is not None
+            else ()
+        )
+        rep_sig = "|".join(
+            f"{s.start_ms}-{s.end_ms}:{s.replacement_text}:"
+            f"{','.join(f'{a}-{b}' for a, b in getattr(s, 'voice_ref_spans', ()))}"
+            for s in replacer_specs
+        )
+        stem_key = (
+            hashlib.sha256(
+                f"{session_id}:{digest}:{start_ms}:{end_ms}:{mode}:stem:"
+                f"{stem_options.surround_mode}:{stem_options.fade_ms}:{rep_sig}:{tr_sig}".encode()
+            ).hexdigest()[:24]
+            if want_stem
+            else full_key
+        )
+        return full_key, stem_key, has_mute, want_stem
+
+    @staticmethod
+    def _build_preview_meta(
+        *,
+        mode: Literal["original", "edited"],
+        has_mute: bool,
+        used_stem: bool,
+        stem_options,
+    ) -> dict[str, object]:
+        if mode == "original":
+            return {"audio_mode": "original", "detail": "Original source audio"}
+        if used_stem:
+            outcomes = (
+                tuple(getattr(stem_options.word_replacer, "last_outcomes", ()))
+                if stem_options is not None and stem_options.word_replacer is not None
+                else ()
+            )
+            if any(o.get("used_replacement") is True for o in outcomes):
+                detail = "; ".join(
+                    str(o.get("reason") or "") for o in outcomes if o.get("reason")
+                )
+                return {
+                    "audio_mode": "word_replace",
+                    "detail": detail[:240] or "F5-TTS word replacement applied",
+                    "outcomes": list(outcomes),
+                }
+            if outcomes:
+                detail = "; ".join(
+                    str(o.get("reason") or "") for o in outcomes if o.get("reason")
+                )
+                return {
+                    "audio_mode": "stem_mute_fallback",
+                    "detail": detail[:240] or "Fell back to vocal-stem mute",
+                    "outcomes": list(outcomes),
+                }
+            surround_mode = (
+                str(getattr(stem_options, "surround_mode", "front_lcr"))
+                if stem_options is not None
+                else "front_lcr"
+            )
+            if surround_mode == "center_only":
+                mode_detail = "Vocal-stem mute (Center only — switch to Front L+C+R if voice bleeds)"
+            elif surround_mode == "full_mix":
+                mode_detail = "Vocal-stem mute (All non-LFE, music & SFX kept)"
+            else:
+                mode_detail = "Vocal-stem mute (Front L+C+R, music & SFX kept)"
+            return {
+                "audio_mode": "stem_mute",
+                "detail": mode_detail,
+                "outcomes": [],
+            }
+        if has_mute:
+            return {
+                "audio_mode": "full_mute",
+                "detail": "Full-track mute (stem separator unavailable or off)",
+                "outcomes": [],
+            }
+        return {
+            "audio_mode": "edited",
+            "detail": "Edited clip (no mute in window)",
+            "outcomes": [],
+        }
+
+    @staticmethod
+    def _write_preview_meta(cached_mp4: Path, meta: dict[str, object]) -> None:
+        meta_path = cached_mp4.with_suffix(".meta.json")
+        partial = meta_path.with_name(f"{meta_path.stem}-{uuid4().hex[:6]}.partial")
+        try:
+            partial.write_text(json.dumps(meta), encoding="utf-8")
+            partial.replace(meta_path)
+        except OSError:
+            partial.unlink(missing_ok=True)
+
+    @staticmethod
+    def _read_preview_meta(cached_mp4: Path) -> dict[str, object] | None:
+        meta_path = cached_mp4.with_suffix(".meta.json")
+        if not meta_path.is_file():
+            return None
+        try:
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def get_preview_meta(
+        self,
+        session_id: str,
+        *,
+        start_ms: int,
+        end_ms: int,
+        mode: Literal["original", "edited"],
+        stem_options=None,
+        default_transition: SkipTransition = "cut",
+        default_transition_ms: int = 500,
+    ) -> dict[str, object]:
+        entry = self._entry(session_id)
+        revision, digest = self._load_revision(entry)
+        duration = revision.evidence.duration_ms
+        if not 0 <= start_ms < end_ms <= duration or end_ms - start_ms > MAX_PREVIEW_MS:
+            raise FamilyFilterError("Preview clip must be between 1ms and 45 seconds")
+        if mode == "original":
+            return {"audio_mode": "original", "detail": "Original source audio"}
+        edits = effective_edits(revision)
+        full_key, stem_key, _has_mute, want_stem = self._preview_cache_keys(
+            session_id,
+            digest=digest,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            mode=mode,
+            edits=edits,
+            stem_options=stem_options,
+            default_transition=default_transition,
+            default_transition_ms=default_transition_ms,
+        )
+        candidates = (
+            (stem_key, full_key) if want_stem and stem_key != full_key else (full_key,)
+        )
+        for key in candidates:
+            mp4 = self.preview_cache / f"{key}.mp4"
+            meta = self._read_preview_meta(mp4)
+            if meta is not None:
+                return meta
+        for key in candidates:
+            mp4 = self.preview_cache / f"{key}.mp4"
+            if mp4.is_file() and mp4.stat().st_size > 0:
+                return {"audio_mode": "cached", "detail": "Cached edited preview"}
+        return {"audio_mode": "pending", "detail": "Preview not rendered yet"}
+
     def render_preview_clip(
         self,
         session_id: str,
@@ -2027,6 +3026,8 @@ class FamilyReviewStore:
         ffmpeg: Path,
         ffprobe: Path | None = None,
         stem_options=None,
+        default_transition: SkipTransition = "cut",
+        default_transition_ms: int = 500,
     ) -> Path:
         entry = self._entry(session_id)
         source = _require_source_mkv(entry)
@@ -2035,23 +3036,16 @@ class FamilyReviewStore:
         if not 0 <= start_ms < end_ms <= duration or end_ms - start_ms > MAX_PREVIEW_MS:
             raise FamilyFilterError("Preview clip must be between 1ms and 45 seconds")
         edits = effective_edits(revision)
-        has_mute = bool(_clip_relative_mutes_ms(edits, start_ms, end_ms))
-        want_stem = (
-            mode == "edited"
-            and has_mute
-            and stem_options is not None
-            and stem_options.separator is not None
-        )
-        full_key = hashlib.sha256(
-            f"{session_id}:{digest}:{start_ms}:{end_ms}:{mode}:full".encode()
-        ).hexdigest()[:24]
-        stem_key = (
-            hashlib.sha256(
-                f"{session_id}:{digest}:{start_ms}:{end_ms}:{mode}:stem:"
-                f"{stem_options.surround_mode}:{stem_options.fade_ms}".encode()
-            ).hexdigest()[:24]
-            if want_stem
-            else full_key
+        full_key, stem_key, has_mute, want_stem = self._preview_cache_keys(
+            session_id,
+            digest=digest,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            mode=mode,
+            edits=edits,
+            stem_options=stem_options,
+            default_transition=default_transition,
+            default_transition_ms=default_transition_ms,
         )
         self.preview_cache.mkdir(parents=True, exist_ok=True)
         early = self.preview_cache / f"{stem_key if want_stem else full_key}.mp4"
@@ -2069,6 +3063,7 @@ class FamilyReviewStore:
                 ffmpeg=ffmpeg,
                 ffprobe=ffprobe,
                 stem_options=stem_options,
+                movie_duration_ms=duration,
             )
             if want_stem
             else None
@@ -2088,6 +3083,17 @@ class FamilyReviewStore:
             mode=mode,
             ffmpeg=ffmpeg,
             audio_wav=audio_wav,
+            default_transition=default_transition,
+            default_transition_ms=default_transition_ms,
+        )
+        self._write_preview_meta(
+            cached,
+            self._build_preview_meta(
+                mode=mode,
+                has_mute=has_mute,
+                used_stem=audio_wav is not None,
+                stem_options=stem_options,
+            ),
         )
         return cached
 
@@ -2103,6 +3109,8 @@ class FamilyReviewStore:
         mode: Literal["original", "edited"],
         ffmpeg: Path,
         audio_wav: Path | None,
+        default_transition: SkipTransition = "cut",
+        default_transition_ms: int = 500,
     ) -> None:
         partial = cached.with_name(f"{cached.stem}-{uuid4().hex[:6]}.partial.mp4")
         command = [
@@ -2116,6 +3124,8 @@ class FamilyReviewStore:
                 edits=edits,
                 mode=mode,
                 replacement_audio_wav=audio_wav,
+                default_transition=default_transition,
+                default_transition_ms=default_transition_ms,
             ),
         ]
         try:
@@ -2220,6 +3230,73 @@ class FamilyReviewStore:
         temp.write_text(json.dumps(payload), encoding="utf-8")
         temp.replace(cached)
         return payload
+
+    def render_audio_snippet(
+        self,
+        session_id: str,
+        *,
+        start_ms: int,
+        end_ms: int,
+        ffmpeg: Path,
+    ) -> Path:
+        entry = self._entry(session_id)
+        source = _require_source_mkv(entry)
+        revision, _ = self._load_revision(entry)
+        duration = revision.evidence.duration_ms
+        if not 0 <= start_ms < end_ms <= duration or end_ms - start_ms > 15_000:
+            raise FamilyFilterError("Audio snippet must be between 1ms and 15 seconds")
+        snippet_dir = self.preview_cache / "snippets"
+        snippet_dir.mkdir(parents=True, exist_ok=True)
+        cache_key = hashlib.sha256(
+            f"{session_id}:{start_ms}:{end_ms}:{revision.evidence.audio_stream_index}".encode()
+        ).hexdigest()[:24]
+        cached = snippet_dir / f"snip-{cache_key}.wav"
+        if cached.is_file() and cached.stat().st_size > 0:
+            return cached
+        partial = snippet_dir / f"snip-{cache_key}-{uuid4().hex[:6]}.partial.wav"
+        command = [
+            str(ffmpeg),
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-ss",
+            _fmt_sec(start_ms),
+            "-t",
+            _fmt_sec(end_ms - start_ms),
+            "-i",
+            str(source),
+            "-map",
+            f"0:{revision.evidence.audio_stream_index}",
+            "-vn",
+            "-sn",
+            "-dn",
+            "-ac",
+            "1",
+            "-ar",
+            "24000",
+            "-c:a",
+            "pcm_s16le",
+            str(partial),
+        ]
+        try:
+            proc = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            partial.unlink(missing_ok=True)
+            raise FamilyFilterError("Could not extract audio snippet") from exc
+        if proc.returncode != 0 or not partial.is_file() or partial.stat().st_size == 0:
+            partial.unlink(missing_ok=True)
+            raise FamilyFilterError("FFmpeg failed to extract audio snippet")
+        partial.replace(cached)
+        return cached
 
     def align_window(
         self,
@@ -2450,6 +3527,7 @@ class FamilyReviewStore:
         content_hash: str | None = None,
         title_index: int | None = None,
         catalogue_store=None,
+        library_relative: str | None = None,
     ) -> dict:
         clean_label = label.strip()[:120]
         if not clean_label:
@@ -2542,10 +3620,115 @@ class FamilyReviewStore:
                 else (binding.title_index if binding else None)
             ),
         }
+        safe_rel = _safe_library_relative(library_relative)
+        if safe_rel is not None:
+            entry["library_relative"] = safe_rel
         registry = self._load_registry()
         registry[session_id] = entry
         self._save_registry(registry)
         return self.get_session_detail(session_id)
+
+    def _lookup_render_history(
+        self, entry: dict, pipeline_store
+    ) -> dict[str, str | int | None] | None:
+        if pipeline_store is None:
+            return None
+        source_raw = entry.get("source_path")
+        binding = extract_disc_binding_from_source_path(
+            Path(source_raw) if source_raw else None
+        )
+        disc_fp = entry.get("disc_fingerprint") or (
+            binding.disc_fingerprint if binding else None
+        )
+        title_idx = entry.get("title_index")
+        if title_idx is None and binding is not None:
+            title_idx = binding.title_index
+        if not disc_fp or title_idx is None:
+            return None
+        try:
+            history_map = pipeline_store.catalogue_title_history(str(disc_fp).lower())
+        except Exception:
+            return None
+        row = history_map.get(int(title_idx))
+        return row if isinstance(row, dict) else None
+
+    def _resolve_render_suggestions(
+        self,
+        entry: dict,
+        *,
+        tier: str,
+        movie_root: Path | None,
+        movie_ok: bool,
+        tv_root: Path | None,
+        tv_ok: bool,
+        pipeline_store=None,
+    ) -> tuple[Literal["movie", "tv"], str, str, int | None, str | None, str | None]:
+        history = self._lookup_render_history(entry, pipeline_store)
+        rel_str = _safe_library_relative(entry.get("library_relative")) or (
+            _safe_library_relative(history.get("library_relative")) if history else None
+        )
+        rel_parts = PurePosixPath(rel_str).parts if rel_str else ()
+
+        hist_ep = history.get("episode_id") if history else None
+        ep_match = (
+            _EPISODE_IN_TEXT_RE.fullmatch(hist_ep.strip())
+            if isinstance(hist_ep, str)
+            else None
+        )
+        if ep_match is None and len(rel_parts) >= 3:
+            if re.fullmatch(r"(?i)season\s+\d{1,2}", rel_parts[1]):
+                ep_match = _EPISODE_IN_TEXT_RE.search(rel_parts[-1])
+
+        if ep_match is not None and (
+            (history and isinstance(history.get("series_name"), str))
+            or len(rel_parts) >= 3
+        ):
+            raw_series = (
+                str(history["series_name"]).strip()
+                if history
+                and isinstance(history.get("series_name"), str)
+                and str(history["series_name"]).strip()
+                else rel_parts[0]
+            )
+            cleaned_series = strip_jellyfin_version_suffix(raw_series) or raw_series
+            try:
+                sug_title = sanitize_media_component(cleaned_series)
+            except OrganizationPlanError:
+                sug_title = cleaned_series
+            sug_season = int(ep_match.group(2))
+            sug_episode_id = ep_match.group(1).upper()
+            matched_tv = (
+                _find_existing_tv_folder(Path(tv_root), sug_title)
+                if tv_ok and tv_root is not None
+                else None
+            )
+            return "tv", sug_title, "", sug_season, sug_episode_id, matched_tv
+
+        if len(rel_parts) >= 2:
+            sug_title, sug_year, _ = _suggest_jellyfin_fields(rel_parts[0], tier)
+            hist_year = history.get("movie_year") if history else None
+            if (
+                not sug_year
+                and isinstance(hist_year, int)
+                and not isinstance(hist_year, bool)
+                and 1880 <= hist_year <= 2100
+            ):
+                folder_exists = bool(
+                    movie_ok
+                    and movie_root is not None
+                    and (Path(movie_root) / rel_parts[0]).is_dir()
+                )
+                if not folder_exists:
+                    sug_year = str(hist_year)
+        else:
+            sug_title, sug_year, _ = _suggest_jellyfin_fields(entry["label"], tier)
+
+        matched_folder: str | None = None
+        if movie_ok and movie_root is not None:
+            matched = _find_existing_movie_folder(Path(movie_root), sug_title, sug_year)
+            if matched is not None:
+                matched_folder, sug_title, sug_year = matched
+        return "movie", sug_title, sug_year, None, None, matched_folder
 
     def get_render_options(
         self,
@@ -2555,6 +3738,7 @@ class FamilyReviewStore:
         config,
         profile_store,
         handbrake_available: bool,
+        pipeline_store=None,
     ) -> dict:
         entry = self._entry(session_id)
         height, field_order = _probe_video_shape(ffprobe, entry.get("source_path"))
@@ -2572,8 +3756,22 @@ class FamilyReviewStore:
         tv_root = getattr(config, "jellyfin_tv_root", None)
         movie_ok = bool(movie_root and Path(movie_root).is_dir())
         tv_ok = bool(tv_root and Path(tv_root).is_dir())
-        sug_title, sug_year, sug_edition = _suggest_jellyfin_fields(
-            entry["label"], tier
+        _, _, sug_edition = _suggest_jellyfin_fields(entry["label"], tier)
+        (
+            sug_kind,
+            sug_title,
+            sug_year,
+            sug_season,
+            sug_episode_id,
+            matched_existing_folder,
+        ) = self._resolve_render_suggestions(
+            entry,
+            tier=tier,
+            movie_root=Path(movie_root) if movie_root else None,
+            movie_ok=movie_ok,
+            tv_root=Path(tv_root) if tv_root else None,
+            tv_ok=tv_ok,
+            pipeline_store=pipeline_store,
         )
         return {
             "source_height": height,
@@ -2592,9 +3790,13 @@ class FamilyReviewStore:
             "jellyfin_movie_folder_name": Path(movie_root).name if movie_ok else None,
             "jellyfin_tv_folder_name": Path(tv_root).name if tv_ok else None,
             "default_destination_mode": "jellyfin" if movie_ok else "custom",
+            "suggested_media_kind": sug_kind,
             "suggested_title": sug_title,
             "suggested_year": sug_year,
             "suggested_edition": sug_edition,
+            "suggested_season": sug_season,
+            "suggested_episode_id": sug_episode_id,
+            "matched_existing_folder": matched_existing_folder,
             "profiles": [
                 {
                     "profile_id": item.profile_id,
@@ -2685,7 +3887,25 @@ class FamilyReviewStore:
         return _validate_render_target(destination_path, source), None, None
 
     @staticmethod
+    def _runner_kwargs(
+        runner, official_fn, candidates: dict[str, object]
+    ) -> dict[str, object]:
+        try:
+            params = inspect.signature(runner).parameters
+        except (TypeError, ValueError):
+            params = {}
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        return {
+            key: value
+            for key, value in candidates.items()
+            if runner is official_fn or key in params or has_var_kw
+        }
+
+    @classmethod
     def _execute_render_worker(
+        cls,
         *,
         source: Path,
         target: Path,
@@ -2704,16 +3924,23 @@ class FamilyReviewStore:
         runner,
         profile_runner,
         stem_options=None,
+        default_skip_transition: SkipTransition = "cut",
+        default_skip_transition_ms: int = 500,
+        render_threads: int = 0,
     ) -> None:
         if staging_dir is not None:
             staging_dir.mkdir(parents=True, exist_ok=False)
+        shared_extra: dict[str, object] = {
+            "default_skip_transition": default_skip_transition,
+            "default_skip_transition_ms": default_skip_transition_ms,
+            "render_threads": render_threads,
+        }
+        if stem_options is not None:
+            shared_extra["stem_options"] = stem_options
         if use_profile:
-            profile_kwargs: dict[str, object] = {}
-            if stem_options is not None and (
-                profile_runner is render_family_with_profile
-                or "stem_options" in inspect.signature(profile_runner).parameters
-            ):
-                profile_kwargs["stem_options"] = stem_options
+            profile_kwargs = cls._runner_kwargs(
+                profile_runner, render_family_with_profile, shared_extra
+            )
             profile_runner(
                 source,
                 target,
@@ -2729,29 +3956,11 @@ class FamilyReviewStore:
                 **profile_kwargs,
             )
         else:
-            runner_kwargs: dict[str, object] = {}
-            try:
-                runner_params = inspect.signature(runner).parameters
-            except (TypeError, ValueError):
-                runner_params = {}
-            if (
-                runner is render_family_mkv
-                or "progress_callback" in runner_params
-                or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD
-                    for p in runner_params.values()
-                )
-            ):
-                runner_kwargs["progress_callback"] = progress
-            if stem_options is not None and (
-                runner is render_family_mkv
-                or "stem_options" in runner_params
-                or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD
-                    for p in runner_params.values()
-                )
-            ):
-                runner_kwargs["stem_options"] = stem_options
+            runner_kwargs = cls._runner_kwargs(
+                runner,
+                render_family_mkv,
+                {"progress_callback": progress, **shared_extra},
+            )
             runner(
                 source,
                 target,
@@ -2811,10 +4020,42 @@ class FamilyReviewStore:
                 "progress_pct": (
                     100.0 if final_status == "completed" else job["progress_pct"]
                 ),
+                "fps": None,
+                "speed": None,
+                "eta_seconds": None,
                 "updated_at": done_at,
                 "finished_at": done_at,
                 "error": error_msg,
             }
+
+    @staticmethod
+    def _validate_render_threads(render_threads: int) -> None:
+        if (
+            isinstance(render_threads, bool)
+            or not isinstance(render_threads, int)
+            or not 0 <= render_threads <= 64
+        ):
+            raise FamilyFilterError("Render threads must be between 0 (auto) and 64")
+
+    @staticmethod
+    def _apply_progress_metrics(
+        session_id: str,
+        job: dict,
+        stage: str,
+        pct: float | None,
+        metrics: dict[str, float | None] | None,
+    ) -> None:
+        with _RENDER_LOCK:
+            if _RENDER_JOBS.get(session_id) is not job:
+                return
+            job["stage"] = stage
+            job["updated_at"] = _utc_now()
+            if pct is not None:
+                job["progress_pct"] = round(min(100.0, max(0.0, float(pct))), 1)
+            if metrics is not None:
+                job["fps"] = metrics.get("fps")
+                job["speed"] = metrics.get("speed")
+                job["eta_seconds"] = metrics.get("eta_seconds")
 
     def start_render(
         self,
@@ -2836,7 +4077,11 @@ class FamilyReviewStore:
         jellyfin_root: Path | None = None,
         destination_relative: str | None = None,
         stem_options=None,
+        default_skip_transition: SkipTransition = "cut",
+        default_skip_transition_ms: int = 500,
+        render_threads: int = 0,
     ) -> dict:
+        self._validate_render_threads(render_threads)
         use_profile, profile = self._validate_render_mode(
             confirm_render, profile, render_mode, handbrake_profile
         )
@@ -2868,6 +4113,9 @@ class FamilyReviewStore:
                 "profile": render_mode if use_profile else profile,
                 "stage": "Starting Family render...",
                 "progress_pct": 0.0,
+                "fps": None,
+                "speed": None,
+                "eta_seconds": None,
                 "destination_relative": destination_relative,
                 "started_at": now,
                 "updated_at": now,
@@ -2877,13 +4125,12 @@ class FamilyReviewStore:
             _RENDER_JOBS[session_id] = job
             initial_snapshot = dict(job)
 
-        def _progress(stage: str, pct: float | None = None) -> None:
-            with _RENDER_LOCK:
-                if _RENDER_JOBS.get(session_id) is job:
-                    job["stage"] = stage
-                    job["updated_at"] = _utc_now()
-                    if pct is not None:
-                        job["progress_pct"] = round(min(100.0, max(0.0, float(pct))), 1)
+        def _progress(
+            stage: str,
+            pct: float | None = None,
+            metrics: dict[str, float | None] | None = None,
+        ) -> None:
+            self._apply_progress_metrics(session_id, job, stage, pct, metrics)
 
         def _worker() -> None:
             error_msg: str | None = None
@@ -2907,6 +4154,9 @@ class FamilyReviewStore:
                     runner=runner,
                     profile_runner=profile_runner,
                     stem_options=stem_options,
+                    default_skip_transition=default_skip_transition,
+                    default_skip_transition_ms=default_skip_transition_ms,
+                    render_threads=render_threads,
                 )
             except Exception as exc:
                 final_status = "failed"
@@ -2926,3 +4176,83 @@ class FamilyReviewStore:
 
         threading.Thread(target=_worker, daemon=True).start()
         return initial_snapshot
+
+    def load_session_revision_and_words(
+        self, session_id: str
+    ) -> tuple[FamilyRevision, list[dict]]:
+        entry = self._entry(session_id)
+        revision, _ = self._load_revision(entry)
+        words_out: list[dict] = []
+        words_path = Path(entry["words_path"]) if entry.get("words_path") else None
+        if words_path is not None and words_path.is_file():
+            timeline, _ = load_record(words_path, WordTimeline)
+            words_out = [
+                {
+                    "text": word.text,
+                    "start_ms": round(word.start * 1000),
+                    "end_ms": round(word.end * 1000),
+                }
+                for word in timeline.words
+            ]
+        return revision, words_out
+
+    def suggest_replacements_for_span(
+        self,
+        session_id: str,
+        *,
+        start_ms: int,
+        end_ms: int,
+        use_llm: bool = False,
+        config=None,
+    ) -> dict:
+        from mkv_episode_matcher.media.family_word_replace import (
+            suggest_word_replacements,
+            suggest_word_replacements_llm,
+        )
+
+        if end_ms <= start_ms:
+            raise FamilyFilterError("Span end must be greater than start")
+        _rev, words = self.load_session_revision_and_words(session_id)
+        flagged: list[str] = []
+        before: list[str] = []
+        after: list[str] = []
+        for word in words:
+            text = str(word["text"]).strip()
+            if not text:
+                continue
+            ws, we = int(word["start_ms"]), int(word["end_ms"])
+            if we > start_ms and ws < end_ms:
+                flagged.append(text)
+            elif we <= start_ms:
+                before.append(text)
+            elif ws >= end_ms and len(after) < 8:
+                after.append(text)
+        before_text = " ".join(before[-8:])
+        after_text = " ".join(after)
+        flagged_text = " ".join(flagged)
+        result = suggest_word_replacements(
+            flagged_text,
+            before_text=before_text,
+            after_text=after_text,
+            duration_ms=end_ms - start_ms,
+        )
+        if use_llm:
+            llm_rows = suggest_word_replacements_llm(
+                flagged_text,
+                before_text=before_text,
+                after_text=after_text,
+                duration_ms=end_ms - start_ms,
+                config=config,
+            )
+            seen = {
+                str(r["word"]).casefold()
+                for r in result["suggestions"]  # type: ignore[index]
+            }
+            merged = list(result["suggestions"])  # type: ignore[arg-type]
+            for row in llm_rows:
+                key = str(row["word"]).casefold()
+                if key not in seen:
+                    seen.add(key)
+                    merged.append(row)
+            result["suggestions"] = merged[:12]
+        return result

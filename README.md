@@ -19,9 +19,40 @@ For the complete pipeline, install:
 - [HandBrakeCLI](https://handbrake.fr/downloads2.php); and
 - [FFmpeg](https://ffmpeg.org/download.html), including FFprobe.
 
-Episode matching through OpenSubtitles requires an OpenSubtitles.com API key
-unless the local-only subtitle provider is selected. TMDb improves canonical
-metadata. Gemini and Tesseract OCR are optional.
+Episode matching (`faster-whisper`) is **already bundled** inside RipWeaver —
+its model downloads automatically on the first match. OpenSubtitles requires an
+OpenSubtitles.com API key unless the local-only subtitle provider is selected.
+TMDb improves canonical metadata. Gemini and Tesseract OCR are optional.
+
+> **One-click install (Windows):** Inside **Settings → External Tools and
+> Defaults**, click **Install All Missing Core Tools (1 Click)** (or click
+> **Install with winget** next to any individual tool — you are prompted to
+> confirm publisher licenses before each install). Or paste this single line in
+> PowerShell:
+
+```powershell
+# Windows 1-liner (PowerShell + winget) — installs FFmpeg, HandBrakeCLI, and MakeMKV
+winget install --exact --id Gyan.FFmpeg --source winget; winget install --exact --id HandBrake.HandBrake.CLI --source winget; winget install --exact --id GuinpinSoft.MakeMKV --source winget
+
+# Optional (bonus OCR + local Family Planning AI tools)
+winget install --exact --id UB-Mannheim.TesseractOCR --source winget; winget install --exact --id astral-sh.uv --source winget; winget install --exact --id Ollama.Ollama --source winget
+```
+
+Run `mkv-match doctor` (or `RipWeaver.exe doctor`) anytime to see what is
+installed vs missing and print the exact commands for your OS. See
+[docs/installation.md](docs/installation.md) for Linux (`apt`) and macOS
+(`brew`) commands as well as optional Family Planning runtime installs.
+
+> **Optional Guided Family Planning add-ons** (all links and 1-click installs
+> live inside **Settings → Family Planning**):
+> [Google AI Studio](https://aistudio.google.com/app/apikey) (free Gemini key
+> for title-only Parents Guide lookup),
+> [DoesTheDogDie](https://www.doesthedogdie.com/account/api/terms?next=%2Fprofile)
+(free trigger API key — accept terms → profile; Powered by [DoesTheDogDie.com](https://www.doesthedogdie.com)),
+> [AngelFin](https://angelfin.media) (automatic lookup, `flt_…` ID / URL fetch,
+> or JSON import — CC-BY-4.0, no API key needed), and
+> [NudeNet](https://github.com/notAI-tech/NudeNet) (1-click local CPU Vision
+> Scout pre-filter).
 
 ### 2. Install & Launch
 The easiest Windows installation is the portable release:
@@ -78,6 +109,22 @@ uv run mkv-match credentials --migrate-legacy
 ```
 
 It reports only the names moved, never their values.
+
+### AI Setup Assistant (MCP)
+
+RipWeaver includes a built-in, loopback-only **MCP stdio server** so you can
+connect **Antigravity**, **Codex**, **Cursor**, or **Claude Desktop** to walk
+you through first-time setup, check missing tools/folders, configure Family
+Planning scan modes, and monitor queues — without ever exposing `.env` or API
+keys.
+
+- Portable Windows build: `RipWeaver\RipWeaver.exe mcp --base-url http://127.0.0.1:8001`
+- Source install: `uv run mkv-match mcp --base-url http://127.0.0.1:8001`
+- Add `--read-only` to hide all write and physical control tools.
+
+See [docs/MCP_SERVER.md](docs/MCP_SERVER.md) for copy-paste config snippets and
+[docs/AI_SETUP_GUIDE.md](docs/AI_SETUP_GUIDE.md) for the AI-readable onboarding
+guide (also served directly over MCP as `ripweaver://onboarding-guide`).
 
 ### Gemini model fallback
 

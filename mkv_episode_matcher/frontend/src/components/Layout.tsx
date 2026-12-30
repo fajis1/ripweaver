@@ -5,6 +5,7 @@ interface LayoutProps {
     children: React.ReactNode;
     currentView?: string;
     onNavigate?: (view: string) => void;
+    onOpenWhatsNew?: () => void;
     systemStatus: {
         status: string;
         model_loaded: boolean;
@@ -12,7 +13,7 @@ interface LayoutProps {
     };
 }
 
-const Layout: React.FC<LayoutProps> = ({ children, currentView = 'dashboard', onNavigate, systemStatus }) => {
+const Layout: React.FC<LayoutProps> = ({ children, currentView = 'dashboard', onNavigate, onOpenWhatsNew, systemStatus }) => {
     return (
         <div className="flex h-screen w-screen bg-[var(--bg-primary)] text-[var(--text-primary)] font-sans overflow-hidden">
             {/* Sidebar */}
@@ -20,6 +21,7 @@ const Layout: React.FC<LayoutProps> = ({ children, currentView = 'dashboard', on
                 <Sidebar
                     currentView={currentView}
                     onNavigate={onNavigate}
+                    onOpenWhatsNew={onOpenWhatsNew}
                     systemStatus={systemStatus}
                 />
             )}

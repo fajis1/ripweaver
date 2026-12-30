@@ -3,6 +3,7 @@ import React from 'react';
 interface SidebarProps {
     currentView: string;
     onNavigate: (view: string) => void;
+    onOpenWhatsNew?: () => void;
     systemStatus: {
         status: string;
         model_loaded: boolean;
@@ -10,7 +11,7 @@ interface SidebarProps {
     };
 }
 
-const Sidebar: React.FC<SidebarProps> = ({ currentView, onNavigate, systemStatus }) => {
+const Sidebar: React.FC<SidebarProps> = ({ currentView, onNavigate, onOpenWhatsNew, systemStatus }) => {
     const [shutdownPending, setShutdownPending] = React.useState(false);
 
     const menuItems = [
@@ -18,6 +19,7 @@ const Sidebar: React.FC<SidebarProps> = ({ currentView, onNavigate, systemStatus
         { id: 'recent-activity', label: 'Recently Finished', icon: '✓' },
         { id: 'rip-pipeline', label: 'Disc Dashboard', icon: '💿' },
         { id: 'family-editor', label: 'Family Review', icon: '🎞️' },
+        { id: 'multipart-join', label: 'Join Multi-Part', icon: '🔗' },
         { id: 'pipeline-queue', label: 'Queue', icon: '⏳' },
         { id: 'media-triage', label: 'Media Triage', icon: '🩺' },
         { id: 'dashboard', label: 'Library Scan', icon: '📺' },
@@ -99,7 +101,18 @@ const Sidebar: React.FC<SidebarProps> = ({ currentView, onNavigate, systemStatus
                 <h1 className="text-2xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-blue-400 via-purple-400 to-pink-400">
                     RipWeaver
                 </h1>
-                <p className="text-xs text-[var(--text-muted)] mt-1">Version {systemStatus.version}</p>
+                <div className="flex items-center justify-between gap-2 mt-1">
+                    <p className="text-xs text-[var(--text-muted)]">Version {systemStatus.version}</p>
+                    {onOpenWhatsNew && (
+                        <button
+                            type="button"
+                            onClick={onOpenWhatsNew}
+                            className="text-[11px] text-indigo-300 underline hover:text-white"
+                        >
+                            What&apos;s new
+                        </button>
+                    )}
+                </div>
             </div>
 
             {/* Navigation */}

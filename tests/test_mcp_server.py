@@ -16,6 +16,33 @@ from mkv_episode_matcher import mcp_server
 def _route_fake_get(path: str) -> tuple[int, dict]:
     if path == "/system/status":
         return 200, {"status": "ready", "version": "1.4.0"}
+    if path == "/system/config":
+        return 200, {
+            "makemkv_path": "C:/tools/makemkvcon.exe",
+            "ffmpeg_path": "C:/tools/ffmpeg.exe",
+            "ffprobe_path": "C:/tools/ffprobe.exe",
+            "handbrake_path": "",
+            "rip_output_root": "D:/staging/rips",
+            "transcode_output_root": "",
+            "jellyfin_movie_root": "E:/Movies",
+            "credential_status": {
+                "tmdb": {"configured": True, "last4": "1234"},
+                "opensubtitles-api": {"configured": False, "last4": None},
+            },
+            "family_scan_mode": "split_dialogue_vision",
+            "external_ai_enabled": True,
+            "external_ollama_url": "http://127.0.0.1:11435",
+            "external_ollama_vision_model": "qwen3-vl:8b-instruct",
+        }
+    if path == "/system/family/setup":
+        return 200, {
+            "detected": [{"label": "Timing", "python": "py.exe", "snapshot": None}],
+            "separator_detected": [],
+            "timing_install_command": "mkv-match family-filter install-timing --confirm-install",
+            "separator_install_commands": {
+                "cpu": "mkv-match family-filter install-separator --backend cpu --confirm-install"
+            },
+        }
     if path == "/rip/drives":
         return 200, {"drives": [{"drive_index": 0, "has_disc": False}]}
     if path == "/family/queue":
@@ -126,6 +153,8 @@ def test_protocol_lifecycle_read_only_and_confirmation_guardrails():
         assert init is not None
         assert init["result"]["protocolVersion"] == "2025-03-26"
         assert init["result"]["serverInfo"]["name"] == "ripweaver"
+        assert "prompts" in init["result"]["capabilities"]
+        assert "ripweaver_onboarding_check" in init["result"]["instructions"]
 
         # Notification produces no response.
         assert (
@@ -148,8 +177,8 @@ def test_protocol_lifecycle_read_only_and_confirmation_guardrails():
             client,
             read_only=True,
         )["result"]["tools"]
-        assert len(full_tools) == 18
-        assert len(ro_tools) == 10
+        assert len(full_tools) == 19
+        assert len(ro_tools) == 11
         assert all(t["annotations"]["readOnlyHint"] for t in ro_tools)
 
         # Read-only mode blocks mutating tools.
@@ -287,11 +316,11 @@ def test_protocol_lifecycle_read_only_and_confirmation_guardrails():
             for m, p, b, _ in seen
         )
 
-        # Resources list and read.
+        # Resources list and read (including onboarding guide).
         res_list = mcp_server.handle_message(
             {"jsonrpc": "2.0", "id": 12, "method": "resources/list"}, client
         )["result"]["resources"]
-        assert len(res_list) == 3
+        assert len(res_list) == 4
         res_read = mcp_server.handle_message(
             {
                 "jsonrpc": "2.0",
@@ -303,6 +332,62 @@ def test_protocol_lifecycle_read_only_and_confirmation_guardrails():
         )
         drives_payload = json.loads(res_read["result"]["contents"][0]["text"])
         assert drives_payload["drives"][0]["drive_index"] == 0
+
+        guide_read = mcp_server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "resources/read",
+                "params": {"uri": "ripweaver://onboarding-guide"},
+            },
+            client,
+        )
+        guide_text = guide_read["result"]["contents"][0]["text"]
+        assert "RipWeaver AI Setup" in guide_text
+        assert "ripweaver_onboarding_check" in guide_text
+
+        # Prompts list and get.
+        prompts = mcp_server.handle_message(
+            {"jsonrpc": "2.0", "id": 15, "method": "prompts/list"}, client
+        )["result"]["prompts"]
+        assert prompts[0]["name"] == "ripweaver_first_time_setup"
+        prompt_get = mcp_server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 16,
+                "method": "prompts/get",
+                "params": {"name": "ripweaver_first_time_setup"},
+            },
+            client,
+        )
+        assert (
+            "ripweaver_onboarding_check"
+            in prompt_get["result"]["messages"][0]["content"]["text"]
+        )
+
+        # Onboarding check tool reports structured missing items without secrets.
+        onboard = mcp_server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 17,
+                "method": "tools/call",
+                "params": {"name": "ripweaver_onboarding_check", "arguments": {}},
+            },
+            client,
+        )
+        onboard_text = onboard["result"]["content"][0]["text"]
+        assert "1234" not in onboard_text
+        onboard_data = json.loads(onboard_text)
+        assert onboard_data["server_online"] is True
+        assert onboard_data["tools"]["makemkv"] is True
+        assert onboard_data["tools"]["handbrake"] is False
+        assert onboard_data["credentials"]["tmdb"] is True
+        assert onboard_data["credentials"]["opensubtitles-api"] is False
+        assert onboard_data["family_setup"]["vision_model"] == "qwen3-vl:8b-instruct"
+        assert any("handbrake" in item for item in onboard_data["missing_required"])
+        assert any(
+            "transcode_output_root" in item for item in onboard_data["missing_required"]
+        )
     finally:
         server.shutdown()
         server.server_close()
@@ -350,6 +435,45 @@ def test_stdio_subprocess_roundtrip():
         status_payload = json.loads(r2["result"]["content"][0]["text"])
         assert status_payload["server_online"] is True
         assert status_payload["version"] == "1.4.0"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_start_family_render_coerces_year_and_maps_profile_id():
+    server, base_url, seen = _start_fake_ripweaver()
+    try:
+        client = mcp_server._LoopbackClient(base_url)
+        resp = mcp_server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "ripweaver_start_family_render",
+                    "arguments": {
+                        "session_id": "fam-123",
+                        "revision_sha256": "a" * 64,
+                        "confirm_render": True,
+                        "media_kind": "movie",
+                        "library_title": "Transformers",
+                        "library_year": 2007,
+                        "profile_id": "balanced-custom",
+                    },
+                },
+            },
+            client,
+        )
+        assert resp is not None
+        assert resp["result"]["isError"] is False
+        sent = next(
+            b
+            for m, p, b, _ in seen
+            if m == "POST" and p == "/family/sessions/fam-123/render"
+        )
+        assert sent["library_year"] == "2007"
+        assert sent["handbrake_profile_id"] == "balanced-custom"
+        assert "profile_id" not in sent
     finally:
         server.shutdown()
         server.server_close()

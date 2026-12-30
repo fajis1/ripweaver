@@ -13,6 +13,7 @@ SECRET_CONFIG_FIELDS = {
     "open_subtitles_password",
     "gemini_primary_api_key",
     "gemini_paid_api_key",
+    "doesthedogdie_api_key",
 }
 
 

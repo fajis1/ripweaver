@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from pathlib import Path
 from typing import Annotated, Literal, TypeVar
 
@@ -14,7 +15,22 @@ FindingId = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")]
 Category = Literal["profanity", "sexual_dialogue", "sexual_scene"]
 Action = Literal["mute", "skip"]
 Decision = Literal["restore", "mute", "skip"]
+SkipTransition = Literal["cut", "dip_to_black", "dissolve"]
 MAX_JSON_BYTES = 4 * 1024 * 1024
+_BAD_REPLACEMENT_RE = re.compile(r'[\\/:*?"<>|\r\n\x00-\x1f\x7f]')
+
+
+def _normalize_replacement_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = " ".join(str(value).strip().split())
+    if not cleaned:
+        return None
+    if len(cleaned) > 60:
+        raise ValueError("Replacement text must be 60 characters or fewer")
+    if _BAD_REPLACEMENT_RE.search(cleaned):
+        raise ValueError("Replacement text contains disallowed characters")
+    return cleaned
 
 
 class FamilyFilterError(RuntimeError):
@@ -66,6 +82,12 @@ class Override(FamilyRecord):
     decision: Decision
     finding_id: FindingId | None = None
     span: Span | None = None
+    replacement_text: Annotated[str | None, Field(default=None, max_length=60)] = None
+    voice_ref_spans: Annotated[tuple[Span, ...], Field(default=(), max_length=20)] = ()
+    transition: SkipTransition | None = None
+    transition_ms: Annotated[
+        int | None, Field(default=None, strict=True, ge=100, le=2000)
+    ] = None
 
     @model_validator(mode="after")
     def has_target(self) -> Override:
@@ -74,6 +96,21 @@ class Override(FamilyRecord):
                 raise ValueError("A standalone interval must be a range restore")
         elif self.decision == "restore" and self.span is not None:
             raise ValueError("Restore a finding by ID, or restore a range")
+        cleaned = _normalize_replacement_text(self.replacement_text)
+        if cleaned is not None and self.decision != "mute":
+            raise ValueError("Replacement text is only valid for mute overrides")
+        if cleaned != self.replacement_text:
+            object.__setattr__(self, "replacement_text", cleaned)
+        if self.voice_ref_spans and self.decision != "mute":
+            raise ValueError("Voice reference spans are only valid for mute overrides")
+        if cleaned is None and self.voice_ref_spans:
+            object.__setattr__(self, "voice_ref_spans", ())
+        if (
+            self.transition is not None or self.transition_ms is not None
+        ) and self.decision != "skip":
+            raise ValueError("Transition settings are only valid for skip overrides")
+        if self.transition == "cut" and self.transition_ms is not None:
+            object.__setattr__(self, "transition_ms", None)
         return self
 
 
@@ -98,6 +135,11 @@ class FamilyRevision(FamilyRecord):
                 )
             if override.span and override.span.end_ms > self.evidence.duration_ms:
                 raise ValueError("The override extends beyond the movie")
+            if any(
+                ref.end_ms > self.evidence.duration_ms
+                for ref in override.voice_ref_spans
+            ):
+                raise ValueError("A voice reference span extends beyond the movie")
         return self
 
     def category_enabled(self, category: Category) -> bool:
@@ -127,6 +169,12 @@ class FamilyRevision(FamilyRecord):
 
 class Edit(Span):
     action: Action
+    replacement_text: Annotated[str | None, Field(default=None, max_length=60)] = None
+    voice_ref_spans: Annotated[tuple[Span, ...], Field(default=(), max_length=20)] = ()
+    transition: SkipTransition | None = None
+    transition_ms: Annotated[
+        int | None, Field(default=None, strict=True, ge=100, le=2000)
+    ] = None
 
 
 def _merge(spans: list[Span]) -> list[Span]:
@@ -138,6 +186,62 @@ def _merge(spans: list[Span]) -> list[Span]:
                 start_ms=before.start_ms, end_ms=max(before.end_ms, span.end_ms)
             )
         merged.append(span)
+    return merged
+
+
+def _merge_skip_edits(edits: list[Edit]) -> list[Edit]:
+    merged: list[Edit] = []
+    for edit in sorted(edits, key=lambda part: (part.start_ms, part.end_ms)):
+        if merged and edit.start_ms <= merged[-1].end_ms:
+            before = merged.pop()
+            if edit.transition is not None:
+                tr = edit.transition
+                tr_ms = None if tr == "cut" else (edit.transition_ms or before.transition_ms)
+            elif before.transition is not None:
+                tr = before.transition
+                tr_ms = None if tr == "cut" else (before.transition_ms or edit.transition_ms)
+            else:
+                tr = None
+                tr_ms = edit.transition_ms if edit.transition_ms is not None else before.transition_ms
+            edit = Edit(
+                start_ms=before.start_ms,
+                end_ms=max(before.end_ms, edit.end_ms),
+                action="skip",
+                transition=tr,
+                transition_ms=tr_ms,
+            )
+        merged.append(edit)
+    return merged
+
+
+def _merge_mute_edits(edits: list[Edit]) -> list[Edit]:
+    merged: list[Edit] = []
+    for edit in sorted(edits, key=lambda part: (part.start_ms, part.end_ms)):
+        if merged and edit.start_ms <= merged[-1].end_ms:
+            before = merged.pop()
+            b_rep = before.replacement_text
+            e_rep = edit.replacement_text
+            if b_rep and e_rep and b_rep.casefold() != e_rep.casefold():
+                rep = None
+                refs: tuple[Span, ...] = ()
+            else:
+                rep = b_rep or e_rep
+                if b_rep and not e_rep:
+                    refs = before.voice_ref_spans
+                elif e_rep and not b_rep:
+                    refs = edit.voice_ref_spans
+                else:
+                    refs = edit.voice_ref_spans or before.voice_ref_spans
+                if rep is None:
+                    refs = ()
+            edit = Edit(
+                start_ms=before.start_ms,
+                end_ms=max(before.end_ms, edit.end_ms),
+                action="mute",
+                replacement_text=rep,
+                voice_ref_spans=refs,
+            )
+        merged.append(edit)
     return merged
 
 
@@ -172,8 +276,26 @@ def finding_edits(revision: FamilyRevision) -> dict[str, Edit | None]:
         if override:
             action = override.decision
         span = override.span if override and override.span else row
+        rep = override.replacement_text if (override and action == "mute") else None
+        refs = (
+            override.voice_ref_spans
+            if (override and action == "mute" and rep is not None)
+            else ()
+        )
+        tr = override.transition if (override and action == "skip") else None
+        tr_ms = (
+            override.transition_ms
+            if (override and action == "skip" and tr != "cut")
+            else None
+        )
         edits[row.finding_id] = Edit(
-            start_ms=span.start_ms, end_ms=span.end_ms, action=action
+            start_ms=span.start_ms,
+            end_ms=span.end_ms,
+            action=action,
+            replacement_text=rep,
+            voice_ref_spans=refs,
+            transition=tr,
+            transition_ms=tr_ms,
         )
     return edits
 
@@ -183,18 +305,35 @@ def effective_edits(revision: FamilyRevision) -> tuple[Edit, ...]:
     restores = _merge([
         row.span for row in revision.overrides if row.finding_id is None and row.span
     ])
-    skips = _merge([edit for edit in edits if edit.action == "skip"])
-    mutes = _merge([edit for edit in edits if edit.action == "mute"])
+    skips = _merge_skip_edits([edit for edit in edits if edit.action == "skip"])
+    mutes = _merge_mute_edits([edit for edit in edits if edit.action == "mute"])
     mute_exclusions = _merge([*restores, *skips])
-    result = [
-        Edit(start_ms=part.start_ms, end_ms=part.end_ms, action=action)
-        for action, ranges, exclusions in (
-            ("skip", skips, restores),
-            ("mute", mutes, mute_exclusions),
+    result: list[Edit] = [
+        Edit(
+            start_ms=part.start_ms,
+            end_ms=part.end_ms,
+            action="skip",
+            transition=skip_edit.transition,
+            transition_ms=skip_edit.transition_ms,
         )
-        for span in ranges
-        for part in _subtract(span, exclusions)
+        for skip_edit in skips
+        for part in _subtract(skip_edit, restores)
     ]
+    for mute_edit in mutes:
+        parts = _subtract(mute_edit, mute_exclusions)
+        for part in parts:
+            unchanged = (
+                part.start_ms == mute_edit.start_ms and part.end_ms == mute_edit.end_ms
+            )
+            result.append(
+                Edit(
+                    start_ms=part.start_ms,
+                    end_ms=part.end_ms,
+                    action="mute",
+                    replacement_text=mute_edit.replacement_text if unchanged else None,
+                    voice_ref_spans=mute_edit.voice_ref_spans if unchanged else (),
+                )
+            )
     return tuple(sorted(result, key=lambda edit: edit.start_ms))
 
 
